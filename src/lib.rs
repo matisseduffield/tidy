@@ -1,0 +1,22 @@
+//! Everything about drives and startup that can be tested without a window. Looking never changes anything: what changes something
+//! goes through `machine::Machine`, and only after a yes.
+
+pub mod backup;
+pub mod clean;
+pub mod disk;
+pub mod find;
+pub mod icons;
+pub mod kinds;
+pub mod machine;
+pub mod map;
+pub mod prefs;
+pub mod saves;
+pub mod scan;
+pub mod startup;
+pub mod steam;
+pub mod tiles;
+pub mod vdf;
+#[cfg(windows)]
+pub mod win;
+
+pub const NAME: &str = "Tidy";

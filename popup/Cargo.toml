@@ -1,0 +1,22 @@
+[package]
+name = "popup"
+version = "0.1.0"
+edition = "2024"
+description = "What the small taskbar apps share: the icon, the popup, how things move and look"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "glow"] }
+raw-window-handle = "0.6"
+zeroize = "1.9"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_System_LibraryLoader", "Win32_System_Registry",
+  "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_Security", "Win32_UI_HiDpi",
+  "Win32_System_DataExchange", "Win32_System_Diagnostics_Debug", "Win32_System_ErrorReporting", "Win32_System_Kernel", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_RemoteDesktop", "Win32_System_Time",
+  "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(not(windows))'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["x11"] }

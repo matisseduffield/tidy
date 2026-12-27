@@ -1,0 +1,45 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # So that it needs nothing installed.
+  RUSTFLAGS: -C target-feature=+crt-static
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal; rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      # Windows' own setting for animations, which these machines have off. Some tests look at things moving.
+      - name: Turn animations on
+        shell: pwsh
+        run: |
+          Add-Type -Namespace Win -Name Ui -MemberDefinition '[DllImport("user32.dll", SetLastError = true)] public static extern bool SystemParametersInfo(uint action, uint param, System.IntPtr value, uint flags);'
+          if (-not [Win.Ui]::SystemParametersInfo(0x1043, 0, [IntPtr]1, 0)) { throw "couldn't turn them on" }
+      - run: cargo test --locked --workspace
+      - run: cargo build --release --locked
+      - name: Collect
+        shell: bash
+        run: mkdir out && cp target/release/tidy.exe out/Tidy.exe && cp LICENSE THIRD-PARTY.txt out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tidy
+          path: out
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" out/Tidy.exe out/THIRD-PARTY.txt --title "Tidy ${GITHUB_REF_NAME#v}" --generate-notes

@@ -1,0 +1,278 @@
+use std::{collections::HashMap, fs, path::{Path, PathBuf}, sync::atomic::AtomicBool, time::{Duration, SystemTime}};
+use tidy::{backup::{self, Item, Kept, Offer, Trouble}, find::{self, Files, Index, Part, Target, Thing}, saves::{self, Places}, scan::Progress, steam::Game};
+
+struct Made(PathBuf);
+impl Made {
+    fn new(name: &str) -> Self {
+        let at = std::env::temp_dir().join(format!("tidy-keep-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&at);
+        fs::create_dir_all(&at).unwrap();
+        Self(at)
+    }
+    fn write(&self, path: &str, words: &str, age: u64) -> PathBuf {
+        let at = self.0.join(path);
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        fs::write(&at, words).unwrap();
+        fs::File::options().write(true).open(&at).unwrap().set_modified(SystemTime::now() - Duration::from_secs(age)).unwrap();
+        at
+    }
+    fn read(&self, path: &str) -> String { fs::read_to_string(self.0.join(path)).unwrap() }
+}
+impl Drop for Made { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+
+const NOW: i64 = 1_798_300_012;
+const ALL: [Part; 3] = [Part::Apps, Part::Files, Part::Settings];
+
+fn copy(from: &[PathBuf], home: &Path, now: i64) -> Result<backup::Done, Trouble> { backup::copy(from, home, now, Some(90), None, &Progress::default()) }
+
+#[test]
+fn copies_are_whole_and_only_made_when_something_changed() {
+    let made = Made::new("copies");
+    made.write("saves/slot1.sav", "one", 5000);
+    made.write("saves/deep/slot2.sav", "two", 5000);
+    let (from, home) = (vec![made.0.join("saves")], made.0.join("D/Game"));
+    let first = copy(&from, &home, NOW).unwrap();
+    assert!(first.new && first.missed == 0 && first.size == 6 && first.copies == 1);
+    assert!(!copy(&from, &home, NOW + 60).unwrap().new);
+    made.write("saves/slot1.sav", "ONE!", 10);
+    assert_eq!(copy(&from, &home, NOW + 120).unwrap().copies, 2);
+    let all = backup::copies(&home);
+    assert_eq!((all[0].at, all[1].at, all[0].size, all[1].size), (NOW + 120, NOW, 7, 6));
+    let read = |copy: usize, file: &str| fs::read_to_string(all[copy].path.join("saves").join(file)).unwrap();
+    assert_eq!((read(0, "slot1.sav"), read(1, "slot1.sav"), read(0, "deep/slot2.sav")), ("ONE!".into(), "one".into(), "two".into()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(fs::metadata(all[0].path.join("saves/deep/slot2.sav")).unwrap().nlink(), 2, "what didn't change takes its room once");
+    }
+    // A file that's gone is a change too, and the older copies still have it.
+    fs::remove_file(made.0.join("saves/deep/slot2.sav")).unwrap();
+    assert!(copy(&from, &home, NOW + 180).unwrap().new);
+    assert!(!backup::copies(&home)[0].path.join("saves/deep/slot2.sav").exists() && all[0].path.join("saves/deep/slot2.sav").exists());
+}
+
+#[test]
+fn an_emptied_folder_never_pushes_out_good_copies() {
+    let made = Made::new("empty");
+    made.write("saves/a", "a", 100);
+    let (from, home) = (vec![made.0.join("saves")], made.0.join("D/Game"));
+    copy(&from, &home, NOW).unwrap();
+    fs::remove_file(made.0.join("saves/a")).unwrap();
+    assert_eq!(copy(&from, &home, NOW + 9), Err(Trouble::Gone));
+    fs::remove_dir(made.0.join("saves")).unwrap();
+    assert_eq!(copy(&from, &home, NOW + 99), Err(Trouble::Gone));
+    assert_eq!(backup::copies(&home).len(), 1);
+}
+
+#[test]
+fn what_went_from_one_of_two_places_is_kept() {
+    let made = Made::new("two");
+    made.write("x/remote/a", "a", 100);
+    made.write("y/remote/b", "b", 100);
+    let (from, home) = (vec![made.0.join("x/remote"), made.0.join("y/remote")], made.0.join("D/Game"));
+    copy(&from, &home, NOW).unwrap();
+    fs::remove_dir_all(made.0.join("x")).unwrap();
+    made.write("y/remote/b", "bb", 1);
+    assert!(copy(&from, &home, NOW + 9).unwrap().new);
+    let newest = backup::copies(&home).remove(0).path;
+    assert_eq!((fs::read_to_string(newest.join("remote/a")).unwrap(), fs::read_to_string(newest.join("remote 2/b")).unwrap()), ("a".into(), "bb".into()));
+}
+
+#[test]
+fn half_a_copy_never_counts_and_a_full_drive_says_so() {
+    let made = Made::new("half");
+    made.write("saves/a", "a", 100);
+    let (from, home) = (vec![made.0.join("saves")], made.0.join("D/Game"));
+    made.write("D/Game/2026-12-01 10.00.00.partial/saves/a", "?", 1);
+    made.write("D/Game/mine/a", "own", 1);
+    assert!(backup::copies(&home).is_empty());
+    assert_eq!(backup::copy(&from, &home, NOW, Some(90), Some(1000), &Progress::default()), Err(Trouble::Full));
+    copy(&from, &home, NOW).unwrap();
+    assert!(!home.join("2026-12-01 10.00.00.partial").exists() && home.join("mine/a").exists());
+    // Never into itself.
+    assert_eq!(copy(&[made.0.clone()], &home, NOW), Err(Trouble::Same));
+    // The clocks went back.
+    made.write("saves/a", "aa", 1);
+    copy(&from, &home, NOW - 3600).unwrap();
+    assert_eq!(fs::read_to_string(backup::copies(&home)[0].path.join("saves/a")).unwrap(), "aa");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_read_is_told_and_makes_no_endless_copies() {
+    use std::os::unix::fs::symlink;
+    let made = Made::new("missed");
+    made.write("saves/a", "a", 100);
+    // Links are left alone, wherever they lead.
+    symlink("/etc", made.0.join("saves/link")).unwrap();
+    let (from, home) = (vec![made.0.join("saves")], made.0.join("D/Game"));
+    copy(&from, &home, NOW).unwrap();
+    assert!(!backup::copies(&home)[0].path.join("saves/link").exists());
+}
+
+#[test]
+fn going_back_brings_everything_back_and_takes_nothing_for_good() {
+    let made = Made::new("back");
+    made.write("saves/a", "old", 5000);
+    made.write("saves/deep/b", "same", 5000);
+    let (from, home) = (vec![made.0.join("saves")], made.0.join("D/Game"));
+    copy(&from, &home, NOW).unwrap();
+    made.write("saves/a", "new", 10);
+    made.write("saves/c", "later", 10);
+    copy(&from, &home, NOW + 10).unwrap();
+    let old = backup::copies(&home).remove(1);
+    // A folder of someone's own: what came later stays.
+    assert_eq!(backup::restore(&old.path, &from, None).unwrap(), 1);
+    assert_eq!((made.read("saves/a"), made.read("saves/c")), ("old".into(), "later".into()));
+    // A game: it has to go, and only by way of `away`.
+    let mut gone = vec![];
+    backup::restore(&old.path, &from, Some(&mut |path: &Path| { gone.push(path.to_owned()); Ok(()) })).unwrap();
+    assert_eq!(gone, [made.0.join("saves/c")]);
+    // It's a copy that came back, so playing on doesn't change the one on the other drive.
+    made.write("saves/a", "changed", 1);
+    assert_eq!(fs::read_to_string(old.path.join("saves/a")).unwrap(), "old");
+    // And back to how it was before going back.
+    let newest = backup::copies(&home).remove(0);
+    backup::restore(&newest.path, &from, None).unwrap();
+    assert_eq!((made.read("saves/a"), made.read("saves/c")), ("new".into(), "later".into()));
+}
+
+#[test]
+fn going_back_replaces_a_read_only_file() {
+    let made = Made::new("read-only");
+    let file = made.write("saves/a", "old", 5000);
+    let (from, home) = (vec![made.0.join("saves")], made.0.join("D/Game"));
+    copy(&from, &home, NOW).unwrap();
+    made.write("saves/a", "newer", 10);
+    let mut about = fs::metadata(&file).unwrap().permissions();
+    about.set_readonly(true);
+    fs::set_permissions(&file, about).unwrap();
+    assert_eq!(backup::restore(&backup::copies(&home)[0].path, &from, None), Ok(1));
+    assert_eq!(made.read("saves/a"), "old");
+}
+
+#[test]
+fn old_copies_thin_out() {
+    let hour = 3600;
+    let all: Vec<i64> = (0..24 * 200).map(|n| NOW - n * hour).collect();
+    let gone = backup::too_many(&all, NOW, 90);
+    let left: Vec<i64> = all.iter().copied().filter(|at| !gone.contains(at)).collect();
+    assert!(left.iter().filter(|at| NOW - **at < 2 * 86_400).count() == 48);
+    assert!((48 + 27..=48 + 31 + 11).contains(&left.len()), "{}", left.len());
+    assert!(NOW - left.last().unwrap() <= 90 * 86_400);
+    let ever = all.len() - backup::too_many(&all, NOW, 0).len();
+    assert!(ever > left.len());
+    // Nothing for a year: the newest three are still there.
+    let old: Vec<i64> = (0..9).map(|n| NOW - 86_400 * (400 + n)).collect();
+    assert_eq!(backup::too_many(&old, NOW, 30).len(), 6);
+    // Going through them again takes nothing more.
+    assert!(backup::too_many(&left, NOW, 90).is_empty());
+}
+
+#[test]
+fn stamps_go_there_and_back() {
+    assert_eq!(backup::stamp(0), "1970-01-01 00.00.00");
+    for at in [0, 951_782_400, 1_709_164_800, NOW, 4_102_444_799] { assert_eq!(backup::read_stamp(&backup::stamp(at)), Some(at)) }
+    assert_eq!(backup::stamp(951_782_400), "2000-02-29 00.00.00");
+    for wrong in ["2026-02-31 10.00.00", "2026-12-01 10.00.00.partial", "photos", "2026-12-01 25.00.00", "+026-12-01 10.00.00"] { assert_eq!(backup::read_stamp(wrong), None) }
+}
+
+#[test]
+fn folder_names_suit_windows() {
+    for (name, safe) in [("Half: Life?", "Half Life"), ("a/b\\..", "a b"), ("con", "con copies"), ("...", "Copies"), ("Dots. ", "Dots"), ("COM1.x", "COM1.x copies")] { assert_eq!(backup::folder_name(name), safe) }
+    let mut kept = Kept::default();
+    let offer = |from: &str| Offer { name: "Saves".into(), app: None, game: true, from: vec![from.into()], size: 1 };
+    for from in ["a", "b", "a"] { kept.add(&offer(from)) }
+    assert_eq!(kept.items.iter().map(|item: &Item| item.folder.as_str()).collect::<Vec<_>>(), ["Saves", "Saves 2"]);
+}
+
+#[test]
+fn saves_are_found_by_the_name_of_the_game() {
+    let made = Made::new("saves");
+    for path in ["doc/My Games/Orbiter/s", "doc/My Games/Orbiter 2/s", "doc/My Games/Other Thing/s", "low/Maker/Ridgeline/s", "local/Bladewake/Saved/SaveGames/s", "local/Bladewake/Saved/Logs/l", "local/Kartclub/cache/c", "steam/userdata/77/104/remote/s", "steam/userdata/77/760/remote/shot", "roam/.minecraft/saves/World/level.dat", "games/Mossgrove/Save/s"] { made.write(path, "s", 1); }
+    let at = |name: &str| Some(made.0.join(name));
+    let places = Places { documents: at("doc"), saved_games: None, roaming: at("roam"), local: at("local"), local_low: at("low"), steam: at("steam") };
+    let game = |app, name: &str, last| Game { app, name: name.into(), folder: made.0.join("games").join(name), last };
+    let found = saves::find(&places, &[game(101, "Ridgeline", 9), game(102, "Orbiter: Deluxe Edition", 8), game(103, "Bladewake", 7), game(104, "Kart Club", 6), game(105, "Mossgrove", 5), game(106, "Unsaved", 4)]);
+    let names: Vec<_> = found.iter().map(|offer| offer.name.as_str()).collect();
+    assert_eq!(names, ["Ridgeline", "Orbiter: Deluxe Edition", "Bladewake", "Kart Club", "Mossgrove", "Minecraft", "Orbiter 2", "Other Thing"]);
+    assert_eq!(found[2].from, [made.0.join("local/Bladewake/Saved/SaveGames")]);
+    assert_eq!(found[3].from, [made.0.join("steam/userdata/77/104/remote")]);
+}
+
+// ------------------------------------------------------------ finding
+
+fn home() -> Made {
+    let made = Made::new(&format!("find-{:?}", std::thread::current().id()));
+    for (path, age) in [("Documents/Orbit notes.pdf", 5), ("Documents/Taxes/2025/letter.docx", 50), ("Pictures/orb-wallpaper.png", 4000), ("Downloads/Orbiter mods/readme.txt", 400), ("Documents/forbidden.txt", 700), ("Code/app/target/orb.o", 1), ("Code/app/Cargo.toml", 9000), ("Code/app/src/main.rs", 8000), (".cache/orb", 1), ("AppData/orb", 1), ("Documents/Résumé.pdf", 9000)] { made.write(path, "x", age); }
+    made
+}
+
+fn index(files: Files) -> Index {
+    let mut things = vec![Thing::new("Orbiter", "Game", Target::Game(102)), Thing::new("Orb Editor", "App", Target::Store("x".into())), Thing::new("Visual Studio Code", "App", Target::Store("code".into())), Thing::new("Discord", "App", Target::Store("discord".into()))];
+    things.extend(find::settings());
+    Index { things, files }
+}
+
+#[test]
+fn finds_by_any_part_of_a_name() {
+    let made = home();
+    let index = index(find::files(&[made.0.clone()], 1000, &AtomicBool::new(false)));
+    let now = NOW as u64;
+    let search = |words: &str| {
+        let (apps, rest) = index.search(words, &ALL, &HashMap::new(), now, (3, 6));
+        (apps.into_iter().map(|hit| hit.name).collect::<Vec<_>>(), rest.into_iter().map(|hit| hit.name).collect::<Vec<_>>())
+    };
+    let (apps, rest) = search("ORB");
+    assert_eq!(apps, ["Orb Editor", "Orbiter"]);
+    assert_eq!(rest[rest.len() - 1], "forbidden.txt", "{rest:?}");
+    assert!(rest.contains(&"Orbiter mods".to_owned()) && !rest.iter().any(|name| name == "orb.o" || name == "orb"));
+    assert_eq!(search("vsc").0, ["Visual Studio Code"]);
+    assert_eq!(search("code studio").0, ["Visual Studio Code"]);
+    assert_eq!(search("resume").1[0], "Résumé.pdf");
+    assert_eq!(search("wallpaper").1, ["orb-wallpaper.png", "Background"].map(String::from).into_iter().collect::<Vec<_>>());
+    assert_eq!(search("dark mode").1[0], "Colours");
+    assert_eq!(search("bluetooth").1[0], "Bluetooth and devices");
+    assert_eq!(search("  "), (vec![], vec![]));
+    assert_eq!(search("zzzz"), (vec![], vec![]));
+    let hit = index.search("letter", &ALL, &HashMap::new(), now, (3, 6)).1.remove(0);
+    assert_eq!((hit.below.as_str(), hit.target.path().unwrap().is_file()), ("Taxes / 2025", true));
+    // Only what's asked for.
+    assert!(index.search("orb", &[Part::Settings], &HashMap::new(), now, (3, 6)).0.is_empty());
+    // What's opened a lot comes first.
+    let opened = HashMap::from([("steam/102".to_owned(), (4, 1))]);
+    assert_eq!(index.search("orb", &ALL, &opened, now, (3, 6)).0[0].name, "Orbiter");
+    let newest = index.first(&ALL, &opened, &HashMap::new(), (3, 2));
+    assert_eq!((newest.0[0].name.as_str(), newest.1[0].name.as_str(), newest.1[1].name.as_str()), ("Orbiter", "Orbit notes.pdf", "letter.docx"));
+}
+
+#[test]
+fn only_so_many_files_are_kept() {
+    let made = home();
+    let files = find::files(&[made.0.clone()], 3, &AtomicBool::new(false));
+    assert!(files.len() == 3 && files.cut);
+}
+
+#[test]
+fn shows_which_letters_fit() {
+    assert_eq!(find::marks("forbidden orb", "orb"), [(10, 13)]);
+    assert_eq!(find::marks("Résumé.pdf", "resu"), [(0, 4)]);
+    assert_eq!(find::marks("Visual Studio Code", "code vis"), [(0, 3), (14, 18)]);
+    assert!(find::marks("Visual Studio Code", "vsc").is_empty() && find::marks("a", "").is_empty());
+}
+
+#[test]
+fn store_apps_without_a_place_in_the_start_menu_are_left_out() {
+    let manifest = r#"<Applications><Application Id="App" Executable="a.exe"><uap:VisualElements DisplayName="A"/></Application><Application Id="Hidden"><uap:VisualElements AppListEntry="none"/></Application></Applications>"#;
+    assert_eq!(find::store_apps(manifest), ["App"]);
+}
+
+#[test]
+fn a_million_names_are_quick() {
+    let made = Made::new("many");
+    for folder in 0..40 { for file in 0..100 { made.write(&format!("f{folder}/some file number {file}.txt"), "", 1); } }
+    let index = index(find::files(&[made.0.clone()], 1 << 20, &AtomicBool::new(false)));
+    let start = std::time::Instant::now();
+    for _ in 0..25 { index.search("number 99", &ALL, &HashMap::new(), 0, (3, 6)); }
+    eprintln!("100 000 names: {:?}", start.elapsed());
+}

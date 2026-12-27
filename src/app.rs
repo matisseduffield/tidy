@@ -1,0 +1,786 @@
+//! The popup and the window: what they know, and what happens when something is pressed. How it looks is in the files below.
+
+use eframe::egui::{self, Color32, Id, Key, Painter, PointerButton, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2, pos2, vec2};
+use popup::{
+    look::{self, BLUE, QUIET, ROOM, TEXT, WIDTH, bold, medium, white},
+    motion, paint,
+    platform::{self, Event, Window},
+    sound::Sound,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::Ordering, mpsc},
+    time::{Duration, Instant},
+};
+use tidy::{
+    NAME,
+    icons::Icon,
+    kinds,
+    machine::{self, Heap, Junk, Machine, Space},
+    prefs::{First, Prefs, Speed},
+    scan::{Drive, Progress},
+    startup::{Start, Weight},
+    steam::{self, Game},
+};
+
+mod backup_page;
+mod find_page;
+mod parts;
+#[cfg(test)]
+mod pictures;
+mod popup_page;
+mod settings;
+#[cfg(test)]
+mod tests;
+mod window;
+
+use parts::*;
+
+const MARGIN: f32 = 8.0;
+pub const WINDOW: Vec2 = vec2(860.0, 580.0);
+/// After signing in, when what started along has had time to finish starting. In milliseconds.
+const STARTED: u32 = 90_000;
+/// How often it looks out for what it was asked to tell. In milliseconds.
+const HOUR: u32 = 3_600_000;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Page {
+    Main,
+    Menu,
+    Find,
+    /// What would be cleared, and whether that's right.
+    Ask,
+}
+
+/// What other threads found out.
+enum News {
+    Heaps(Vec<Heap>),
+    Starts(Vec<Start>),
+    Looked(char, Option<Box<Look>>),
+    Cleared(Result<u64, String>),
+    Removed(Taken, Result<(), String>),
+    Weighed(HashMap<String, Weight>),
+    Checked(settings::Found),
+    /// The names of everything that can be found, and when each game was last played. None if it was stopped.
+    Gathered(Option<(Box<tidy::find::Index>, HashMap<u32, u64>)>),
+    Face(String, Option<image::RgbaImage>),
+    Opened(String, Result<(), String>),
+    Offers(Vec<tidy::backup::Offer>),
+    /// A folder that someone picked, and its size.
+    Picked(Option<(PathBuf, u64)>),
+    Copying(String),
+    Copied(String, Result<tidy::backup::Done, tidy::backup::Trouble>),
+    CopiedAll(bool),
+    Copies(String, Vec<tidy::backup::Copy>),
+    WentBack(Result<(), String>),
+}
+
+/// What went to the Recycle Bin.
+#[derive(Clone)]
+struct Taken {
+    letter: char,
+    at: usize,
+    /// None for the folder as a whole.
+    file: Option<String>,
+}
+
+struct Played {
+    /// Its folder on the drive.
+    at: usize,
+    game: Option<Game>,
+    name: String,
+    art: Option<image::RgbaImage>,
+    texture: Option<TextureHandle>,
+}
+
+/// What's on a drive.
+struct Look {
+    drive: Drive,
+    games: Vec<Played>,
+}
+
+struct Toast {
+    words: String,
+    bad: bool,
+    since: Instant,
+}
+
+pub struct App {
+    ctx: egui::Context,
+    window: Window,
+    folder: PathBuf,
+    machine: Arc<dyn Machine>,
+    events: mpsc::Receiver<Event>,
+    tell: mpsc::Sender<News>,
+    news: mpsc::Receiver<News>,
+    prefs: Prefs,
+
+    spaces: Vec<Space>,
+    heaps: Vec<Heap>,
+    starts: Vec<Start>,
+    /// Whether these have been found out at least once.
+    known: (bool, bool),
+    /// How many answers are still on their way.
+    asked: usize,
+    fresh: Option<Instant>,
+    picked: HashSet<Junk>,
+    clearing: bool,
+    looks: HashMap<char, Look>,
+    looking: Option<(char, Arc<Progress>)>,
+    faces: HashMap<String, TextureHandle>,
+    /// The same for what's found and kept safe. None for those without one, or while it's looked for.
+    logos: HashMap<String, Option<TextureHandle>>,
+    finder: find_page::Finder,
+    keeping: backup_page::Keeping,
+    /// How many things are being done on the side.
+    busy: Arc<std::sync::atomic::AtomicUsize>,
+
+    page: Page,
+    /// The page that was drawn last, to see it turn.
+    drawn: Page,
+    /// How long ago the window turned to its page, in seconds. None once everything on it is in place.
+    entering: Option<f32>,
+    panel: Option<window::Panel>,
+    toast: Option<Toast>,
+    along: bool,
+    /// Whether what started along is still to be measured.
+    to_weigh: bool,
+
+    unseen: bool,
+    hushed: bool,
+    open: bool,
+    opened: Instant,
+    had_focus: bool,
+    size: Vec2,
+    /// For tests and pictures: the time it is.
+    frozen: Option<u64>,
+    #[cfg(test)]
+    heard: std::cell::RefCell<Vec<Sound>>,
+}
+
+/// The blocks on their own, for the bar.
+fn tray_picture() -> platform::Picture {
+    let size = platform::icon_size();
+    let dots = (0..size * size).flat_map(|i| {
+        let mut sum = [0u32; 4];
+        for part in 0..64 {
+            let at = |whole: usize, part: usize| (whole as f32 + (part as f32 + 0.5) / 8.0) / size as f32 * 44.0 + 10.0;
+            let (x, y) = (at(i % size, part % 8), at(i / size, part / 8));
+            let hit = BLOCKS.iter().find(|([left, top, wide, high], _)| {
+                const ROUND: f32 = 3.6;
+                let far = |at: f32, from: f32, long: f32| (from + ROUND - at).max(at - (from + long - ROUND)).max(0.0);
+                far(x, *left, *wide).hypot(far(y, *top, *high)) <= ROUND
+            });
+            if let Some((_, colour)) = hit {
+                (0..3).for_each(|c| sum[c] += u32::from(colour[c]));
+                sum[3] += 1;
+            }
+        }
+        let whole = |c: usize| (sum[c] / sum[3].max(1)) as u8;
+        [whole(0), whole(1), whole(2), (sum[3] * 255 / 64) as u8]
+    });
+    platform::Picture { size, dots: dots.collect() }
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, quietly: bool) -> Self {
+        look::style(&cc.egui_ctx);
+        let window = Window::of(cc);
+        let (tell, events) = mpsc::channel();
+        let mut app = Self::with(cc.egui_ctx.clone(), window, std::env::var_os("TIDY_DIR").map_or_else(platform::data_folder, PathBuf::from), machine::find(), events);
+        platform::set_anchor(app.prefs.anchor);
+        platform::set_icon(tray_picture(), NAME.into());
+        let waker = cc.egui_ctx.clone();
+        platform::start_shell(window, move |event| {
+            let _ = tell.send(event);
+            waker.request_repaint();
+        });
+        platform::listen_for(app.prefs.keys.codes());
+        if quietly {
+            app.hushed = true;
+            window.hide_once_drawn();
+            app.to_weigh = true;
+            platform::wake_in(STARTED);
+        } else {
+            app.watch();
+            motion::settle(app.prefs.still);
+            (app.unseen, app.open) = (false, true);
+            app.refresh(true);
+            motion::begin(&cc.egui_ctx, opening());
+            // Windows may have given the focus to nobody.
+            platform::watch();
+        }
+        app
+    }
+
+    fn with(ctx: egui::Context, window: Window, folder: PathBuf, machine: Arc<dyn Machine>, events: mpsc::Receiver<Event>) -> Self {
+        let (tell, news) = mpsc::channel();
+        let prefs = Prefs::load(&folder.join("settings.json"));
+        let kept = tidy::backup::Kept::load(&folder.join("backup.json")).or_else(|| machine.kept()).unwrap_or_default();
+        Self {
+            ctx,
+            window,
+            picked: Junk::ALL.into_iter().filter(|junk| prefs.picks(*junk)).collect(),
+            prefs,
+            folder,
+            machine,
+            events,
+            tell,
+            news,
+            spaces: Vec::new(),
+            heaps: Vec::new(),
+            starts: Vec::new(),
+            known: (false, false),
+            asked: 0,
+            fresh: None,
+            clearing: false,
+            looks: HashMap::new(),
+            looking: None,
+            faces: HashMap::new(),
+            logos: HashMap::new(),
+            finder: Default::default(),
+            keeping: backup_page::Keeping { kept, ..Default::default() },
+            busy: Default::default(),
+            page: Page::Main,
+            drawn: Page::Main,
+            entering: None,
+            panel: None,
+            toast: None,
+            along: false,
+            to_weigh: false,
+            unseen: true,
+            hushed: false,
+            open: false,
+            opened: Instant::now(),
+            had_focus: false,
+            size: Vec2::ZERO,
+            frozen: None,
+            #[cfg(test)]
+            heard: Default::default(),
+        }
+    }
+
+    fn now(&self) -> u64 {
+        self.frozen.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs())
+    }
+
+    // ------------------------------------------------------------ finding out
+
+    /// Does something on the side and sends back what came of it.
+    fn aside(&self, work: impl FnOnce(&dyn Machine) -> News + Send + 'static) {
+        let (machine, tell, ctx, busy) = (self.machine.clone(), self.tell.clone(), self.ctx.clone(), self.busy.clone());
+        busy.fetch_add(1, Ordering::Relaxed);
+        std::thread::spawn(move || {
+            let _ = tell.send(work(&*machine));
+            busy.fetch_sub(1, Ordering::Relaxed);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Brings the numbers of the popup up to date, unless that was done just now.
+    fn refresh(&mut self, sure: bool) {
+        self.spaces = self.machine.drives(self.prefs.usb);
+        if self.asked > 0 || !sure && self.fresh.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+            return;
+        }
+        (self.asked, self.fresh) = (2, Some(Instant::now()));
+        let rules = self.prefs.rules();
+        self.aside(move |machine| News::Heaps(machine.heaps(rules)));
+        let weights = self.prefs.weights.clone();
+        self.aside(move |machine| News::Starts(machine.starts(&weights)));
+    }
+
+    /// If the rules changed while the answers were on their way.
+    fn ask_again(&mut self) {
+        if self.asked == 0 && self.fresh.is_none() {
+            self.refresh(true);
+        }
+    }
+
+    /// Goes through a whole drive, unless that's being done.
+    fn look_at(&mut self, letter: char) {
+        if self.looking.as_ref().is_some_and(|(which, _)| *which == letter) {
+            return;
+        }
+        self.stop_looking();
+        self.looks.remove(&letter);
+        let progress = Arc::new(Progress::default());
+        self.looking = Some((letter, progress.clone()));
+        let speed = self.prefs.speed;
+        self.aside(move |machine| {
+            let look = machine.look(letter, speed, &progress).map(|drive| {
+                let known = machine.games();
+                let games = drive.games().into_iter().map(|at| {
+                    let folder = drive.path(at);
+                    let game = known.iter().find(|game| steam::same(&game.folder, &folder)).cloned();
+                    let name = game.as_ref().map_or_else(|| drive.folders[at].name.clone(), |game| game.name.clone());
+                    // Only the biggest get a tile of their own.
+                    let big = drive.folders[at].total() * 25 >= drive.folders[0].total();
+                    let art = game.as_ref().filter(|_| big).and_then(|game| machine.art(game.app)).map(|art| {
+                        let wide = art.width().min(460);
+                        let high = (wide * art.height() / art.width().max(1)).max(1);
+                        image::imageops::resize(&art, wide, high, image::imageops::FilterType::Triangle)
+                    });
+                    Played { at, game, name, art, texture: None }
+                });
+                Box::new(Look { games: games.collect(), drive })
+            });
+            News::Looked(letter, look)
+        });
+    }
+
+    fn stop_looking(&mut self) {
+        if let Some((_, progress)) = self.looking.take() {
+            progress.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn take_news(&mut self) {
+        while let Ok(news) = self.news.try_recv() {
+            match news {
+                News::Heaps(heaps) => {
+                    (self.heaps, self.known.0, self.asked) = (heaps, true, self.asked.saturating_sub(1));
+                    self.ask_again();
+                }
+                News::Starts(starts) => {
+                    (self.starts, self.known.1, self.asked) = (starts, true, self.asked.saturating_sub(1));
+                    self.faces.clear();
+                    self.sort_starts();
+                    self.ask_again();
+                }
+                News::Looked(letter, Some(mut look)) if self.looking.as_ref().is_some_and(|(which, _)| *which == letter) => {
+                    for game in &mut look.games {
+                        game.texture = game.art.take().map(|art| {
+                            let dots = egui::ColorImage::from_rgba_unmultiplied([art.width() as usize, art.height() as usize], art.as_raw());
+                            self.ctx.load_texture("game", dots, egui::TextureOptions::LINEAR)
+                        });
+                    }
+                    self.looks.insert(letter, *look);
+                    self.machine.rest();
+                    self.looking = None;
+                    if let Some(panel) = &mut self.panel {
+                        panel.start_over(&self.ctx);
+                    }
+                }
+                // Stopped, and by now something else may be going on.
+                News::Looked(..) => {}
+                News::Cleared(end) => {
+                    self.clearing = false;
+                    match end {
+                        Ok(0) => self.say("Everything’s still in use"),
+                        Ok(size) => {
+                            self.say(format!("Cleared {}", kinds::size(size)));
+                            self.sound(Sound::Done);
+                            if self.open {
+                                motion::begin(&self.ctx, cleared());
+                            }
+                        }
+                        Err(why) => self.say_bad(why),
+                    }
+                    self.refresh(true);
+                }
+                News::Removed(taken, Ok(())) => {
+                    if let Some(look) = self.looks.get_mut(&taken.letter) {
+                        look.drive.take(taken.at, taken.file.as_deref());
+                        look.games.retain(|game| look.drive.folders[game.at].total() > 0);
+                    }
+                    if let Some(panel) = &mut self.panel {
+                        panel.selected = None;
+                    }
+                    self.say("In the Recycle Bin");
+                    self.sound(Sound::Done);
+                    self.refresh(true);
+                }
+                News::Removed(_, Err(why)) => self.say_bad(why),
+                News::Weighed(weights) => {
+                    self.prefs.weights.extend(weights);
+                    self.keep_prefs();
+                    self.fresh = None;
+                }
+                News::Gathered(found) => self.gathered(found),
+                News::Face(id, face) => {
+                    let texture = face.map(|face| {
+                        let dots = egui::ColorImage::from_rgba_unmultiplied([face.width() as usize, face.height() as usize], face.as_raw());
+                        self.ctx.load_texture("face", dots, egui::TextureOptions::LINEAR)
+                    });
+                    self.logos.insert(id, texture);
+                }
+                News::Opened(id, end) => self.opened_hit(id, end),
+                News::Offers(mut offers) => {
+                    offers.retain(|offer| !self.keeping.kept.has(offer));
+                    self.keeping.offers = Some(offers);
+                }
+                News::Picked(picked) => self.picked_folder(picked),
+                News::Copying(name) => {
+                    if let Some(copying) = &mut self.keeping.copying {
+                        copying.0 = name;
+                    }
+                }
+                News::Copied(folder, end) => self.copied(&folder, end),
+                News::CopiedAll(sure) => self.copied_all(sure),
+                News::Copies(folder, copies) => self.keeping.copies = Some((folder, copies)),
+                News::WentBack(end) => self.went_back(end),
+                News::Checked(found) => {
+                    for (title, words) in self.judge(found) {
+                        platform::notify(tray_picture(), title, words);
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ what comes in from outside
+
+    fn take_events(&mut self) {
+        while let Ok(event) = self.events.try_recv() {
+            match event {
+                Event::Opened { .. } | Event::Keys => {
+                    motion::settle(self.prefs.still);
+                    self.page = if event == (Event::Opened { menu: true }) { Page::Menu } else { Page::Main };
+                    if event == Event::Keys {
+                        // The window may be open. It makes room for this.
+                        if self.panel.take().is_some() {
+                            self.put_away();
+                        }
+                        self.size = Vec2::ZERO;
+                        self.begin_find();
+                    }
+                    // If it closed with a button held down, nobody heard it being let go.
+                    self.ctx.input_mut(|i| i.pointer = Default::default());
+                    (self.hushed, self.unseen, self.open, self.toast) = (false, true, true, None);
+                    (self.opened, self.had_focus) = (Instant::now(), false);
+                    if !self.machine.pretends() {
+                        self.along = platform::starts_with_windows();
+                    }
+                    self.refresh(false);
+                    let here = platform::anchor();
+                    if self.prefs.anchor != here {
+                        self.prefs.anchor = here;
+                        self.keep_prefs();
+                    }
+                }
+                Event::Shown => {
+                    self.unseen = false;
+                    self.drawn = self.page;
+                    motion::begin(&self.ctx, opening());
+                    self.sound(Sound::Open);
+                }
+                Event::Beside if self.panel.is_some() => {}
+                Event::Beside => self.close(),
+                Event::Closed => self.put_away(),
+                Event::Due => {
+                    // It's awake now anyway, so a lost icon never stays away for long.
+                    platform::check_icon();
+                    if std::mem::take(&mut self.to_weigh) {
+                        self.aside(|machine| News::Weighed(machine.weigh()));
+                    }
+                    self.check();
+                    self.copy_if_due();
+                    if self.prefs.keys != tidy::prefs::Keys::None {
+                        // So that everything's there at the first press.
+                        self.gather();
+                    }
+                    self.watch();
+                }
+                Event::Middle | Event::Locked => {}
+            }
+        }
+        self.take_news();
+    }
+
+    fn keep_prefs(&mut self) {
+        if let Err(why) = self.prefs.save(&self.folder.join("settings.json")) {
+            self.say_bad(format!("Not saved. {why}"));
+        }
+    }
+
+    fn say(&mut self, words: impl Into<String>) {
+        self.toast = Some(Toast { words: words.into(), bad: false, since: Instant::now() });
+    }
+
+    fn sound(&self, sound: Sound) {
+        if self.prefs.sounds > 0 {
+            sound.play(self.prefs.sounds.min(100));
+            #[cfg(test)]
+            self.heard.borrow_mut().push(sound);
+        }
+    }
+
+    fn say_bad(&mut self, words: impl Into<String>) {
+        self.sound(Sound::No);
+        self.toast = Some(Toast { words: words.into(), bad: true, since: Instant::now() });
+    }
+
+    // ------------------------------------------------------------ clearing
+
+    fn heap(&self, junk: Junk) -> u64 {
+        self.heaps.iter().find(|heap| heap.junk == junk).map_or(0, |heap| heap.size)
+    }
+
+    fn is_picked(&self, junk: Junk) -> bool {
+        self.picked.contains(&junk) && self.heap(junk) > 0
+    }
+
+    fn picked_size(&self) -> u64 {
+        Junk::ALL.into_iter().filter(|junk| self.is_picked(*junk)).map(|junk| self.heap(junk)).sum()
+    }
+
+    /// Only after a yes. The Recycle Bin comes first, so what's moved there now stays there.
+    fn clear(&mut self) {
+        let heaps: Vec<Heap> = self.heaps.iter().filter(|heap| self.is_picked(heap.junk)).cloned().collect();
+        if self.clearing || heaps.is_empty() {
+            return;
+        }
+        self.clearing = true;
+        self.aside(move |machine| {
+            let ends: Vec<_> = heaps.iter().map(|heap| machine.clear(heap)).collect();
+            let sum = ends.iter().flatten().sum();
+            News::Cleared(if sum == 0 { ends.into_iter().collect::<Result<Vec<_>, _>>().map(|_| 0) } else { Ok(sum) })
+        });
+    }
+
+    // ------------------------------------------------------------ a frame
+
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        if ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close();
+        }
+        if self.panel.is_some() {
+            self.draw_window(ui);
+            if self.panel.is_some() {
+                let size = (WINDOW * ctx.pixels_per_point()).round();
+                self.window.centre((size.x as i32, size.y as i32));
+            }
+            return;
+        }
+        let whole = self.whole();
+        let sheet = Rect::from_min_size(Pos2::ZERO, whole).shrink(ROOM);
+        let (focused, escape, beside) = ctx.input(|i| {
+            let beside = i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| !sheet.contains(at));
+            (i.viewport().focused == Some(true), i.key_pressed(Key::Escape), beside)
+        });
+        let left = !focused && self.had_focus && self.opened.elapsed() > Duration::from_millis(250);
+        if focused && !self.had_focus {
+            self.had_focus = true;
+            platform::has_focus();
+        }
+        let back = escape && (self.page == Page::Ask || self.page == Page::Find && !self.finder.typed.is_empty());
+        if back {
+            if self.page == Page::Find { self.finder.typed.clear() } else { self.page = Page::Main }
+        }
+        let gone = escape && !back || beside || left;
+        if gone {
+            self.close();
+        } else if !focused && self.had_focus {
+            ctx.request_repaint_after(Duration::from_millis(260).saturating_sub(self.opened.elapsed()));
+        }
+        let open = if self.unseen { 0.0 } else { motion::run(&ctx, opening(), motion::SMOOTH).map_or(1.0, |gone| motion::ease(gone / motion::SMOOTH)) };
+        if std::mem::replace(&mut self.drawn, self.page) != self.page {
+            motion::begin(&ctx, flipped());
+            self.sound(Sound::Page);
+        }
+        let flip = motion::run(&ctx, flipped(), motion::SMOOTH).map_or(1.0, |gone| motion::ease(gone / motion::SMOOTH));
+        egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
+            let sheet = sheet.translate(vec2(0.0, motion::near(ui.ctx(), 8.0 * (1.0 - open))));
+            ui.multiply_opacity(open);
+            look::sheet(ui.painter(), sheet);
+            // Another page of the popup comes in while its box is already there.
+            let mut page = part(ui, ui.max_rect());
+            page.multiply_opacity(flip);
+            let whole = std::mem::replace(ui, page);
+            let sheet = sheet.translate(vec2(motion::near(ui.ctx(), 10.0 * (1.0 - flip) * if self.page == Page::Main { -1.0 } else { 1.0 }), 0.0));
+            match self.page {
+                Page::Menu => self.menu(ui, sheet),
+                Page::Main => self.main(ui, sheet),
+                Page::Ask => self.ask(ui, sheet),
+                Page::Find => self.find(ui, sheet),
+            }
+            *ui = whole;
+            self.draw_toast(ui, sheet);
+        });
+        if self.panel.is_some() {
+            // It becomes another window from the next frame on.
+            return;
+        }
+        let size = if gone { whole } else { self.whole() };
+        let size = (size * ctx.pixels_per_point()).round();
+        if size != self.size {
+            self.size = size;
+            ctx.request_repaint();
+        }
+        if !self.hushed {
+            self.window.place(Some((size.x as i32, size.y as i32)));
+        }
+    }
+
+    fn draw_toast(&mut self, ui: &egui::Ui, area: Rect) {
+        let Some(toast) = &self.toast else { return };
+        let long = if toast.bad { 5.0 } else { 2.2 };
+        let gone = toast.since.elapsed().as_secs_f32();
+        if gone > long {
+            self.toast = None;
+            return;
+        }
+        ui.ctx().request_repaint_after(Duration::from_secs_f32((long - 0.2 - gone).max(0.016)));
+        let there = if motion::calm() { 1.0 } else { motion::ease(gone / 0.14).min((long - gone) / 0.2).clamp(0.0, 1.0) };
+        let mut painter = ui.painter().clone();
+        painter.multiply_opacity(there);
+        let ink = if toast.bad { WARM } else { TEXT };
+        let mut job = egui::text::LayoutJob::simple(toast.words.clone(), bold(13.0), ink, area.width() - 56.0);
+        job.halign = egui::Align::Center;
+        let galley = painter.layout_job(job);
+        let size = galley.size() + vec2(30.0, 17.0);
+        let rect = Rect::from_center_size(pos2(area.center().x, area.bottom() - 14.0 - size.y / 2.0 + 4.0 * (1.0 - there)), size);
+        painter.add(look::SHADOW.as_shape(rect, round(12.0)));
+        painter.rect(rect, round(12.0), RAISED, Stroke::new(1.0, white(26)), egui::StrokeKind::Inside);
+        painter.galley(pos2(rect.center().x, rect.center().y - galley.size().y / 2.0), galley, ink);
+    }
+
+    fn close(&mut self) {
+        self.put_away();
+        if self.panel.take().is_some() {
+            self.window.gather();
+            self.page = Page::Main;
+        } else {
+            self.window.hide();
+        }
+    }
+
+    fn put_away(&mut self) {
+        (self.had_focus, self.open) = (false, false);
+        // Nobody's waiting for it any more.
+        self.stop_looking();
+        if !self.prefs.keep_maps {
+            self.looks.clear();
+        }
+        self.machine.rest();
+    }
+
+    fn open_window(&mut self, section: window::Section, letter: Option<char>) {
+        let letter = letter.or(self.spaces.first().map(|space| space.letter)).unwrap_or('C');
+        self.panel = Some(window::Panel::at(section, letter));
+        (self.page, self.open, self.toast) = (Page::Main, true, None);
+        self.window.spread();
+        self.size = Vec2::ZERO;
+        self.ctx.request_repaint();
+    }
+
+    fn flip_along(&mut self) {
+        if self.machine.pretends() {
+            self.along = !self.along;
+            return;
+        }
+        if !self.machine.may_start_along() {
+            return self.say_bad("Only looking");
+        }
+        if platform::set_starts_with_windows(!self.along).is_err() {
+            self.say_bad("Windows refused that");
+        }
+        self.along = platform::starts_with_windows();
+    }
+
+    fn quit(&mut self) {
+        self.window.hide();
+        platform::leave()
+    }
+
+    /// An app's own logo, or its first letter.
+    fn logo(&mut self, painter: &Painter, rect: Rect, start: &Start, ink: f32) {
+        let mut painter = painter.clone();
+        painter.multiply_opacity(ink);
+        let Some(picture) = &start.picture else { return letter(&painter, rect, rect.width() * 0.27, &start.name, own_colour(&start.name)) };
+        let texture = self.faces.entry(start.id()).or_insert_with(|| {
+            let dots = egui::ColorImage::from_rgba_unmultiplied([picture.width() as usize, picture.height() as usize], picture.as_raw());
+            painter.ctx().load_texture("logo", dots, egui::TextureOptions::LINEAR)
+        });
+        cover(&painter, rect, egui::CornerRadius::ZERO, texture, Color32::WHITE);
+    }
+}
+
+impl eframe::App for App {
+    /// Also runs while the popup is hidden.
+    fn logic(&mut self, _: &egui::Context, _: &mut eframe::Frame) {
+        self.take_events();
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        self.draw(ui);
+    }
+
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+}
+
+/// How far something on a page is in its place, from 0 to 1. The first is there before the next.
+fn enter(entering: Option<f32>, at: usize) -> f32 {
+    entering.map_or(1.0, |gone| motion::ease((gone - at.min(12) as f32 * 0.022) / motion::SMOOTH))
+}
+
+/// A size that counts on to what it is now, instead of jumping there.
+fn counting(ctx: &egui::Context, name: &str, size: u64) -> u64 {
+    let here = motion::follow(ctx, Id::unique(("counting", name)), size as f32, 0.35);
+    if here == size as f32 { size } else { here as u64 }
+}
+
+/// The popup's other page.
+fn flipped() -> Id {
+    Id::unique("flipped")
+}
+
+/// Something was just cleared.
+fn cleared() -> Id {
+    Id::unique("cleared")
+}
+
+fn opening() -> Id {
+    Id::unique("opening")
+}
+
+/// How far the wheel turned in this frame, up being more.
+fn notches(ctx: &egui::Context) -> f32 {
+    ctx.input(|i| {
+        let turned = i.events.iter().filter_map(|event| match event {
+            egui::Event::MouseWheel { unit, delta, .. } => Some(match unit {
+                egui::MouseWheelUnit::Point => delta.y / 50.0,
+                egui::MouseWheelUnit::Line => delta.y,
+                egui::MouseWheelUnit::Page => delta.y * 5.0,
+            }),
+            _ => None,
+        });
+        turned.sum()
+    })
+}
+
+/// A list that may be longer than its room. The wheel moves it over `area`. Gives back how far down it is.
+fn roll(ui: &egui::Ui, id: Id, scroll: &mut f32, area: Rect, all: f32, step: f32) -> f32 {
+    let more = (all - area.height()).max(0.0);
+    if more > 0.0 && ui.rect_contains_pointer(area) {
+        *scroll -= notches(ui.ctx()) * step;
+    }
+    *scroll = scroll.clamp(0.0, more);
+    motion::follow(ui.ctx(), id, *scroll, motion::QUICK).min(more)
+}
+
+fn scroll_bar(painter: &Painter, area: Rect, all: f32, at: f32) {
+    let more = all - area.height();
+    if more > 0.5 {
+        let track = Rect::from_min_max(pos2(area.right() - 6.0, area.top() + 6.0), pos2(area.right() - 3.0, area.bottom() - 6.0));
+        let long = track.height() * area.height() / all;
+        painter.rect_filled(Rect::from_min_size(track.min + vec2(0.0, (track.height() - long) * at / more), vec2(3.0, long)), round(2.0), white(46));
+    }
+}
+
+fn junk_look(junk: Junk) -> (Icon, Color32) {
+    match junk {
+        Junk::Bin => (Icon::Trash, GREY),
+        Junk::Temporary => (Icon::Clock, BLUE),
+        Junk::Reports => (Icon::Bug, TEAL),
+        Junk::Leftovers => (Icon::Game, VIOLET),
+        Junk::Downloads => (Icon::Down, PINK),
+        Junk::Zips => (Icon::Zip, ORANGE),
+    }
+}

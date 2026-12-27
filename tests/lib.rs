@@ -1,0 +1,279 @@
+use std::{fs, path::{Path, PathBuf}, time::{Duration, SystemTime}};
+use tidy::{clean::{self, Rules}, kinds::{self, Kind}, scan::{self, Progress}, startup::{self, Weight}};
+
+struct Made(PathBuf);
+impl Made {
+    fn new(name: &str) -> Self {
+        let at = std::env::temp_dir().join(format!("tidy-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&at);
+        fs::create_dir_all(&at).unwrap();
+        Self(at)
+    }
+    /// Takes no real room: only its size is set.
+    fn file(&self, path: &str, size: u64) -> PathBuf {
+        let at = self.0.join(path);
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        fs::File::create(&at).unwrap().set_len(size).unwrap();
+        at
+    }
+}
+impl Drop for Made { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+
+fn made_up_drive() -> Made {
+    let made = Made::new(&format!("{:?}", std::thread::current().id()));
+    made.file("Program Files (x86)/Steam/steamapps/common/Ridgeline/data/world.pak", 900 << 20);
+    made.file("Program Files (x86)/Steam/steamapps/common/Ridgeline/intro.mp4", 60 << 20);
+    made.file("Program Files (x86)/Steam/steam.exe", 5 << 20);
+    made.file("Program Files/Epic Games/Orbiter/orbiter.exe", 300 << 20);
+    made.file("Program Files/Epic Games/Launcher/launcher.exe", 20 << 20);
+    made.file("Windows/System32/a.dll", 7 << 20);
+    made.file("pagefile.sys", 100 << 20);
+    made.file("Users/sam/Videos/holiday.MKV", 400 << 20);
+    made.file("Users/sam/Pictures/cat.jpg", 3 << 20);
+    made.file("Users/sam/AppData/Local/x.bin", 9 << 20);
+    made.file("Users/sam/notes.txt", 11);
+    made
+}
+
+#[test]
+fn adds_up_by_kind_the_same_with_one_or_many_helpers() {
+    let made = made_up_drive();
+    for helpers in [1, 8] {
+        let drive = scan::drive(&made.0, helpers, &Progress::default()).unwrap();
+        let mb = |kind: Kind| drive.folders[0].sizes[kind as usize] >> 20;
+        assert_eq!([Kind::Games, Kind::Videos, Kind::Apps, Kind::Windows, Kind::Photos].map(mb), [1260, 400, 34, 107, 3]);
+        assert_eq!(drive.folders[0].sizes[Kind::Other as usize], 11);
+        assert_eq!(drive.shut, 0);
+        let games: Vec<_> = drive.games().iter().map(|&at| (drive.folders[at].name.clone(), drive.folders[at].total() >> 20)).collect();
+        assert_eq!(games, [("Ridgeline".to_owned(), 960), ("Orbiter".to_owned(), 300)]);
+        assert!(drive.path(drive.games()[0]).ends_with("steamapps/common/Ridgeline"));
+    }
+}
+
+#[test]
+fn stops_when_told() {
+    let made = made_up_drive();
+    let progress = Progress::default();
+    progress.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(scan::drive(&made.0, 4, &progress).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn links_are_not_followed() {
+    let made = made_up_drive();
+    let before = scan::drive(&made.0, 4, &Progress::default()).unwrap().folders[0].total();
+    std::os::unix::fs::symlink(&made.0, made.0.join("Users/circle")).unwrap();
+    assert_eq!(scan::drive(&made.0, 4, &Progress::default()).unwrap().folders[0].total(), before);
+}
+
+#[test]
+fn a_folder_called_common_is_not_a_game() {
+    let parts = |p: &str| p.split('/').map(str::to_owned).collect::<Vec<_>>();
+    assert_eq!(kinds::of_folder(&parts("Users/sam/common/x")), None);
+    assert_eq!(kinds::of_folder(&parts("SteamLibrary/steamapps/common")), None);
+    assert_eq!(kinds::of_folder(&parts("SteamLibrary/steamapps/common/Orbiter")), Some(Kind::Games));
+}
+
+#[test]
+fn sizes_read_well() {
+    assert_eq!([500 << 20, 9 << 30, 388 << 30, 1863 << 30].map(kinds::size), ["500 MB", "9 GB", "388 GB", "1.82 TB"]);
+}
+
+fn later(days: u64) -> SystemTime { SystemTime::now() + Duration::from_secs(days * 86_400) }
+
+#[test]
+fn only_old_files_are_offered_and_only_those_are_cleared() {
+    let made = Made::new("clean");
+    let old = made.file("temp/a/old.tmp", 1000);
+    let keep = made.file("beside/keep.txt", 5);
+    let temp = made.0.join("temp");
+    assert_eq!(clean::pile(&temp, SystemTime::now(), Rules::default()).total(), 0, "nothing new is offered");
+    let pile = clean::pile(&temp, later(3), Rules::default());
+    assert_eq!(pile.total(), 1000);
+    let fresh = made.file("temp/late.tmp", 50);
+    assert_eq!(clean::clear(&pile, later(3)), 1000);
+    assert!(!old.exists() && fresh.exists() && keep.exists() && temp.exists());
+}
+
+#[test]
+fn nothing_outside_the_place_or_changed_since_is_cleared() {
+    let made = Made::new("outside");
+    let keep = made.file("beside/keep.txt", 5);
+    let changed = made.file("temp/changed.tmp", 10);
+    let temp = made.0.join("temp");
+    let sly = temp.join("../beside/keep.txt");
+    let mut pile = clean::pile(&temp, later(3), Rules::default());
+    pile.files.push((sly, 5));
+    fs::write(&changed, "now it is longer than it was").unwrap();
+    assert_eq!(clean::clear(&pile, later(3)), 0);
+    assert!(keep.exists() && changed.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_out_of_temp_is_left_alone() {
+    let made = Made::new("link");
+    let keep = made.file("beside/keep.txt", 5);
+    fs::create_dir_all(made.0.join("temp")).unwrap();
+    std::os::unix::fs::symlink(made.0.join("beside"), made.0.join("temp/way-out")).unwrap();
+    let pile = clean::pile(&made.0.join("temp"), later(3), Rules::default());
+    assert!(pile.files.is_empty());
+    assert!(Path::exists(&keep));
+}
+
+#[test]
+fn start_up_lines() {
+    for (line, program) in [
+        (r#""C:\Program Files\Orbiter\orbiter.exe" --quiet"#, r"C:\Program Files\Orbiter\orbiter.exe"),
+        (r"C:\Program Files\Kart Club\kart.exe /background", r"C:\Program Files\Kart Club\kart.exe"),
+        (r"C:\a.exe.old\Blade.EXE", r"C:\a.exe.old\Blade.EXE"),
+        ("rundll32 thing.dll", "rundll32"),
+        ("", ""),
+    ] { assert_eq!(startup::program(line), program) }
+}
+
+#[test]
+fn on_and_off_the_way_windows_writes_it() {
+    assert!(startup::is_on(None) && startup::is_on(Some(&[])) && startup::is_on(Some(&[2, 0])) && startup::is_on(Some(&[6])));
+    assert!(!startup::is_on(Some(&[3, 0])) && !startup::is_on(Some(&[7])));
+    for on in [true, false] { assert_eq!(startup::is_on(Some(&startup::remember(on, 1))), on) }
+}
+
+#[test]
+fn heavy_or_light() {
+    assert_eq!([50, 400, 1200].map(startup::weight), [Weight::Light, Weight::Medium, Weight::Heavy]);
+    assert_eq!([20 << 20, 100 << 20, 600 << 20].map(startup::guess), [Weight::Light, Weight::Medium, Weight::Heavy]);
+}
+
+#[test]
+fn the_map_is_full_and_nothing_overlaps() {
+    for sizes in [vec![388, 124, 96, 62, 41, 31], vec![1], vec![1000, 1, 1, 1], vec![5; 12]] {
+        let tiles = tidy::map::squares(&sizes, 628.0, 408.0);
+        assert_eq!(tiles.len(), sizes.len());
+        assert!((tiles.iter().map(|t| t[2] * t[3]).sum::<f32>() - 628.0 * 408.0).abs() < 50.0);
+        for (i, a) in tiles.iter().enumerate() {
+            assert!(a[0] >= -0.1 && a[1] >= -0.1 && a[0] + a[2] <= 628.1 && a[1] + a[3] <= 408.1 && a[2].min(a[3]) > 20.0, "{sizes:?} {a:?}");
+            for b in &tiles[i + 1..] {
+                let over = |at: usize| (a[at] + a[at + 2]).min(b[at] + b[at + 2]) - a[at].max(b[at]);
+                assert!(over(0) < 0.1 || over(1) < 0.1);
+            }
+        }
+    }
+}
+
+#[test]
+fn only_ones_own_things_can_be_removed() {
+    use tidy::tiles::may_remove;
+    let yes = |p: &str| may_remove(&p.split('/').map(str::to_owned).collect::<Vec<_>>());
+    for p in ["Users/sam/Videos/holiday.mkv", "Users/sam/Documents/old", "Users/sam/Downloads/x.zip", "Backups/2019", "clip.mkv"] { assert!(yes(p), "{p}") }
+    for p in ["", "Users", "Users/sam", "Users/sam/Videos", "Users/sam/AppData/Local/x", "Users/sam/.ssh/key", "Windows/System32", "Program Files/x", "pagefile.sys", "$Recycle.Bin/x",
+        "ProgramData/x", "SteamLibrary/steamapps/common/Orbiter", "Backups", "Users/sam/OneDrive", "Users/sam/OneDrive/Documents", "SteamLibrary/steamapps"] { assert!(!yes(p), "{p}") }
+}
+
+#[test]
+fn going_inside_skips_folders_with_only_one_thing() {
+    let made = made_up_drive();
+    let drive = scan::drive(&made.0, 4, &Progress::default()).unwrap();
+    let (at, tiles) = tidy::tiles::inside(&drive, Kind::Videos, 0);
+    assert!(drive.path(at).ends_with("Users/sam/Videos"));
+    assert_eq!(tiles.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["holiday.MKV"]);
+}
+
+#[test]
+fn steam_games_are_known_and_leftovers_found() {
+    let made = Made::new("steam");
+    fs::create_dir_all(made.0.join("steamapps/common/Orbiter")).unwrap();
+    made.file("steamapps/common/Gone/left.bin", 2000);
+    made.file("steamapps/common/Steamworks Shared/x.bin", 2000);
+    fs::write(made.0.join("steamapps/appmanifest_102.acf"), "\"AppState\"\n{\n\"appid\" \"102\"\n\"name\" \"Orbiter\"\n\"installdir\" \"orbiter\"\n\"LastPlayed\" \"1798300000\"\n}").unwrap();
+    let games = tidy::steam::games(&made.0);
+    assert_eq!((games.len(), games[0].app, games[0].last), (1, 102, 1_798_300_000));
+    assert_eq!(tidy::steam::leftovers(&made.0), [made.0.join("steamapps/common/Gone")]);
+    // A list that can't be read whole says nothing about what's left over.
+    fs::write(made.0.join("steamapps/appmanifest_103.acf"), "broken").unwrap();
+    assert!(tidy::steam::leftovers(&made.0).is_empty());
+}
+
+#[test]
+fn a_zip_counts_as_opened_when_its_folder_is_beside_it() {
+    let made = Made::new("zips");
+    let zip = made.file("one.zip", 100);
+    made.file("one/a.txt", 1);
+    let other = made.file("two.zip", 100);
+    let (old, zips) = clean::downloads(&made.0, later(200), Rules::default());
+    assert_eq!(zips.files, [(zip, 100)]);
+    assert_eq!(old.files, [(other, 100)], "a folder is left alone");
+    assert!(clean::downloads(&made.0, later(30), Rules::default()).0.files.is_empty());
+}
+
+#[test]
+fn start_up_names_say_which_app_it_is() {
+    for (own, key, name) in [
+        (Some("Update"), "NightChat", "Night Chat"),
+        (Some("https://orbiter.example"), "Orbiter", "Orbiter"),
+        (Some("orbiter.com"), "Orbiter Tools", "Orbiter Tools"),
+        (Some("Kart Club"), "kart_x", "Kart Club"),
+        (None, "SecurityHealth", "Windows Security"),
+        (None, "BrowserAutoLaunch_0123456789ABCDEF0123", "Browser Auto Launch"),
+        (None, "iTunesHelper", "iTunes Helper"),
+    ] { assert_eq!(startup::name(own, key), name) }
+}
+
+#[test]
+fn the_app_behind_an_updater() {
+    assert_eq!(startup::started_by(r#""C:\x\Update.exe" --processStart Chat.exe --quiet"#), Some("Chat.exe"));
+    assert_eq!(startup::started_by(r#"C:\x\Update.exe --processStart "Night Chat.exe""#), Some("Night Chat.exe"));
+    assert_eq!(startup::started_by(r"C:\x\Update.exe --processStart ..\..\y.exe"), None);
+    assert_eq!(startup::started_by(r"C:\x\chat.exe"), None);
+}
+
+#[test]
+fn store_apps() {
+    let manifest = r#"<Package><Applications>
+        <Application Id="Main" Executable="a.exe"><Extensions><desktop:StartupTask TaskId="First" Enabled="true"/></Extensions></Application>
+        <Application Executable="b.exe" Id="Other"><uap5:StartupTask TaskId="Second"/></Application></Applications></Package>"#;
+    assert_eq!(startup::store_app(manifest, "First").as_deref(), Some("Main"));
+    assert_eq!(startup::store_app(manifest, "Second").as_deref(), Some("Other"));
+    assert_eq!(startup::store_app(manifest, "Third"), None);
+    assert_eq!(startup::family("Sam.Chat_1.2.3.0_x64__abc123").as_deref(), Some("Sam.Chat_abc123"));
+    assert_eq!(startup::family("Sam.Chat_1.2.3.0_neutral_split.scale-100_abc123"), None);
+    assert_eq!([0, 1, 2, 3, 4, 9].map(startup::store_is_on), [Some(false), Some(false), Some(true), Some(false), Some(true), None]);
+}
+
+#[test]
+fn how_long_things_are_left_alone() {
+    let made = Made::new("rules");
+    made.file("temp/a.tmp", 10);
+    let (temp, week) = (made.0.join("temp"), Rules::days(7, 180));
+    assert_eq!(clean::pile(&temp, later(3), week).total(), 0);
+    let pile = clean::pile(&temp, later(8), week);
+    assert_eq!(pile.total(), 10);
+    assert_eq!(clean::clear(&pile, later(3)), 0, "the same rule holds when it's cleared");
+    assert_eq!(clean::pile(&temp, later(1), Rules::days(0, 0)).total(), 0, "never less than two days");
+    assert!(clean::downloads(&temp, later(20), Rules::days(0, 0)).0.files.is_empty());
+}
+
+#[test]
+fn settings_from_an_older_version_still_load() {
+    use tidy::prefs::Prefs;
+    let made = Made::new("prefs");
+    let at = made.0.join("settings.json");
+    fs::write(&at, r#"{"anchor":[5,6],"weights":{"Mine/x":"Heavy"}}"#).unwrap();
+    let mut prefs = Prefs::load(&at);
+    assert_eq!((prefs.anchor, prefs.rest_days, prefs.keep_maps, prefs.watches()), (Some((5, 6)), 2, true, false));
+    (prefs.full_at, prefs.still) = (10, true);
+    prefs.save(&at).unwrap();
+    assert_eq!(Prefs::load(&at), prefs);
+    prefs.reset();
+    assert!(prefs.full_at == 0 && !prefs.still && prefs.anchor.is_some() && prefs.weights.len() == 1);
+}
+
+#[test]
+fn the_same_name_twice_is_told_apart() {
+    use startup::{Place, Start};
+    let one = |place, key: &str, name: &str| Start { place, key: key.into(), name: name.into(), on: true, weight: None, picture: None };
+    let mut all = [one(Place::Mine, "CloudDrive", "Sam CloudDrive"), one(Place::Mine, "CloudDriveSetup", "Sam CloudDrive"), one(Place::Mine, "Chat", "Chat"), one(Place::Store, "Sam.Chat_x\\Task", "Chat"), one(Place::Old, "Kart_1", "Kart Club")];
+    startup::tell_apart(&mut all);
+    assert_eq!(all.map(|start| start.name), ["Sam CloudDrive", "Cloud Drive Setup", "Chat", "Chat (Store)", "Kart Club"]);
+}

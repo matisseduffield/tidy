@@ -1,0 +1,540 @@
+//! The windows without a window: frames are run by hand on a made-up PC, and what's drawn is read back.
+
+use super::pictures::Paper;
+use super::*;
+use eframe::egui::{Event as E, RawInput, Shape};
+use machine::MadeUp;
+use window::Section;
+
+pub struct Screen {
+    pub ctx: egui::Context,
+    pub app: App,
+    pub pc: Arc<MadeUp>,
+    tell: mpsc::Sender<Event>,
+    time: f64,
+    pub texts: Vec<(String, Rect)>,
+    pub paper: Paper,
+    delay: Duration,
+    folder: PathBuf,
+}
+
+impl Screen {
+    pub fn new(scale: f32) -> Self {
+        static MANY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let folder = std::env::temp_dir().join(format!("tidy-app-{}-{}", std::process::id(), MANY.fetch_add(1, Ordering::Relaxed)));
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(scale);
+        look::style(&ctx);
+        ctx.options_mut(|o| o.warn_on_id_clash = true);
+        let (tell, events) = mpsc::channel();
+        let window = Window::of(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        let pc = Arc::new(MadeUp::default());
+        let mut app = App::with(ctx.clone(), window, folder.clone(), pc.clone(), events);
+        app.frozen = Some(pc.now);
+        Self { ctx, app, pc, tell, time: 0.0, texts: Vec::new(), paper: Paper::default(), delay: Duration::MAX, folder }
+    }
+
+    pub fn open(&mut self, menu: bool) {
+        self.tell.send(Event::Opened { menu }).unwrap();
+        self.frame(Vec::new());
+        self.tell.send(Event::Shown).unwrap();
+        self.settle();
+    }
+
+    /// Until what's done on the side is done, and nothing moves.
+    pub fn settle(&mut self) {
+        for _ in 0..400 {
+            self.wait(0.1);
+            if self.app.asked == 0 && self.app.looking.is_none() && !self.app.clearing && self.app.busy.load(Ordering::Relaxed) == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.wait(0.7);
+    }
+
+    pub fn window(&mut self, section: Section) {
+        self.open(false);
+        self.app.open_window(section, None);
+        self.settle();
+    }
+
+    pub fn size(&self) -> Vec2 {
+        if self.app.panel.is_some() { WINDOW } else { self.app.whole() }
+    }
+
+    pub fn wait(&mut self, seconds: f32) {
+        for _ in 0..(seconds * 60.0) as usize {
+            self.frame(Vec::new());
+        }
+    }
+
+    pub fn frame(&mut self, events: Vec<E>) {
+        self.time += 1.0 / 60.0;
+        let mut input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size())), time: Some(self.time), events, focused: true, ..Default::default() };
+        input.viewports.entry(input.viewport_id).or_default().focused = Some(true);
+        self.app.take_events();
+        let out = self.ctx.clone().run_ui(input, |ui| self.app.draw(ui));
+        self.delay = out.viewport_output.values().map(|v| v.repaint_delay).min().unwrap_or(Duration::MAX);
+        self.texts.clear();
+        fn read(shape: &Shape, clip: Rect, texts: &mut Vec<(String, Rect)>) {
+            match shape {
+                Shape::Vec(all) => all.iter().for_each(|s| read(s, clip, texts)),
+                Shape::Text(t) if !t.galley.text().is_empty() && t.opacity_factor > 0.05 && clip.intersects(t.visual_bounding_rect()) => texts.push((t.galley.text().to_owned(), t.visual_bounding_rect())),
+                _ => {}
+            }
+        }
+        for shape in &out.shapes {
+            read(&shape.shape, shape.clip_rect, &mut self.texts);
+        }
+        self.paper.take(out.textures_delta, out.shapes);
+        assert!(!self.texts.iter().any(|(t, _)| t.contains('🔥') || t.contains("use of")), "two things share an id: {:?}", self.words());
+    }
+
+    pub fn point(&mut self, at: Pos2) {
+        self.frame(vec![E::PointerMoved(at)]);
+        self.wait(0.4);
+    }
+
+    pub fn click(&mut self, at: Pos2) {
+        self.point(at);
+        for pressed in [true, false] {
+            self.frame(vec![E::PointerMoved(at), E::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() }]);
+        }
+        self.settle();
+    }
+
+    /// The last one that says so: a page is drawn after the sidebar.
+    pub fn place(&self, words: &str) -> Pos2 {
+        self.texts.iter().rfind(|(t, _)| t == words).unwrap_or_else(|| panic!("{words} isn't in {:?}", self.words())).1.center()
+    }
+
+    pub fn press(&mut self, words: &str) {
+        self.click(self.place(words));
+    }
+
+    pub fn key(&mut self, key: Key) {
+        for pressed in [true, false] {
+            self.frame(vec![E::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() }]);
+        }
+        self.wait(0.4);
+    }
+
+    /// The keys that open Find.
+    pub fn keys(&mut self) {
+        self.tell.send(Event::Keys).unwrap();
+        self.frame(Vec::new());
+        self.tell.send(Event::Shown).unwrap();
+        self.settle();
+    }
+
+    pub fn write(&mut self, words: &str) {
+        self.frame(vec![E::Text(words.into())]);
+        self.settle();
+    }
+
+    pub fn words(&self) -> Vec<&str> {
+        self.texts.iter().map(|(t, _)| t.as_str()).collect()
+    }
+
+    pub fn has(&self, words: &str) -> bool {
+        self.words().contains(&words)
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+fn popup() -> Screen {
+    let mut screen = Screen::new(1.0);
+    screen.open(false);
+    screen
+}
+
+fn window(section: Section) -> Screen {
+    let mut screen = Screen::new(1.0);
+    screen.window(section);
+    screen
+}
+
+#[test]
+fn the_popup_says_what_matters() {
+    let screen = popup();
+    for words in ["C:", "189 GB", "D:", "809 GB", "Clean up", "14.9 GB", "Startup", "3 heavy"] {
+        assert!(screen.has(words), "{words} isn't in {:?}", screen.words());
+    }
+    let sheet = Rect::from_min_size(Pos2::ZERO, screen.size()).shrink(ROOM);
+    assert!(screen.texts.iter().all(|(_, r)| r.left() >= sheet.left() && r.right() <= sheet.right()));
+}
+
+#[test]
+fn nothing_moves_once_it_has_settled() {
+    for screen in [popup(), window(Section::Drives), window(Section::Clean), window(Section::Startup), window(Section::Settings), window(Section::About)] {
+        assert!(screen.delay > Duration::from_secs(60), "{:?} {:?}", screen.delay, screen.words());
+    }
+}
+
+#[test]
+fn clearing_is_asked_about_and_no_means_no() {
+    let mut screen = popup();
+    screen.press("Clean up");
+    assert!(screen.has("Clear 14.9 GB?") && screen.has("Recycle Bin") && !screen.has("Old downloads"));
+    screen.press("Cancel");
+    assert_eq!(screen.app.heap(Junk::Bin), 92 * (1 << 30) / 10);
+    screen.press("Clean up");
+    screen.press("Temporary files");
+    assert!(screen.has("Clear 10.1 GB?"));
+    screen.press("Clear");
+    assert_eq!((screen.app.heap(Junk::Bin), screen.app.heap(Junk::Reports)), (0, 0));
+    assert!(screen.app.heap(Junk::Temporary) > 0 && screen.app.heap(Junk::Downloads) > 0);
+}
+
+#[test]
+fn personal_files_are_never_picked_for_anyone() {
+    let mut screen = window(Section::Clean);
+    assert!(screen.has("14.9 GB picked"));
+    assert!([Junk::Leftovers, Junk::Downloads, Junk::Zips].iter().all(|junk| !screen.app.is_picked(*junk)));
+    screen.press("Old downloads");
+    screen.press("Clear");
+    assert!(screen.has("Your own files go to the Recycle Bin") && screen.app.heap(Junk::Bin) > 0);
+    screen.key(Key::Escape);
+    assert!(screen.has("19.3 GB picked") && screen.app.panel.is_some());
+}
+
+#[test]
+fn a_game_is_removed_by_steam_and_only_after_a_yes() {
+    let mut screen = window(Section::Drives);
+    screen.press("Bladewake");
+    assert!(screen.has("Not played since June"), "{:?}", screen.words());
+    screen.press("Remove");
+    assert!(screen.has("Remove Bladewake?") && screen.has("Steam asks once more"));
+    screen.press("Cancel");
+    assert!(screen.pc.removed.lock().unwrap().is_empty());
+    screen.press("Remove");
+    screen.press("Remove");
+    assert_eq!(screen.pc.removed.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn looking_inside_and_putting_a_video_in_the_bin() {
+    let mut screen = window(Section::Drives);
+    screen.press("Videos");
+    assert!(screen.has("Holidays") && screen.has("birthday.mov"), "{:?}", screen.words());
+    screen.press("birthday.mov");
+    screen.press("Remove");
+    assert!(screen.pc.removed.lock().unwrap().is_empty());
+    screen.press("Remove");
+    assert_eq!(*screen.pc.removed.lock().unwrap(), [PathBuf::from("C:/Users/sam/Videos/birthday.mov")]);
+    assert!(!screen.has("birthday.mov") && screen.has("Holidays"));
+    screen.press("Holidays");
+    screen.press("Look inside");
+    assert!(screen.has("lisbon.mkv"));
+    screen.key(Key::Escape);
+    screen.key(Key::Escape);
+    assert!(screen.has("Orbiter") && screen.has("104 GB"));
+}
+
+#[test]
+fn windows_and_apps_cannot_be_put_in_the_bin() {
+    let mut screen = window(Section::Drives);
+    for (kind, inside) in [("Windows", "all.dll"), ("Apps", "Studio")] {
+        screen.press(kind);
+        if screen.has(inside) { screen.press(inside) }
+        assert!(!screen.has("Remove"), "{kind}: {:?}", screen.words());
+        screen.key(Key::Escape);
+    }
+}
+
+#[test]
+fn starting_along_is_switched_after_a_yes() {
+    let mut screen = window(Section::Startup);
+    assert!(screen.has("3 heavy apps") && screen.has("6 start with Windows"));
+    screen.press("Studio");
+    assert!(screen.has("Stop starting Studio?"));
+    screen.press("Cancel");
+    assert!(screen.has("3 heavy apps"));
+    screen.press("Studio");
+    screen.press("Turn off");
+    assert!(screen.has("2 heavy apps") && screen.has("5 start with Windows"));
+    let start = screen.pc.starts(&HashMap::new()).into_iter().find(|start| start.name == "Studio").unwrap();
+    assert!(!start.on);
+}
+
+#[test]
+fn only_looking_changes_nothing() {
+    let pc = machine::OnlyLooking(MadeUp::default());
+    for heap in pc.heaps(Default::default()) { assert!(pc.clear(&heap).is_err()) }
+    assert!(pc.recycle(Path::new("C:/x")).is_err());
+    pc.uninstall(Some(101));
+    assert!(!pc.may_start_along());
+    let start = pc.starts(&HashMap::new()).remove(0);
+    assert!(pc.set_start(&start, false).is_err() && pc.0.removed.lock().unwrap().is_empty());
+}
+
+#[test]
+fn the_months_are_right() {
+    let day = 86_400;
+    let now = 1_798_300_012;
+    assert_eq!(window::played(now - 190 * day, now), "Not played since June");
+    assert_eq!(window::played(now - 400 * day, now), "Not played since 2025");
+    assert_eq!(window::played(now - 3 * day, now), "Played this week");
+    assert_eq!(window::played(0, now), "Never played");
+    assert_eq!(window::played(now - 300 * day, now), "Not played since March");
+}
+
+#[test]
+fn settings_do_what_they_say_and_are_kept() {
+    let mut screen = window(Section::Settings);
+    screen.press("Used");
+    screen.press("USB drives");
+    screen.app.panel.as_mut().unwrap().scroll = 300.0;
+    screen.wait(0.6);
+    screen.press("1 week");
+    screen.press("Reports");
+    assert!(screen.app.prefs.used && screen.app.prefs.usb && screen.app.prefs.rest_days == 7);
+    assert_eq!(Prefs::load(&screen.folder.join("settings.json")), screen.app.prefs);
+    assert!(!screen.app.is_picked(Junk::Reports) && screen.app.is_picked(Junk::Bin));
+    // The one in the sidebar, not the choice on this page.
+    let side = screen.texts.iter().find(|(words, _)| words == "Clean up").unwrap().1.center();
+    screen.click(side);
+    assert!(screen.words().iter().any(|words| words.ends_with("over 1 week old")), "{:?}", screen.words());
+    screen.app.close();
+    screen.open(false);
+    assert!(screen.has("used") && screen.has("E:"));
+}
+
+#[test]
+fn nothing_on_a_stick_can_be_removed() {
+    let mut screen = Screen::new(1.0);
+    screen.app.prefs.usb = true;
+    screen.open(false);
+    screen.press("E:");
+    assert!(screen.has("21 GB free"));
+    let tile = tidy::tiles::Tile { name: "a.mkv".into(), size: 1, kind: kinds::Kind::Videos, what: tidy::tiles::What::File(0) };
+    let app = &screen.app;
+    assert!(app.removal(&tile, &app.looks[&'E'], Path::new("E:/a.mkv")).is_none());
+}
+
+#[test]
+fn resetting_is_asked_about() {
+    let mut screen = window(Section::Settings);
+    (screen.app.prefs.advanced, screen.app.prefs.still, screen.app.prefs.full_at) = (true, true, 10);
+    for _ in 0..2 {
+        screen.app.panel.as_mut().unwrap().scroll = 9999.0;
+        screen.wait(0.5);
+    }
+    screen.press("Reset");
+    assert!(screen.has("Reset all settings?"));
+    screen.press("Cancel");
+    assert_eq!(screen.app.prefs.full_at, 10);
+    screen.press("Reset");
+    screen.press("Reset");
+    assert_eq!((screen.app.prefs.full_at, screen.app.prefs.still), (0, false));
+}
+
+#[test]
+fn it_tells_once() {
+    let mut screen = popup();
+    let app = &mut screen.app;
+    (app.prefs.full_at, app.prefs.tell_starts, app.prefs.clear_at) = (10, true, 5);
+    let space = |free: u64| Space { letter: 'C', name: "Windows".into(), free: free << 30, total: 100 << 30, loose: false };
+    let start = |name: &str| Start { place: tidy::startup::Place::Mine, key: name.into(), name: name.into(), on: true, weight: None, picture: None };
+    let found = |free: u64, names: &[&str], can_go: u64| settings::Found { spaces: vec![space(free)], starts: Some(names.iter().map(|name| start(name)).collect()), can_go: Some(can_go << 30) };
+    assert!(app.judge(found(50, &["Studio"], 1)).is_empty(), "what's there at first isn't news");
+    let told = app.judge(found(8, &["Studio", "Orbiter"], 9));
+    assert_eq!(told.iter().map(|(title, _)| title.as_str()).collect::<Vec<_>>(), ["C: is nearly full", "Orbiter starts with Windows now", "9 GB can go"]);
+    assert!(app.judge(found(8, &["Studio", "Orbiter"], 9)).is_empty());
+    assert!(app.judge(found(11, &["Studio"], 9)).is_empty(), "a little more room isn't enough to start over");
+    assert!(app.judge(found(9, &["Studio"], 9)).is_empty());
+    assert!(app.judge(found(40, &["Studio"], 1)).is_empty());
+    assert_eq!(app.judge(found(9, &["Studio"], 6)).len(), 2);
+}
+
+#[test]
+fn sounds_are_off_until_they_are_wanted() {
+    let mut screen = window(Section::Clean);
+    screen.press("Old downloads");
+    assert!(screen.app.heard.borrow().is_empty());
+    screen.app.prefs.sounds = 35;
+    screen.press("Old downloads");
+    screen.press("Clear");
+    screen.press("Clear");
+    screen.press("Startup");
+    assert_eq!(*screen.app.heard.borrow(), [Sound::Tick, Sound::Done, Sound::Page]);
+}
+
+#[test]
+fn without_animations_everything_is_in_place_at_once() {
+    let mut screen = Screen::new(1.0);
+    screen.app.prefs.still = true;
+    screen.window(Section::Drives);
+    screen.press("Clean up");
+    assert!(screen.app.entering.is_none() && screen.has("Recycle Bin"));
+    motion::settle(false);
+}
+
+#[test]
+fn a_popup_without_the_focus_goes_when_someone_clicks_beside_it() {
+    let mut s = popup();
+    assert!(s.app.open);
+    s.tell.send(Event::Beside).unwrap();
+    s.frame(Vec::new());
+    assert!(!s.app.open);
+    // The big one is an ordinary window, and stays.
+    let mut s = window(Section::Settings);
+    s.tell.send(Event::Beside).unwrap();
+    s.wait(0.2);
+    assert!(s.app.open && s.app.panel.is_some());
+}
+
+#[test]
+fn it_finds_and_opens_with_only_the_keys() {
+    let mut screen = popup();
+    screen.keys();
+    assert!(screen.has("Find anything") && screen.app.page == Page::Find);
+    screen.write("orbi");
+    assert!(!screen.has("Find anything"));
+    let first = screen.app.finder.hits.0[0].clone();
+    assert_eq!(first.name, "Orbiter");
+    screen.key(Key::Enter);
+    screen.settle();
+    assert_eq!(*screen.pc.opened.lock().unwrap(), [first.target.clone()]);
+    assert!(!screen.app.open);
+    assert_eq!(screen.app.prefs.opened[&first.target.id()].0, 1);
+    screen.keys();
+    assert!(screen.app.finder.typed.is_empty() && screen.has("Orbiter"), "what was opened last comes first");
+}
+
+#[test]
+fn the_arrows_go_through_what_was_found() {
+    let mut screen = popup();
+    screen.keys();
+    let (apps, rest) = (screen.app.finder.hits.0.len(), screen.app.finder.hits.1.len());
+    assert!(apps == 3 && rest > 1, "{apps} {rest}");
+    screen.key(Key::ArrowRight);
+    assert_eq!(screen.app.finder.at, 1);
+    screen.key(Key::ArrowDown);
+    assert_eq!(screen.app.finder.at, apps);
+    screen.key(Key::ArrowDown);
+    screen.key(Key::ArrowUp);
+    screen.key(Key::ArrowUp);
+    assert_eq!(screen.app.finder.at, 0);
+    screen.write("d");
+    screen.key(Key::Escape);
+    assert!(screen.app.open && screen.app.finder.typed.is_empty());
+    screen.key(Key::Escape);
+    assert!(!screen.app.open);
+}
+
+#[test]
+fn find_is_still_while_nothing_is_typed() {
+    let mut screen = popup();
+    screen.keys();
+    screen.frame(Vec::new());
+    assert!(screen.delay > Duration::from_secs(5), "{:?}", screen.delay);
+}
+
+#[test]
+fn the_keys_put_the_settings_away() {
+    let mut screen = window(Section::Settings);
+    screen.keys();
+    assert!(screen.app.panel.is_none() && screen.has("Find anything"));
+}
+
+#[test]
+fn going_back_is_asked_about() {
+    let mut screen = window(Section::Backup);
+    assert!(screen.has("Everything is safe"), "{:?}", screen.words());
+    screen.press("Ridgeline");
+    screen.press("Go back");
+    screen.press("Cancel");
+    assert!(screen.pc.went_back.lock().unwrap().is_empty());
+    screen.press("Go back");
+    screen.press("Go back");
+    assert_eq!(screen.pc.went_back.lock().unwrap().len(), 1);
+    screen.key(Key::Escape);
+    screen.settle();
+    assert!(screen.has("Everything is safe"));
+}
+
+#[test]
+fn stopping_is_asked_about_and_only_forgets() {
+    let mut screen = window(Section::Backup);
+    screen.press("Orbiter");
+    screen.press("Stop copying");
+    screen.press("Cancel");
+    assert_eq!(screen.app.keeping.kept.items.len(), 5);
+    screen.press("Stop copying");
+    screen.press("Stop");
+    assert!(screen.app.keeping.kept.items.len() == 4 && screen.app.keeping.kept.items.iter().all(|item| item.name != "Orbiter"));
+    assert!(screen.app.folder.join("backup.json").exists());
+}
+
+#[test]
+fn nothing_is_copied_until_something_is_picked() {
+    let mut screen = Screen::new(1.0);
+    screen.app.keeping.kept.items.clear();
+    screen.app.copy_if_due();
+    assert!(screen.app.keeping.copying.is_none() && !screen.app.copies_by_itself());
+    screen.window(Section::Backup);
+    assert!(screen.has("Keep it safe") && !screen.has("Start"));
+    let name = screen.app.keeping.offers.as_ref().unwrap()[0].name.clone();
+    screen.press(&name);
+    screen.press("Start");
+    assert_eq!(screen.app.keeping.kept.items.len(), 1);
+    assert!(screen.app.keeping.kept.items[0].sure > 0 && screen.app.prefs.copy_to == Some('D'));
+}
+
+#[test]
+fn it_says_once_that_copying_stopped() {
+    let mut screen = popup();
+    screen.app.keeping.kept.items[0].sure = 1000;
+    screen.app.keeping.kept.items[0].trouble = Some(tidy::backup::Trouble::Away);
+    screen.app.copied_all(false);
+    assert!(screen.app.prefs.told_copies);
+    for item in &mut screen.app.keeping.kept.items {
+        (item.sure, item.trouble) = (screen.pc.now, None);
+    }
+    screen.app.copied_all(false);
+    assert!(!screen.app.prefs.told_copies);
+}
+
+#[test]
+fn another_drive_knows_nothing_yet() {
+    let mut screen = popup();
+    screen.app.prefs.often = tidy::prefs::Often::ByHand;
+    screen.app.move_copies(Some('E'));
+    assert!(screen.app.keeping.kept.items.iter().all(|item| item.sure == 0 && item.copies == 0));
+    assert_eq!(screen.app.backup_words(), "Not copied yet");
+}
+
+#[test]
+fn before_typing_it_can_show_only_apps() {
+    let mut screen = popup();
+    screen.app.prefs.only_apps = true;
+    screen.keys();
+    assert_eq!((screen.app.finder.hits.0.len(), screen.app.finder.hits.1.len()), (9, 0));
+    screen.key(Key::ArrowDown);
+    screen.key(Key::ArrowDown);
+    screen.key(Key::ArrowDown);
+    assert_eq!(screen.app.finder.at, 6);
+    screen.key(Key::ArrowUp);
+    assert_eq!(screen.app.finder.at, 3);
+    screen.write("orb");
+    assert!(!screen.app.finder.hits.1.is_empty(), "files are still found");
+}
+
+#[test]
+fn a_name_too_long_for_a_tile_keeps_its_last_words() {
+    let kept = |name: &str| {
+        let letters: Vec<char> = name.chars().collect();
+        find_page::last_words(&letters, |words| words.chars().count() <= 13).map(|at| letters[at..].iter().collect::<String>())
+    };
+    assert_eq!(kept("Age of Mythology: Extended Edition").as_deref(), Some("Edition"));
+    assert_eq!(kept("Age of Mythology: Retold").as_deref(), Some("Retold"));
+    assert_eq!(kept("Call of Duty: Black Ops II - Multiplayer").as_deref(), Some("Multiplayer"));
+    assert_eq!(kept("Onelongwordwithoutanybreaks"), None);
+}
