@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/banner.webp" alt="Tidy: what fills your drives and what slows startup"></p>
 
-<p align="center"><b><a href="https://github.com/matisseduffield/tidy/releases/latest/download/Tidy.exe">Download for Windows</a></b><br>
+<p align="center"><a href="https://github.com/matisseduffield/tidy/releases/latest/download/Tidy.exe"><img src="docs/download.webp" width="260" alt="Download for Windows"></a><br>
 <sub>One small program. No installer, no account, nothing online.</sub></p>
 
 - **See what's big** on a map of each drive.
@@ -9,7 +9,7 @@
 - **Find** any app, file or setting with Win+Alt+Space.
 - **Back up** game saves and folders to another drive, with older versions kept.
 
-<p align="center"><img src="docs/drives.png" width="760" alt="A map of what fills a drive"></p>
+<p align="center"><img src="docs/drives.webp" width="100%" align="top" alt="What fills your drives: Bigger tile, bigger folder. Click to go in"><img src="docs/clean.webp" width="100%" align="top" alt="Clean up: Nothing goes until you say so"><img src="docs/startup.webp" width="100%" align="top" alt="Startup: What slows it, and a switch for each"><img src="docs/backup.webp" width="100%" align="top" alt="Backup: Game saves and folders, copied to another drive"></p>
 
 Windows may warn the first time, because the program isn't signed: choose **More info**, then **Run anyway**.
 
@@ -20,3 +20,14 @@ With Rust 1.95 or newer: `cargo build --release`. More in the [notes](docs/notes
 ## Licence
 
 [MIT](LICENSE). Other people's code is listed in [THIRD-PARTY.txt](THIRD-PARTY.txt).
+
+<br>
+
+<p align="center"><sub>More small apps for the taskbar</sub><br>
+<a href="https://github.com/matisseduffield/stash"><img src="https://raw.githubusercontent.com/matisseduffield/stash/main/assets/icon.png" width="48" title="Stash" alt="Stash: passwords and codes"></a>
+<a href="https://github.com/matisseduffield/charge"><img src="https://raw.githubusercontent.com/matisseduffield/charge/main/assets/icon.png" width="48" title="Charge" alt="Charge: battery levels"></a>
+<a href="https://github.com/matisseduffield/mixer"><img src="https://raw.githubusercontent.com/matisseduffield/mixer/main/assets/icon.png" width="48" title="Mixer" alt="Mixer: volume for each app"></a>
+<a href="https://github.com/matisseduffield/swap"><img src="https://raw.githubusercontent.com/matisseduffield/swap/main/assets/icon.png" width="48" title="Swap" alt="Swap: Steam accounts"></a>
+<a href="https://github.com/matisseduffield/clips"><img src="https://raw.githubusercontent.com/matisseduffield/clips/main/assets/icon.png" width="48" title="Clips" alt="Clips: clipboard history"></a>
+<a href="https://github.com/matisseduffield/scenes"><img src="https://raw.githubusercontent.com/matisseduffield/scenes/main/assets/icon.png" width="48" title="Scenes" alt="Scenes: sound, screens and apps"></a>
+<a href="https://github.com/matisseduffield/snap"><img src="https://raw.githubusercontent.com/matisseduffield/snap/main/assets/icon.png" width="48" title="Snap" alt="Snap: screenshots"></a></p>
