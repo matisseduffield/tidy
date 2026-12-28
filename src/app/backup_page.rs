@@ -2,7 +2,7 @@
 
 use super::*;
 use kinds::size as sized;
-use tidy::{backup::{self, Copy, Done, Item, Offer, Trouble}, find::Target, prefs::Often};
+use tidy::{backup::{self, Copy, Done, Item, Offer, To, Trouble}, find::Target, prefs::Often};
 use window::{EDGE, TOP, hero, rolled, title, two};
 
 const GAP: f32 = 12.0;
@@ -34,6 +34,10 @@ pub struct Keeping {
     pub copies: Option<(String, Vec<Copy>)>,
     pub chosen: usize,
     pub going_back: bool,
+    /// The place that's chosen in Kit now.
+    pub kit: Option<To>,
+    /// How much can still go where copies go. None if that's not there.
+    pub room: Option<u64>,
 }
 
 /// A picture for something without one of its own.
@@ -81,10 +85,27 @@ fn versions(many: usize) -> String {
 }
 
 impl App {
-    /// The drive for the copies: the one that was picked, or the one with the most room that Windows isn't on.
-    pub(super) fn copies_drive(&self) -> Option<char> {
+    /// The place for the copies: what was picked, or else the one from Kit, or else the drive with the most room that Windows isn't on.
+    pub(super) fn copies_to(&self) -> Option<To> {
         let own = self.machine.own_drive();
-        self.prefs.copy_to.or_else(|| self.spaces.iter().filter(|space| space.letter != own && !space.loose).max_by_key(|space| space.free).map(|space| space.letter))
+        let picked = self.prefs.copy_kit.clone().or(self.prefs.copy_to.map(To::Drive)).or_else(|| self.keeping.kit.clone());
+        picked.or_else(|| self.spaces.iter().filter(|space| space.letter != own && !space.loose).max_by_key(|space| space.free).map(|space| To::Drive(space.letter)))
+    }
+
+    /// The same, for words about it.
+    fn place(&self) -> To {
+        self.copies_to().unwrap_or(To::Drive('D'))
+    }
+
+    /// Looks up what's chosen in Kit. Copies that go there move along. If nothing's chosen any more they go on where they were.
+    pub(super) fn see_kit(&mut self) {
+        self.keeping.kit = self.machine.kit_place();
+        if let (Some(before), Some(now)) = (&self.prefs.copy_kit, self.keeping.kit.clone())
+            && *before != now
+        {
+            self.move_copies(now);
+        }
+        self.keeping.room = self.copies_to().and_then(|to| self.machine.room(&to));
     }
 
     fn keep_kept(&mut self) {
@@ -97,12 +118,12 @@ impl App {
     }
 
     fn why(&self, trouble: &Trouble) -> String {
-        let to = self.copies_drive().unwrap_or('D');
+        let to = self.place();
         match trouble {
-            Trouble::Away => format!("{to}: isn’t connected"),
+            Trouble::Away => to.away(),
             Trouble::Gone => "Its folder is gone or empty".into(),
-            Trouble::Same => format!("It’s on {to}: itself"),
-            Trouble::Full => format!("{to}: is full"),
+            Trouble::Same => format!("It’s {}", to.same()),
+            Trouble::Full => format!("{} is full", to.name()),
             Trouble::Missed(1) => "1 file was in use".into(),
             Trouble::Missed(many) => format!("{many} files were in use"),
             Trouble::Failed(why) => why.clone(),
@@ -115,7 +136,7 @@ impl App {
         let bad = items.iter().filter(|item| item.trouble.is_some()).count();
         if self.keeping.copying.is_some() { "Copying".into() }
         else if items.is_empty() { "Set up".into() }
-        else if items.iter().all(|item| item.trouble == Some(Trouble::Away)) { format!("Needs {}:", self.copies_drive().unwrap_or('D')) }
+        else if items.iter().all(|item| item.trouble == Some(Trouble::Away)) { if let to @ To::Drive(_) = self.place() { format!("Needs {}", to.name()) } else { "Out of reach".into() } }
         else if bad > 0 { format!("{bad} not copied") }
         else if items.iter().any(|item| item.sure == 0) { "Not copied yet".into() }
         else if self.is_late() { ago(items.iter().map(|item| item.sure).min().unwrap_or(0), self.now()) }
@@ -123,7 +144,16 @@ impl App {
     }
 
     fn is_late(&self) -> bool {
-        self.prefs.often != Often::ByHand && self.keeping.kept.items.iter().any(|item| self.now().saturating_sub(item.sure) > LONG)
+        self.prefs.often != Often::ByHand && self.late().next().is_some()
+    }
+
+    /// Those that haven't been copied for too long. One that was never copied only waits since that failed first.
+    fn late(&self) -> impl Iterator<Item = &Item> {
+        let now = self.now();
+        self.keeping.kept.items.iter().filter(move |item| {
+            let since = if item.sure > 0 { item.sure } else { item.waits };
+            since > 0 && now.saturating_sub(since) > LONG
+        })
     }
 
     // ------------------------------------------------------------ copying
@@ -139,14 +169,14 @@ impl App {
         }
         let items: Vec<Item> = self.keeping.kept.items.iter().filter(|item| which(item)).cloned().collect();
         let Some(first) = items.first().map(|item| item.name.clone()) else { return };
-        let Some(to) = self.copies_drive() else {
+        let Some(to) = self.copies_to() else {
             if sure {
                 self.say_bad("Connect another drive first");
             }
             return;
         };
-        if self.prefs.copy_to.is_none() {
-            self.prefs.copy_to = Some(to);
+        if self.prefs.copy_to.is_none() && self.prefs.copy_kit.is_none() {
+            self.settle_on(to.clone());
             self.keep_prefs();
         }
         let progress = Arc::new(Progress::default());
@@ -160,8 +190,8 @@ impl App {
                 }
                 let _ = tell.send(News::Copying(item.name.clone()));
                 ctx.request_repaint();
-                let end = machine.copy(&item, to, days, sure, &progress);
-                let _ = tell.send(News::Copied(item.folder, to, end));
+                let end = machine.copy(&item, &to, days, sure, &progress);
+                let _ = tell.send(News::Copied(item.folder, to.clone(), end));
                 ctx.request_repaint();
             }
             News::CopiedAll(sure)
@@ -173,10 +203,13 @@ impl App {
         let Some(item) = self.keeping.kept.items.iter_mut().find(|item| item.folder == folder) else { return };
         match end {
             Ok(done) => {
-                (item.sure, item.copies, item.size) = (now, done.copies, done.size);
+                (item.sure, item.waits, item.copies, item.size) = (now, 0, done.copies, done.size);
                 item.trouble = (done.missed > 0).then_some(Trouble::Missed(done.missed));
             }
-            Err(trouble) => item.trouble = Some(trouble),
+            Err(trouble) => {
+                item.trouble = Some(trouble);
+                if item.sure == 0 && (item.waits == 0 || item.waits > now) { item.waits = now }
+            }
         }
     }
 
@@ -190,7 +223,7 @@ impl App {
             }
             return;
         }
-        self.spaces = self.machine.drives(self.prefs.usb);
+        self.see_drives();
         if let Some((folder, _)) = &self.keeping.copies {
             self.see_copies(&folder.clone());
         }
@@ -208,8 +241,7 @@ impl App {
         } else if self.prefs.tell_copies && !self.prefs.told_copies && !sure {
             self.prefs.told_copies = true;
             self.keep_prefs();
-            let now = self.now();
-            let late: Vec<&Item> = self.keeping.kept.items.iter().filter(|item| now.saturating_sub(item.sure) > LONG).collect();
+            let late: Vec<&Item> = self.late().collect();
             let title = match late[..] {
                 [one] => format!("{} isn’t being copied", one.name),
                 _ => format!("{} folders aren’t being copied", late.len()),
@@ -219,14 +251,24 @@ impl App {
         }
     }
 
-    /// Other copies are on another drive, so nothing's known about them yet. Those that were made stay where they are.
-    pub(super) fn move_copies(&mut self, to: Option<char>) {
+    /// The one from Kit is remembered as that, also when it's a drive.
+    fn settle_on(&mut self, to: To) {
+        (self.prefs.copy_to, self.prefs.copy_kit) = match to {
+            To::Drive(letter) if self.keeping.kit.as_ref() != Some(&to) => (Some(letter), None),
+            _ => (None, Some(to)),
+        };
+    }
+
+    /// Other copies are in another place, so nothing's known about them yet. Those that were made stay where they are.
+    pub(super) fn move_copies(&mut self, to: To) {
         if let Some((_, progress)) = &self.keeping.copying {
             progress.stop.store(true, Ordering::Relaxed);
         }
-        self.prefs.copy_to = to;
+        self.settle_on(to);
+        self.keep_prefs();
+        self.keeping.room = self.copies_to().and_then(|to| self.machine.room(&to));
         for item in &mut self.keeping.kept.items {
-            (item.sure, item.copies, item.trouble) = (0, 0, None);
+            (item.sure, item.waits, item.copies, item.trouble) = (0, 0, 0, None);
         }
         self.keep_kept();
         if self.prefs.often != Often::ByHand {
@@ -238,23 +280,32 @@ impl App {
         self.prefs.often != Often::ByHand && !self.keeping.kept.items.is_empty()
     }
 
+    /// A time that's still to come is from a clock that was wrong, and says nothing about the copies.
+    pub(super) fn doubt(&mut self) {
+        let now = self.now();
+        for item in self.keeping.kept.items.iter_mut().filter(|item| item.sure > now + 3600) {
+            item.sure = 0;
+        }
+    }
+
     /// If it's been long enough.
     pub(super) fn copy_if_due(&mut self) {
+        self.doubt();
         let hourly = self.prefs.often == Often::Hourly;
         let long = if hourly { 50 * 60 } else { 23 * 3600 };
         let now = self.now();
         let due = |item: &Item| now.saturating_sub(item.sure) >= long;
         if self.copies_by_itself() && self.keeping.kept.items.iter().any(due) {
-            self.spaces = self.machine.drives(self.prefs.usb);
+            self.see_drives();
             // One that can't be copied is tried again every hour, which is no reason to copy the others that often.
             self.copy_these(|item| hourly || due(item), false);
         }
     }
 
     fn see_copies(&mut self, folder: &str) {
-        let (Some(to), Some(item)) = (self.copies_drive(), self.keeping.kept.items.iter().find(|item| item.folder == folder).cloned()) else { return };
+        let (Some(to), Some(item)) = (self.copies_to(), self.keeping.kept.items.iter().find(|item| item.folder == folder).cloned()) else { return };
         self.aside(move |machine| {
-            let copies = machine.copies(&item, to);
+            let copies = machine.copies(&item, &to);
             News::Copies(item.folder, copies)
         });
     }
@@ -301,12 +352,12 @@ impl App {
 
     pub(super) fn picked_folder(&mut self, picked: Option<(PathBuf, u64)>) {
         let Some((path, size)) = picked else { return };
-        let to = self.copies_drive();
+        let to = self.copies_to();
         if path.parent().is_none() || path.file_name().is_none() {
             return self.say_bad("A whole drive is too much");
         }
-        if to.is_some_and(|to| path.to_string_lossy().to_uppercase().starts_with(&format!("{to}:"))) {
-            return self.say_bad(format!("That’s on {}: itself", to.unwrap_or('D')));
+        if let Some(to) = to.filter(|to| to.has(&path)) {
+            return self.say_bad(format!("That’s {}", to.same()));
         }
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let offer = Offer { name, app: None, game: false, from: vec![path], size };
@@ -376,17 +427,18 @@ impl App {
         let ctx = ui.ctx().clone();
         title(ui, room, "Backup");
         let items = self.keeping.kept.items.clone();
-        let to = self.copies_drive();
+        let to = self.copies_to();
+        let name = self.place().name();
         let bad: Vec<&Item> = items.iter().filter(|item| item.trouble.is_some()).collect();
         let oldest = items.iter().map(|item| item.sure).min().unwrap_or(0);
-        let last = || format!("Copied to {}: {}", to.unwrap_or('D'), ago(oldest, self.now()));
-        let (icon, colour, words, below) = match (&self.keeping.copying, to) {
+        let last = || format!("Copied to {name} {}", ago(oldest, self.now()));
+        let (icon, colour, words, below) = match (&self.keeping.copying, &to) {
             (Some((name, _)), _) => (Icon::Shield, TEAL, format!("Copying {name}"), "You can go on meanwhile".to_owned()),
             (_, None) => (Icon::Drive, ORANGE, "This needs another drive".into(), "Copies on the same one could go with it".into()),
-            _ if items.iter().all(|item| item.trouble == Some(Trouble::Away)) => (Icon::Drive, ORANGE, self.why(&Trouble::Away), "The older copies are on it".into()),
+            _ if items.iter().all(|item| item.trouble == Some(Trouble::Away)) => (Icon::Drive, ORANGE, self.why(&Trouble::Away), if matches!(self.place(), To::Drive(_)) { "The older copies are on it" } else { "The older copies are in there" }.into()),
             _ if bad.len() == 1 => (Icon::Warn, ORANGE, format!("{} needs a look", bad[0].name), bad[0].trouble.as_ref().map(|why| self.why(why)).unwrap_or_default()),
             _ if bad.len() > 1 => (Icon::Warn, ORANGE, format!("{} need a look", bad.len()), bad[0].trouble.as_ref().map(|why| self.why(why)).unwrap_or_default()),
-            _ if oldest == 0 => (Icon::Shield, TEAL, "Not everything’s copied yet".into(), format!("Copies go to {}:", to.unwrap_or('D'))),
+            _ if oldest == 0 => (Icon::Shield, TEAL, "Not everything’s copied yet".into(), format!("Copies go to {name}")),
             _ if self.is_late() => (Icon::Warn, ORANGE, "The copies are old".into(), last()),
             _ => (Icon::Shield, TEAL, "Everything is safe".into(), last()),
         };
@@ -463,7 +515,7 @@ impl App {
     fn picture(&mut self, painter: &Painter, rect: Rect, app: Option<u32>, name: &str, game: bool, pointed: f32) {
         match app.and_then(|app| self.face(&Target::Game(app))) {
             Some(face) => {
-                closer(painter, rect, round(14.0), &face, 1.0 + 0.06 * pointed);
+                game_cover(painter, rect, rect.size(), round(14.0), &face, 1.0 + 0.06 * pointed, 46.0);
                 darken(painter, rect, 14.0);
             }
             None => {
@@ -485,18 +537,18 @@ impl App {
         if !std::mem::replace(&mut self.keeping.asked, true) {
             self.aside(|machine| News::Offers(machine.offers()));
         }
-        let to = self.copies_drive();
+        let to = self.copies_to();
         let offers = self.keeping.offers.clone();
         let picked: u64 = offers.iter().flatten().enumerate().filter(|(at, _)| self.keeping.picked.contains(at)).map(|(_, offer)| offer.size).sum();
         let many = self.keeping.picked.len();
-        let free = to.and_then(|to| self.spaces.iter().find(|space| space.letter == to)).map(|space| space.free);
+        let free = self.keeping.room;
         let fits = free.is_some_and(|free| picked + (1 << 30) < free);
-        let (colour, words, below) = match (&offers, to) {
+        let (colour, words, below) = match (&offers, &to) {
             (_, None) => (ORANGE, "This needs another drive".to_owned(), "Copies on the same one could go with it".to_owned()),
             (None, _) => (TEAL, "Looking for saves".into(), "In the usual places of your games".into()),
-            (_, Some(to)) if many > 0 && !fits => (ORANGE, format!("{} picked", sized(picked)), if free.is_none() { format!("{to}: isn’t connected") } else { format!("That doesn’t fit on {to}:") }),
-            (_, Some(to)) if many > 0 => (TEAL, format!("{} picked", sized(picked)), format!("Copied to {to}:, and older versions kept")),
-            (_, Some(to)) => (TEAL, if first { "Keep it safe" } else { "Pick what to keep safe" }.into(), format!("Press what should be copied to {to}:")),
+            (_, Some(to)) if many > 0 && !fits => (ORANGE, format!("{} picked", sized(picked)), if free.is_none() { to.away() } else { format!("That doesn’t fit {}", to.at()) }),
+            (_, Some(to)) if many > 0 => (TEAL, format!("{} picked", sized(picked)), format!("Copied to {}, and older versions kept", to.name())),
+            (_, Some(to)) => (TEAL, if first { "Keep it safe" } else { "Pick what to keep safe" }.into(), format!("Press what should be copied to {}", to.name())),
         };
         let card = hero(ui, room, Icon::Shield, colour, &words, &below);
         let end = card.right_center() - vec2(18.0, 0.0);
@@ -510,7 +562,7 @@ impl App {
                 new.sort_unstable();
                 for at in new {
                     if let Some(offer) = offers.as_ref().and_then(|offers| offers.get(at)) {
-                        let taken = |folder: &str| to.is_some_and(|to| self.machine.has_anothers(folder, to, &offer.from));
+                        let taken = |folder: &str| to.as_ref().is_some_and(|to| self.machine.has_anothers(folder, to, &offer.from));
                         self.keeping.kept.add_beside(offer, taken);
                     }
                 }
@@ -557,7 +609,7 @@ impl App {
     fn copies_page(&mut self, ui: &egui::Ui, room: Rect, item: Item) {
         let ctx = ui.ctx().clone();
         self.back_title(ui, room, &item.name);
-        let to = self.copies_drive().unwrap_or('D');
+        let to = self.place();
         let copies = self.keeping.copies.as_ref().filter(|(folder, _)| *folder == item.folder).map(|(_, copies)| copies.clone());
         let all = copies.clone().unwrap_or_default();
         let Some(panel) = &self.panel else { return };
@@ -567,7 +619,7 @@ impl App {
         let top = Rect::from_min_size(pos2(room.left(), TOP), vec2(room.width(), 116.0));
         match item.app.and_then(|app| self.face(&Target::Game(app))) {
             Some(face) => {
-                closer(ui.painter(), top, round(14.0), &face, 1.0);
+                game_cover(ui.painter(), top, top.size(), round(14.0), &face, 1.0, 46.0);
                 darken(ui.painter(), top, 14.0);
                 ui.painter().rect_filled(top, round(14.0), Color32::from_black_alpha(70));
             }
@@ -579,7 +631,7 @@ impl App {
         }
         let foot = top.left_bottom() + vec2(17.0, 0.0);
         let (words, below) = if stopping {
-            (format!("Stop copying {}?", item.name), format!("The copies on {to}: stay"))
+            (format!("Stop copying {}?", item.name), format!("The copies {} stay", to.at()))
         } else if sure {
             ("How it is now is copied first".to_owned(), if item.app.is_some() { "Close the game. Steam may ask which saves to keep" } else if item.game { "Close the game" } else { "Newer files stay where they are" }.to_owned())
         } else if let Some(why) = &item.trouble {
@@ -612,7 +664,7 @@ impl App {
                 ui.painter().rect_filled(rect, round(17.0), Color32::from_black_alpha(110));
                 if button(ui, rect, Id::unique(("copies", words)), words, None, Kind::Quiet, true) {
                     if words == "Show" {
-                        self.machine.show(&all.first().map_or_else(|| self.machine.copies_folder(&item, to), |copy| copy.path.clone()));
+                        self.machine.show(&all.first().map_or_else(|| self.machine.copies_folder(&item, &to), |copy| copy.path.clone()));
                     } else if let Some(panel) = &mut self.panel {
                         panel.switching = Some(item.folder.clone());
                     }
@@ -629,7 +681,7 @@ impl App {
         }
         if all.is_empty() {
             card(ui.painter(), place);
-            let (icon, words) = if item.trouble == Some(Trouble::Away) { (Icon::Drive, format!("The copies are on {to}:")) } else { (Icon::Clock, "No copies yet".into()) };
+            let (icon, words) = if item.trouble == Some(Trouble::Away) { (Icon::Drive, format!("The copies are {}", to.at())) } else { (Icon::Clock, "No copies yet".into()) };
             badge(ui.painter(), place.center() - vec2(0.0, 40.0), icon, GREY, 48.0);
             write_mid(ui.painter(), place.center() + vec2(0.0, 6.0), &words, bold(15.0), 300.0, TEXT);
             let wide = button_width(ui, "Copy now", false);
@@ -702,7 +754,11 @@ impl App {
             }
             if yes && let Some(copy) = all.get(chosen).cloned() {
                 self.keeping.going_back = true;
-                self.aside(move |machine| News::WentBack(machine.go_back(&item, &copy, to)));
+                self.aside(move |machine| {
+                    // Tidy doesn't stop halfway through this.
+                    let Some(_on) = popup::ending::under_way() else { return News::WentBack(Err("Tidy is closing".into())) };
+                    News::WentBack(machine.go_back(&item, &copy, &to))
+                });
             }
         }
     }

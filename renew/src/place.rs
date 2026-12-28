@@ -93,7 +93,7 @@ pub fn put(app: &App, release: &Release, file: &Path, place: &Place<'_>) -> Resu
         return Err(give_up(format!("Windows didn’t let it: {e}")));
     }
     let went = patiently(|| fs::rename(&fresh, exe)).map_err(|e| format!("Windows didn’t let it: {e}")).and_then(|()| run(app, place.start));
-    let Err(why) = went else {
+    let Err(mut why) = went else {
         let _ = fs::remove_file(file);
         if had_older {
             let _ = patiently(|| fs::remove_file(&older));
@@ -103,11 +103,8 @@ pub fn put(app: &App, release: &Release, file: &Path, place: &Place<'_>) -> Resu
     let _ = patiently(|| fs::remove_file(exe));
     if there {
         // The way back has to work: it's tried for as long as it takes something else to let go.
-        for _ in 0..5 {
-            if patiently(|| fs::rename(&old, exe)).is_ok() {
-                break;
-            }
-        }
+        let is_back = (0..5).any(|_| patiently(|| fs::rename(&old, exe)).is_ok());
+        why += if is_back { ". The old one is back" } else { ". The old one is still beside it" };
         // Unless its name is still taken by the one that should have gone back.
         if !old.exists() {
             older_back();

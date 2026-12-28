@@ -84,10 +84,29 @@ pub fn leftovers(library: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// A game's wide picture. Newer ones are a folder deeper.
-pub fn banner(steam: &Path, app: u32) -> Option<PathBuf> {
+/// A game's pictures, best first. The wide one usually has no title in it and can be cut to any shape. Newer ones are a folder deeper.
+pub fn banners(steam: &Path, app: u32) -> Vec<PathBuf> {
     let cache = steam.join("appcache").join("librarycache").join(app.to_string());
     let deeper = fs::read_dir(&cache).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| path.is_dir());
     let folders: Vec<PathBuf> = [cache.clone()].into_iter().chain(deeper).collect();
-    ["library_header.jpg", "header.jpg", "library_hero.jpg"].iter().find_map(|name| folders.iter().map(|at| at.join(name)).find(|path| path.is_file()))
+    let names: &[&str] = if TITLED.contains(&app) { &["library_header.jpg", "header.jpg"] } else { &["library_hero.jpg", "library_header.jpg", "header.jpg"] };
+    names.iter().flat_map(|name| folders.iter().map(move |at| at.join(name))).filter(|path| path.is_file()).collect()
 }
+
+/// Where to look in the wide picture of a few games, as a share of its width. By itself the app would cut whoever's in them.
+pub fn middle(app: u32) -> Option<f32> {
+    Some(match app {
+        // Counter-Strike 2
+        730 => 0.68,
+        // Hell Let Loose: Vietnam, Z1 Battle Royale, Phasmophobia
+        3_079_210 | 433_850 | 739_630 => 0.50,
+        // Call of Duty: Black Ops II
+        202_970 => 0.20,
+        // WARDOGS
+        1_867_240 => 0.35,
+        _ => return None,
+    })
+}
+
+/// These have their title in the wide one after all: City Car Driving.
+const TITLED: [u32; 1] = [493490];

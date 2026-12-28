@@ -202,11 +202,14 @@ impl App {
                 Choice::Update => {
                     self.updates.get();
                     self.page = Page::News;
+                    platform::left_menu();
                 }
                 Choice::Again => {
                     self.looks.clear();
+                    self.closer.twins.clear();
                     self.refresh(true);
                     self.page = Page::Main;
+                    platform::left_menu();
                 }
                 Choice::Window => {
                     let first = match self.prefs.first {

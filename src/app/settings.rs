@@ -1,7 +1,7 @@
 //! The page with the settings, and what's looked out for while nobody's looking.
 
 use super::*;
-use tidy::{find::Part, prefs::{Keys, Often}};
+use tidy::{backup::To, find::Part, prefs::{Keys, Often, Shown}};
 use window::{EDGE, TOP, rolled, title, two};
 
 const ROW: f32 = 48.0;
@@ -26,6 +26,11 @@ pub(super) fn days(many: u32) -> String {
         _ => (many, "day"),
     };
     format!("{many} {what}{}", if many == 1 { "" } else { "s" })
+}
+
+pub(super) trait Viewed { fn view(self) -> closer_page::View; }
+impl Viewed for Shown {
+    fn view(self) -> closer_page::View { closer_page::View::WHOLE[self as usize] }
 }
 
 /// One of the rows of a card, from its top.
@@ -88,6 +93,11 @@ impl<'a> Rows<'a> {
     }
 }
 
+/// A folder can have any name, and there are others beside it.
+fn short(name: &str) -> String {
+    if name.chars().count() <= 20 { name.into() } else { name.chars().take(19).chain(['…']).collect() }
+}
+
 /// Words that can each be on or off. Gives back what was pressed.
 fn chips(ui: &egui::Ui, end: Pos2, name: &str, all: &[(&str, bool)]) -> Option<usize> {
     let (mut x, mut pressed) = (end.x, None);
@@ -114,11 +124,11 @@ impl App {
         title(ui, room, "Settings");
         let before = self.prefs.clone();
         let sure = self.panel.as_ref().is_some_and(|panel| panel.sure);
-        const MORE: f32 = 8.0;
+        const MORE: f32 = 9.0;
         let shown = motion::turn(&ctx, Id::unique("advanced shown"), self.prefs.advanced, motion::SMOOTH);
-        let highs = [5.0, 4.0, 4.0, 3.0, 3.0].map(|rows| rows * ROW + 8.0);
+        let highs = [5.0, 4.0, 4.0, 4.0, 3.0, 3.0].map(|rows| rows * ROW + 8.0);
         let last = ROW + 8.0 + MORE * ROW * shown;
-        let all = highs.iter().sum::<f32>() + 5.0 * GAP + last;
+        let all = highs.iter().sum::<f32>() + 6.0 * GAP + last;
         let list = Rect::from_min_max(pos2(room.left(), TOP), pos2(room.right(), WINDOW.y - EDGE));
         let Some(panel) = &mut self.panel else { return };
         // Goes along with the advanced options while they open below, or nobody would see them.
@@ -159,6 +169,20 @@ impl App {
         }
 
         let mut rows = next(highs[1]);
+        if let Some(shown) = rows.choose(Icon::Drive, VIOLET, "Show drives as", &[(Shown::Map, "Map"), (Shown::Folders, "Folders"), (Shown::Kinds, "Kinds")], self.prefs.drives_on) {
+            self.prefs.drives_on = shown;
+        }
+        if let Some(days) = rows.choose(Icon::Hourglass, ORANGE, "Files are untouched after", &[(180, "6 months"), (365, "1 year"), (730, "2 years"), (1825, "5 years")], self.prefs.untouched_days) {
+            self.prefs.untouched_days = days;
+        }
+        if let Some(size) = rows.choose(Icon::Twins, PINK, "Look for doubles from", &[(1, "1 MB"), (10, "10 MB"), (100, "100 MB")], self.prefs.twins_from) {
+            self.prefs.twins_from = size;
+        }
+        if let Some(days) = rows.choose(Icon::Grew, RED, "Check what grew", &[(0, "When I look"), (1, "Every day"), (7, "Every week")], self.prefs.remember_days) {
+            self.prefs.remember_days = days;
+        }
+
+        let mut rows = next(highs[2]);
         let taken = self.prefs.keys != Keys::None && platform::keys_taken();
         let words = if taken { "Those keys are taken" } else { "Open Find with" };
         if let Some(keys) = rows.choose(Icon::Search, BLUE, words, &[Keys::None, Keys::AltSpace, Keys::CtrlSpace, Keys::WinAltSpace].map(|keys| (keys, keys.name())), self.prefs.keys) {
@@ -187,21 +211,26 @@ impl App {
             self.prefs.only_apps = only;
         }
 
-        let mut rows = next(highs[2]);
+        let mut rows = next(highs[3]);
         if let Some(often) = rows.choose(Icon::Shield, TEAL, "Copy what’s kept safe", &[(Often::ByHand, "By hand"), (Often::Hourly, "Every hour"), (Often::Daily, "Every day")], self.prefs.often) {
             self.prefs.often = often;
         }
         let own = self.machine.own_drive();
-        let to = self.copies_drive();
-        let letters: Vec<char> = self.spaces.iter().map(|space| space.letter).filter(|letter| *letter != own).chain(to.filter(|to| !self.spaces.iter().any(|space| space.letter == *to))).collect();
-        if letters.is_empty() {
+        let to = self.copies_to();
+        // The place from Kit comes first, and may be one of the drives.
+        let mut places: Vec<To> = self.keeping.kit.iter().cloned().collect();
+        for place in self.spaces.iter().filter(|space| space.letter != own).map(|space| To::Drive(space.letter)).chain(to.clone()) {
+            if !places.contains(&place) { places.push(place) }
+        }
+        if places.is_empty() {
             let (_, end) = rows.next(Icon::Drive, BLUE, "Copy to");
             write_to(ui.painter(), end, "Needs another drive", medium(13.0), 200.0, QUIET);
         } else {
-            let names: Vec<String> = letters.iter().map(|letter| format!("{letter}:")).collect();
-            let all: Vec<(Option<char>, &str)> = letters.iter().zip(&names).map(|(letter, name)| (Some(*letter), name.as_str())).collect();
-            if let Some(to) = rows.choose(Icon::Drive, BLUE, "Copy to", &all, to) {
-                self.move_copies(to);
+            let names: Vec<String> = places.iter().map(|place| short(&place.name())).collect();
+            let all: Vec<(usize, &str)> = names.iter().map(String::as_str).enumerate().collect();
+            let now = places.iter().position(|place| Some(place) == to.as_ref()).unwrap_or(usize::MAX);
+            if let Some(at) = rows.choose(Icon::Drive, BLUE, "Copy to", &all, now) {
+                self.move_copies(places.swap_remove(at));
             }
         }
         if let Some(days) = rows.choose(Icon::Clock, VIOLET, "Keep older versions for", &[(30, "1 month"), (90, "3 months"), (365, "1 year"), (0, "Always")], self.prefs.copy_days) {
@@ -211,7 +240,7 @@ impl App {
             self.prefs.tell_copies = !self.prefs.tell_copies;
         }
 
-        let mut rows = next(highs[3]);
+        let mut rows = next(highs[4]);
         let safe = [(Junk::Bin, "Bin"), (Junk::Temporary, "Temporary"), (Junk::Reports, "Reports")];
         let (_, end) = rows.next(Icon::Tick, LEAF, "Picked for me");
         if let Some(at) = chips(ui, end, "safe", &safe.map(|(junk, name)| (name, self.prefs.picks(junk)))) {
@@ -231,7 +260,7 @@ impl App {
             self.prefs.old_days = days;
         }
 
-        let mut rows = next(highs[4]);
+        let mut rows = next(highs[5]);
         if let Some(part) = rows.choose(Icon::Bell, RED, "Tell me when free space is under", &[(0, "Off"), (5, "5%"), (10, "10%"), (20, "20%")], self.prefs.full_at) {
             self.prefs.full_at = part;
             self.prefs.told.clear();
@@ -283,6 +312,11 @@ impl App {
                 self.prefs.opened.clear();
                 self.say("Forgotten");
             }
+            if rows.button(Icon::Grew, RED, "Remembered folder sizes", &["Forget"]).is_some() {
+                tidy::grew::forget(&self.folder);
+                self.looks.values_mut().for_each(|look| look.days.clear());
+                self.say("Forgotten");
+            }
             match rows.button(Icon::Windows, BLUE, "Windows’ own settings", &["Storage", "Startup"]) {
                 Some(0) => self.machine.windows_page("ms-settings:storagesense"),
                 Some(_) => self.machine.windows_page("ms-settings:startupapps"),
@@ -319,6 +353,13 @@ impl App {
             self.sound(Sound::Tick);
             self.keep_prefs();
             self.watch();
+            if self.prefs.twins_from != before.twins_from {
+                self.closer.stop();
+                self.closer.twins.clear();
+            }
+            if self.prefs.untouched_days != before.untouched_days || self.prefs.twins_from != before.twins_from {
+                for letter in self.looks.keys().copied().collect::<Vec<_>>() { self.add_up(letter) }
+            }
             let counts = |prefs: &Prefs| (prefs.usb, prefs.rest_days, prefs.old_days);
             if counts(&self.prefs) != counts(&before) {
                 if self.prefs.rules() != before.rules() {
@@ -338,7 +379,7 @@ impl App {
         } else {
             // What's still on its way was asked for with the old rules. It's asked again once it's here.
             self.fresh = None;
-            self.spaces = self.machine.drives(self.prefs.usb);
+            self.see_drives();
         }
         if let Some(first) = self.spaces.first().map(|space| space.letter)
             && let Some(panel) = &mut self.panel
@@ -370,9 +411,11 @@ impl App {
             return;
         }
         let (usb, rules, starts) = (self.prefs.usb, self.prefs.rules(), self.prefs.tell_starts);
-        let count = self.prefs.clear_at > 0 && self.now().saturating_sub(self.prefs.counted) >= DAY;
+        // Counted at a time that's still to come: the clock was wrong then.
+        let (now, counted) = (self.now(), self.prefs.counted);
+        let count = self.prefs.clear_at > 0 && (counted > now || now - counted >= DAY);
         if count {
-            self.prefs.counted = self.now();
+            self.prefs.counted = now;
         }
         self.aside(move |machine| {
             News::Checked(Found {

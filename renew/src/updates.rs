@@ -17,6 +17,8 @@ use std::{
 const DAY: u64 = 24 * 3600;
 const AGAIN: u64 = 3600;
 const FIRST: u64 = 120;
+/// The longest wait in one go. Windows' waits stand still while the PC sleeps, so in between the clock is looked at again.
+const LONGEST: u64 = AGAIN;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Stage {
@@ -62,6 +64,7 @@ struct Inner {
     /// What's ready, and where it waits.
     file: Mutex<Option<(Release, PathBuf)>>,
     stop: AtomicBool,
+    failed: AtomicBool,
     #[cfg(feature = "pretend")]
     made_up: Mutex<Option<Release>>,
     changed: Box<dyn Fn() + Send + Sync>,
@@ -136,7 +139,16 @@ impl Inner {
 
     /// False if it should be tried again soon.
     fn look(&self) -> bool {
-        let Ok(found) = crate::look(&self.app) else { return false };
+        self.heard(crate::look(&self.app))
+    }
+
+    fn heard(&self, found: Result<Option<(Release, String)>, String>) -> bool {
+        self.failed.store(found.is_err(), Relaxed);
+        let Ok(found) = found else {
+            // The page says so.
+            (self.changed)();
+            return false;
+        };
         let text = found.map(|(_, text)| text);
         let another = {
             let mut kept = self.kept();
@@ -178,10 +190,18 @@ impl Inner {
         }
     }
 
+    /// How long to wait in one go, and whether it's time for a look then.
+    fn nap(&self, failed: Option<u64>) -> Option<(Duration, bool)> {
+        let (wait, longest) = (self.wait(failed)?, Duration::from_secs(LONGEST));
+        Some((wait.min(longest), wait <= longest))
+    }
+
     /// How long until the next look, if there's to be one.
     fn wait(&self, failed: Option<u64>) -> Option<Duration> {
-        let kept = self.kept();
-        kept.on.then(|| Duration::from_secs(failed.unwrap_or(0).max((kept.looked.min(now()) + DAY).saturating_sub(now()))))
+        let (kept, now) = (self.kept(), now());
+        // A time that's still to come is from a clock that was wrong.
+        let looked = if kept.looked > now { 0 } else { kept.looked };
+        kept.on.then(|| Duration::from_secs(failed.unwrap_or(0).max((looked + DAY).saturating_sub(now))))
     }
 }
 
@@ -194,8 +214,8 @@ impl Updates {
     }
 
     fn still(app: App, version: &str, renewed: bool, changed: impl Fn() + Send + Sync + 'static) -> (Self, mpsc::Receiver<Order>) {
-        let kept = std::fs::read(app.data.join("updates.json")).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
-        let inner = Arc::new(Inner { app, version: version.into(), kept: Mutex::new(kept), stage: Mutex::new(Stage::Quiet), file: Mutex::default(), stop: AtomicBool::new(false), #[cfg(feature = "pretend")] made_up: Mutex::default(), changed: Box::new(changed) });
+        let kept = place::patiently(|| std::fs::read(app.data.join("updates.json"))).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        let inner = Arc::new(Inner { app, version: version.into(), kept: Mutex::new(kept), stage: Mutex::new(Stage::Quiet), file: Mutex::default(), stop: AtomicBool::new(false), failed: AtomicBool::new(false), #[cfg(feature = "pretend")] made_up: Mutex::default(), changed: Box::new(changed) });
         let first = if renewed { Stage::Done } else { inner.rest() };
         *inner.stage.lock().unwrap() = first;
         let (order, orders) = mpsc::channel();
@@ -217,13 +237,14 @@ impl Updates {
             // A PC that's starting up has other things to do.
             let mut failed = Some(FIRST);
             loop {
-                let order = match inner.wait(failed) {
-                    Some(wait) => orders.recv_timeout(wait),
-                    None => orders.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+                let (order, due) = match inner.nap(failed) {
+                    Some((wait, due)) => (orders.recv_timeout(wait), due),
+                    None => (orders.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected), false),
                 };
                 match order {
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
                     Ok(Order::Get) => inner.get(),
+                    Err(mpsc::RecvTimeoutError::Timeout) if !due => {}
                     // It may have been switched off again since.
                     Ok(Order::Look) | Err(mpsc::RecvTimeoutError::Timeout) if inner.kept().on => failed = if inner.look() { None } else { Some(AGAIN) },
                     _ => {}
@@ -239,6 +260,7 @@ impl Updates {
     /// Switched on it looks right away. Switched off it forgets what it found.
     pub fn turn(&self, on: bool) {
         *self.inner.kept() = Kept { on, ..Default::default() };
+        self.inner.failed.store(false, Relaxed);
         self.stop();
         self.inner.save();
         self.inner.forget_trouble();
@@ -260,6 +282,11 @@ impl Updates {
     /// How long ago it last looked, in seconds.
     pub fn looked(&self) -> Option<u64> {
         Some(self.inner.kept().looked).filter(|at| *at > 0).map(|at| now().saturating_sub(at))
+    }
+
+    /// Whether the last look didn't get through.
+    pub fn failed(&self) -> bool {
+        self.inner.failed.load(Relaxed)
     }
 
     /// Whether the icon should have its dot.
@@ -325,6 +352,12 @@ impl Updates {
         (self.inner.kept().on, self.inner.kept().looked) = (true, now());
         *self.inner.stage.lock().unwrap() = stage;
     }
+
+    /// The same for a look that didn't get through.
+    #[cfg(feature = "pretend")]
+    pub fn pretend_failed(&self) {
+        self.inner.heard(Err("No internet".into()));
+    }
 }
 
 /// With the feature `pretend`, which the apps' own tests bring along.
@@ -346,5 +379,77 @@ mod tests {
         updates.pretend("0.3.0", &[], Stage::Done);
         updates.inner.settle();
         assert_eq!(updates.stage(), Stage::Found);
+    }
+
+    fn made_up(name: &str) -> App {
+        let data = std::env::temp_dir().join(format!("renew-{name}-{}", std::process::id()));
+        App { name: "Made up".into(), repo: "nobody/made-up".into(), exe: data.join("Made up.exe"), data, files: Vec::new() }
+    }
+
+    #[test]
+    fn what_was_switched_on_stays_on_when_the_file_is_held_for_a_moment() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let app = made_up("held");
+        std::fs::create_dir_all(&app.data).unwrap();
+        let (folder, file) = (app.data.clone(), app.data.join("updates.json"));
+        std::fs::write(&file, r#"{"on":true}"#).unwrap();
+        // The way a virus scanner may have it.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+        let letting_go = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(held);
+        });
+        let (updates, _orders) = Updates::still(app, "0.2.0", false, || {});
+        letting_go.join().unwrap();
+        assert!(updates.on());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_clock_that_was_ahead_puts_nothing_off() {
+        let (updates, _orders) = Updates::still(made_up("clock"), "0.2.0", false, || {});
+        *updates.inner.kept() = Kept { on: true, looked: now() + 30 * DAY, ..Default::default() };
+        assert_eq!(updates.inner.wait(Some(FIRST)), Some(Duration::from_secs(FIRST)));
+        updates.inner.kept().looked = now();
+        assert!(updates.inner.wait(None).unwrap() > Duration::from_secs(AGAIN), "it has just looked");
+    }
+
+    #[test]
+    fn a_day_with_a_sleep_in_it_is_no_longer_than_another() {
+        let (updates, _orders) = Updates::still(made_up("sleep"), "0.2.0", false, || {});
+        let nap = |ago: u64, failed| {
+            *updates.inner.kept() = Kept { on: true, looked: now() - ago, ..Default::default() };
+            updates.inner.nap(failed).map(|(wait, due)| (wait.as_secs().div_ceil(60), due))
+        };
+        // A wait stands still while the PC sleeps, so the clock is looked at every hour.
+        assert_eq!(nap(0, None), Some((60, false)));
+        assert_eq!(nap(DAY - 1800, None), Some((30, true)));
+        assert_eq!(nap(3 * DAY, None), Some((0, true)));
+        // What failed is tried again after one of those, and not put off for ever.
+        assert_eq!(nap(3 * DAY, Some(AGAIN)), Some((60, true)));
+        assert_eq!(nap(0, Some(FIRST)), Some((60, false)));
+        updates.inner.kept().on = false;
+        assert_eq!(updates.inner.nap(None), None);
+    }
+
+    #[test]
+    fn a_look_that_didnt_get_through_is_told_about() {
+        let told = Arc::new(AtomicBool::new(false));
+        let tell = told.clone();
+        let app = made_up("failed");
+        let folder = app.data.clone();
+        let (updates, _orders) = Updates::still(app, "0.2.0", false, move || tell.store(true, Relaxed));
+        updates.turn(true);
+        told.store(false, Relaxed);
+        assert!(!updates.failed(), "it's looking");
+        assert!(!updates.inner.heard(Err("No internet".into())));
+        assert!(updates.failed() && updates.looked().is_none() && told.load(Relaxed));
+        assert!(updates.inner.heard(Ok(None)));
+        assert!(!updates.failed() && updates.looked().is_some());
+        // Switched off and on again, it's looking again.
+        updates.inner.heard(Err("No internet".into()));
+        updates.turn(true);
+        assert!(!updates.failed());
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }

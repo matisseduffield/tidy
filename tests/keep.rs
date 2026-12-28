@@ -403,3 +403,123 @@ fn what_is_kept_safe_is_waited_for() {
     assert_eq!(Kept::load(&at), Some(kept));
     scanner.join().unwrap();
 }
+
+#[test]
+fn a_clock_that_was_wrong_once_takes_no_copies_away() {
+    let made = Made::new("clock");
+    let (from, home, day) = (vec![made.0.join("saves")], made.0.join("D/Game"), 86_400);
+    let copy = |many: usize, at: i64| { made.write("saves/a", &"x".repeat(many), 50); copy(&from, &home, at).unwrap() };
+    for n in 0..10 { copy(n + 1, NOW + n as i64 * day); }
+    // The clock says it's years later, for two copies.
+    copy(20, NOW + 1200 * day);
+    copy(21, NOW + 1200 * day + 3600);
+    assert_eq!(backup::copies(&home).len(), 12);
+    // It's right again. Those two were made before now, whenever that was.
+    copy(22, NOW + 10 * day);
+    let all = backup::copies(&home);
+    assert_eq!(all.iter().map(|copy| (copy.at, copy.size)).take(4).collect::<Vec<_>>(), [(NOW + 10 * day, 22), (NOW + 10 * day - 1, 21), (NOW + 10 * day - 3601, 20), (NOW + 9 * day, 10)]);
+    assert_eq!(fs::read_to_string(all[1].path.join("saves/a")).unwrap().len(), 21);
+    // After a real break the older ones go too, once it's sure that it was one.
+    copy(23, NOW + 500 * day);
+    assert_eq!(backup::copies(&home).len(), 14);
+    copy(24, NOW + 508 * day);
+    assert_eq!(backup::copies(&home).len(), 3);
+}
+
+#[test]
+fn a_clock_that_is_behind_changes_no_dates() {
+    let made = Made::new("behind");
+    let (from, home, day) = (vec![made.0.join("saves")], made.0.join("D/Game"), 86_400);
+    let copy = |many: usize, at: i64| { made.write("saves/a", &"x".repeat(many), 50); copy(&from, &home, at).unwrap() };
+    for n in 0..10 { copy(n + 1, NOW + n as i64 * day); }
+    copy(20, NOW + 4 * day);
+    copy(21, NOW - 4000 * day);
+    let all: Vec<i64> = backup::copies(&home).iter().map(|copy| copy.at).collect();
+    assert_eq!((all.len(), all[0], all[2], all[11]), (12, NOW + 9 * day + 2, NOW + 9 * day, NOW));
+}
+
+#[test]
+fn a_copy_that_went_never_passes_for_one_that_came_back() {
+    let made = Made::new("went");
+    made.write("saves/a", "a", 100);
+    assert!(backup::restore(&made.0.join("D/Game/2026-12-01 10.00.00"), &[made.0.join("saves")], None).is_err());
+}
+
+#[test]
+fn a_save_right_after_a_copy_is_copied_too() {
+    let made = Made::new("seconds");
+    let (from, home, cloud) = (vec![made.0.join("saves")], made.0.join("D/Game"), made.0.join("cloud/Game"));
+    let at = |ms: u64| SystemTime::UNIX_EPOCH + Duration::from_millis(1_798_300_000_123 + ms);
+    let save = |words: &str, ms: u64| fs::File::options().write(true).open(made.write("saves/slot.sav", words, 0)).unwrap().set_modified(at(ms)).unwrap();
+    let both = |now: i64| [copy(&from, &home, now).unwrap().new, tidy::apart::copy(&from, &cloud, now, None, None, &Progress::default()).unwrap().new];
+    save("level 1", 0);
+    assert_eq!(both(NOW), [true; 2]);
+    save("level 2", 1500);
+    assert_eq!(both(NOW + 60), [true; 2]);
+    assert_eq!(both(NOW + 120), [false; 2]);
+    // Going back doesn't take the one for the other either.
+    assert_eq!(backup::restore(&backup::copies(&home)[1].path, &from, None), Ok(1));
+    assert_eq!(made.read("saves/slot.sav"), "level 1");
+}
+
+#[test]
+fn drives_that_remember_less_of_a_time_still_have_the_same() {
+    let at = |ns: u64| SystemTime::UNIX_EPOCH + Duration::from_nanos(1_798_300_000_000_000_000 + ns);
+    // To two seconds, to a hundredth, to a thousandth.
+    for (own, copy) in [(1_234_567_800, 2_000_000_000), (1_234_567_800, 0), (1_000_000_000, 2_000_000_000), (1_234_567_800, 1_240_000_000), (1_234_567_800, 1_234_000_000), (5, 5)] {
+        assert!(backup::same_time(at(own), at(copy)) && backup::same_time(at(copy), at(own)), "{own} {copy}");
+    }
+    for (own, other) in [(1_234_567_800, 2_734_567_800), (0, 2_000_000_000), (1_234_567_800, 1_244_567_800)] { assert!(!backup::same_time(at(own), at(other)), "{own} {other}") }
+}
+
+#[test]
+fn a_folder_with_a_cache_mark_is_only_copied_when_it_changed() {
+    let made = Made::new("cachedir");
+    for file in ["own/CACHEDIR.TAG", "own/a.txt", "node_modules/b", "own/deep/CACHEDIR.TAG", "own/deep/c"] { made.write(file, "x", 60); }
+    let (from, home) = (vec![made.0.join("own"), made.0.join("node_modules")], made.0.join("D/Own"));
+    assert_eq!(copy(&from, &home, NOW).unwrap().size, 3);
+    assert!(!copy(&from, &home, NOW + 3600).unwrap().new);
+}
+
+#[test]
+fn a_folder_comes_back_where_a_file_is_now_and_the_other_way_round() {
+    let made = Made::new("swap");
+    let (from, home) = (vec![made.0.join("saves")], made.0.join("D/Game"));
+    for (file, words) in [("a.sav", "one"), ("slot/data", "old"), ("slot/more", "old"), ("z", "old")] { made.write(&format!("saves/{file}"), words, 60); }
+    copy(&from, &home, NOW).unwrap();
+    let old = backup::copies(&home).remove(0).path;
+    fs::remove_dir_all(made.0.join("saves/slot")).unwrap();
+    fs::remove_file(made.0.join("saves/z")).unwrap();
+    for (file, words) in [("a.sav", "two"), ("slot", "new"), ("z/data", "new")] { made.write(&format!("saves/{file}"), words, 30); }
+    // Of someone's own folder nothing's taken away, so then nothing changes at all.
+    assert_eq!(backup::restore(&old, &from, None), Err("slot is in the way".into()));
+    assert_eq!(made.read("saves/a.sav"), "two");
+    let mut gone = vec![];
+    let mut away = |path: &Path| {
+        gone.push(path.to_owned());
+        if path.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) }.map_err(|why| why.to_string())
+    };
+    backup::restore(&old, &from, Some(&mut away)).unwrap();
+    assert_eq!(gone, [made.0.join("saves/slot"), made.0.join("saves/z")]);
+    for (file, words) in [("a.sav", "one"), ("slot/data", "old"), ("slot/more", "old"), ("z", "old")] { assert_eq!(made.read(&format!("saves/{file}")), words); }
+}
+
+/// A folder in the place of a file can't be read as one either.
+#[test]
+fn what_could_not_be_opened_is_not_written_over() {
+    let home = std::env::temp_dir().join(format!("tidy-shut-{}", std::process::id()));
+    let path = home.join("backup.json");
+    std::fs::create_dir_all(&path).unwrap();
+    assert!(tidy::backup::Kept::load(&path).is_none() && tidy::disk::is_shut(&path));
+    assert!(tidy::backup::Kept::default().save(&path).is_err() && path.is_dir());
+    // Free again, it's read, and from then on it can be written.
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, br#"{"items":[]}"#).unwrap();
+    assert!(tidy::backup::Kept::default().save(&path).is_err(), "nobody has read it yet");
+    assert!(tidy::backup::Kept::load(&path).is_some() && !tidy::disk::is_shut(&path));
+    assert!(tidy::backup::Kept::default().save(&path).is_ok());
+    // One that isn't there is nothing to be careful with.
+    std::fs::remove_file(&path).unwrap();
+    assert!(tidy::backup::Kept::load(&path).is_none() && !tidy::disk::is_shut(&path));
+    let _ = std::fs::remove_dir_all(home);
+}

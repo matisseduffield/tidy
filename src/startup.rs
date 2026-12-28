@@ -172,6 +172,14 @@ pub fn weight(processor_ms: u64) -> Weight {
     }
 }
 
+/// How long after it was started an app still counts as starting, in milliseconds. It's measured a minute and a half after signing in.
+pub const STARTING: u64 = 300_000;
+
+/// How heavy starting was, if that's what's been going on until now. One that's been running for hours was busy with other things too.
+pub fn measured(processor_ms: u64, running_ms: u64) -> Option<Weight> {
+    (running_ms < STARTING).then(|| weight(processor_ms))
+}
+
 /// Until that has been measured: from how much memory it takes, as that's what has to be loaded.
 pub fn guess(memory: u64) -> Weight {
     match memory >> 20 {

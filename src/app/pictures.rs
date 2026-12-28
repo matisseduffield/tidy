@@ -212,6 +212,39 @@ fn pictures() {
             save("i8 first", &screen);
         });
         s.spawn(|| {
+            // With Kit, which says that everything goes to the cloud.
+            let with_kit = |mut screen: Screen| {
+                let cloud = tidy::backup::To::Folder { name: "Google Drive".into(), path: "/My Drive".into() };
+                *screen.pc.kit.lock().unwrap() = Some(cloud.clone());
+                screen.app.see_drives();
+                screen.app.move_copies(cloud);
+                screen.settle();
+                screen
+            };
+            let mut screen = with_kit(window(Section::Backup));
+            screen.wait(1.0);
+            save("k1 covers", &screen);
+            screen.press("Ridgeline");
+            screen.press("Stop copying");
+            save("k2 stop", &screen);
+            screen.press("Cancel");
+            screen.app.leave_view();
+            screen.settle();
+            for item in &mut screen.app.keeping.kept.items {
+                item.trouble = Some(tidy::backup::Trouble::Away);
+            }
+            screen.wait(0.3);
+            save("k3 away", &screen);
+            let mut screen = with_kit(window(Section::Backup));
+            screen.app.keeping.kept.items.clear();
+            screen.settle();
+            save("k4 first", &screen);
+            let mut screen = with_kit(window(Section::Settings));
+            screen.app.panel.as_mut().unwrap().scroll = 512.0;
+            screen.wait(0.6);
+            save("k5 settings", &screen);
+        });
+        s.spawn(|| {
             let mut screen = popup(false);
             screen.point(screen.place("Clean up"));
             save("a1 popup", &screen);
@@ -235,6 +268,8 @@ fn pictures() {
             save("c1 inside", &screen);
             screen.press("D:");
             save("c2 other drive", &screen);
+            screen.press("More games");
+            save("c2b more games", &screen);
             screen.app.panel.as_mut().unwrap().letter = 'C';
             screen.app.looks.clear();
             screen.app.looking = Some(('C', Arc::new(Progress { bytes: (412 << 30).into(), ..Default::default() })));
@@ -264,7 +299,7 @@ fn pictures() {
         s.spawn(|| {
             let mut screen = window(Section::Settings);
             save("f1 settings", &screen);
-            for (at, name) in [(300.0, "f4 settings"), (600.0, "f5 settings")] {
+            for (at, name) in [(300.0, "f4 settings"), (700.0, "f5 settings")] {
                 screen.app.panel.as_mut().unwrap().scroll = at;
                 screen.wait(0.6);
                 save(name, &screen);
@@ -277,6 +312,49 @@ fn pictures() {
             save("f2 advanced", &screen);
             screen.press("Reset");
             save("f3 reset", &screen);
+        });
+        s.spawn(|| {
+            use closer_page::View;
+            for (view, name) in [(View::Folders, "m1 folders"), (View::Kinds, "m2 kinds"), (View::Biggest, "m3 biggest"), (View::Twins, "m4 twice"), (View::Untouched, "m5 untouched"), (View::Grew, "m6 grew")] {
+                let mut screen = window(Section::Drives);
+                screen.app.see(view);
+                screen.settle();
+                save(name, &screen);
+                match view {
+                    View::Folders => {
+                        for words in ["Games", "Videos", "Videos", "Holidays"] { screen.press(words) }
+                        save("m1b opened", &screen);
+                        screen.press("alps.mkv");
+                        save("m1c file", &screen);
+                    }
+                    View::Biggest => {
+                        for words in ["lisbon.mkv", "pc-old.zip"] { screen.app.closer.typed = words.into(); screen.settle(); screen.press(words) }
+                        screen.app.closer.typed = "sam over 5 gb".into();
+                        screen.settle();
+                        save("m3b typed", &screen);
+                        screen.press("To Recycle Bin");
+                        save("m3c sure", &screen);
+                        screen.app.closer.typed = "zzz".into();
+                        screen.settle();
+                        save("m3d none", &screen);
+                    }
+                    View::Twins => {
+                        screen.press("Pick the sure ones");
+                        save("m4b picked", &screen);
+                        screen.app.closer.twins.insert('C', vec![]);
+                        screen.wait(0.5);
+                        save("m4c none", &screen);
+                    }
+                    View::Grew => {
+                        screen.press("Month");
+                        save("m6b month", &screen);
+                        screen.app.looks.get_mut(&'C').unwrap().days.clear();
+                        screen.settle();
+                        save("m6c first", &screen);
+                    }
+                    _ => {}
+                }
+            }
         });
         s.spawn(|| {
             // Halfway through what moves.
@@ -305,6 +383,39 @@ fn pictures() {
             motion::begin(&screen.ctx, cleared());
             screen.wait(0.2);
             save("g6 sparks", &screen);
+        });
+    });
+}
+
+/// Only the map, which is a lot quicker: `TIDY_PICTURES=<folder> cargo test only_the_map -- --ignored`
+#[test]
+#[ignore = "only when pictures are wanted"]
+fn only_the_map() {
+    use window::Section;
+    let folder = PathBuf::from(std::env::var_os("TIDY_PICTURES").expect("TIDY_PICTURES says where they go"));
+    let save = |name: &str, screen: &Screen| screen.paper.draw(&screen.ctx, screen.size(), 2.0, WALL).save(folder.join(format!("{name}.png"))).unwrap();
+    let window = |section: Section| {
+        let mut screen = Screen::new(2.0);
+        screen.window(section);
+        screen
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut screen = window(Section::Drives);
+            save("b1 map", &screen);
+            screen.press("Bladewake");
+            save("b2 game", &screen);
+            screen.press("Remove");
+            save("b3 sure", &screen);
+        });
+        s.spawn(|| {
+            let mut screen = window(Section::Drives);
+            screen.press("Videos");
+            save("c1 inside", &screen);
+            screen.press("D:");
+            save("c2 other drive", &screen);
+            screen.press("More games");
+            save("c2b more games", &screen);
         });
     });
 }

@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tidy::{
-    NAME,
+    NAME, disk,
     icons::Icon,
     kinds,
     machine::{self, Heap, Junk, Machine, Space},
@@ -25,7 +25,9 @@ use tidy::{
 };
 
 mod backup_page;
+mod closer_page;
 mod find_page;
+mod map_art;
 mod parts;
 #[cfg(test)]
 mod pictures;
@@ -36,6 +38,7 @@ mod tests;
 mod window;
 
 use parts::*;
+use settings::Viewed;
 
 const MARGIN: f32 = 8.0;
 pub const WINDOW: Vec2 = vec2(860.0, 580.0);
@@ -67,17 +70,23 @@ enum News {
     Checked(settings::Found),
     /// The names of everything that can be found, and when each game was last played. None if it was stopped.
     Gathered(Option<(Box<tidy::find::Index>, HashMap<u32, u64>)>),
-    Face(String, Option<image::RgbaImage>),
+    Face(String, Option<u32>, Option<image::RgbaImage>),
     Opened(String, Result<(), String>),
     Offers(Vec<tidy::backup::Offer>),
     /// A folder that someone picked, and its size.
     Picked(Option<(PathBuf, u64)>),
     Copying(String),
     /// Also to which drive.
-    Copied(String, char, Result<tidy::backup::Done, tidy::backup::Trouble>),
+    Copied(String, tidy::backup::To, Result<tidy::backup::Done, tidy::backup::Trouble>),
     CopiedAll(bool),
     Copies(String, Vec<tidy::backup::Copy>),
     WentBack(Result<(), String>),
+    /// Files that are the same. None if it was stopped.
+    Twins(char, Option<Vec<(u64, Vec<PathBuf>)>>, Arc<Progress>),
+    /// What was moved to the Recycle Bin, how big each was, and what came of it.
+    Gone(char, Vec<(PathBuf, u64, Result<(), String>)>),
+    Listed(PathBuf, Vec<tidy::listing::Entry>),
+    Remembered,
 }
 
 /// What went to the Recycle Bin.
@@ -89,19 +98,28 @@ struct Taken {
     file: Option<String>,
 }
 
+/// Of how many games there's a picture. Anything smaller would hardly be seen.
+const COVERS: usize = 32;
+
 struct Played {
     /// Its folder on the drive.
     at: usize,
     game: Option<Game>,
     name: String,
     art: Option<image::RgbaImage>,
-    texture: Option<TextureHandle>,
+    texture: Option<Face>,
 }
 
 /// What's on a drive.
 struct Look {
+    /// How big its folders were on other days.
+    days: Vec<tidy::grew::Day>,
     drive: Drive,
     games: Vec<Played>,
+}
+
+impl Look {
+    fn named(&self) -> Vec<(usize, String)> { self.games.iter().map(|game| (game.at, game.name.clone())).collect() }
 }
 
 struct Toast {
@@ -134,9 +152,10 @@ pub struct App {
     looking: Option<(char, Arc<Progress>)>,
     faces: HashMap<String, TextureHandle>,
     /// The same for what's found and kept safe. None for those without one, or while it's looked for.
-    logos: HashMap<String, Option<TextureHandle>>,
+    logos: HashMap<String, Option<Face>>,
     finder: find_page::Finder,
     keeping: backup_page::Keeping,
+    closer: closer_page::Closer,
     /// How many things are being done on the side.
     busy: Arc<std::sync::atomic::AtomicUsize>,
 
@@ -157,6 +176,12 @@ pub struct App {
     opened: Instant,
     had_focus: bool,
     size: Vec2,
+    /// How much smaller everything is than it should be, as the window wouldn't fit otherwise. Usually 1.
+    fitted: f32,
+    /// Tests have a screen of their own.
+    room: fn(Window) -> (i32, i32),
+    /// When files that another program had open were last asked for.
+    tried: Option<Instant>,
     updates: renew::Updates,
     /// For tests and pictures: the time it is.
     frozen: Option<u64>,
@@ -194,6 +219,7 @@ impl App {
         let window = Window::of(cc);
         let (tell, events) = mpsc::channel();
         let mut app = Self::with(cc.egui_ctx.clone(), window, std::env::var_os("TIDY_DIR").map_or_else(platform::data_folder, PathBuf::from), machine::find(), events);
+        app.room = |window| window.room().unwrap_or((i32::MAX, i32::MAX));
         // One that only looks, or that's made up, replaces nothing.
         if !app.machine.pretends() {
             app.updates = notice::begin(&cc.egui_ctx, NAME, VERSION, &["settings.json", "backup.json"]);
@@ -212,6 +238,7 @@ impl App {
             app.to_weigh = true;
             platform::wake_in(STARTED);
         } else {
+            app.see_along();
             app.watch();
             motion::settle(app.prefs.still);
             (app.unseen, app.open) = (false, true);
@@ -251,6 +278,7 @@ impl App {
             logos: HashMap::new(),
             finder: Default::default(),
             keeping: backup_page::Keeping { kept, ..Default::default() },
+            closer: Default::default(),
             busy: Default::default(),
             page: Page::Main,
             drawn: Page::Main,
@@ -265,6 +293,9 @@ impl App {
             opened: Instant::now(),
             had_focus: false,
             size: Vec2::ZERO,
+            fitted: 1.0,
+            room: |_| (i32::MAX, i32::MAX),
+            tried: None,
             frozen: None,
             #[cfg(test)]
             heard: Default::default(),
@@ -288,9 +319,16 @@ impl App {
         });
     }
 
+    /// Which drives there are now, and where copies can go.
+    fn see_drives(&mut self) {
+        self.spaces = self.machine.drives(self.prefs.usb);
+        self.doubt();
+        self.see_kit();
+    }
+
     /// Brings the numbers of the popup up to date, unless that was done just now.
     fn refresh(&mut self, sure: bool) {
-        self.spaces = self.machine.drives(self.prefs.usb);
+        self.see_drives();
         if self.asked > 0 && sure {
             // What's on its way may be from before whatever changed. It's asked again once it's here.
             self.fresh = None;
@@ -322,23 +360,32 @@ impl App {
         let progress = Arc::new(Progress::default());
         self.looking = Some((letter, progress.clone()));
         let speed = self.prefs.speed;
+        let (folder, now) = (self.folder.clone(), self.now());
+        let (used, loose) = self.spaces.iter().find(|space| space.letter == letter).map_or((0, true), |space| (space.used(), space.loose));
         self.aside(move |machine| {
-            let look = machine.look(letter, speed, &progress).map(|drive| {
+            let found = machine.look(letter, speed, &progress);
+            if found.is_none() && !progress.stop.load(Ordering::Relaxed) {
+                // It went. There's nothing to see then, and nothing to remember.
+                return News::Looked(letter, Some(Box::new(Look { days: vec![], drive: Drive::of(&[]), games: vec![] })));
+            }
+            let look = found.map(|drive| {
+                // A stick may be another one each time.
+                let days = if loose { vec![] } else { machine.days(&drive, used).unwrap_or_else(|| closer_page::remember(&folder, letter, &drive, now, used)) };
                 let known = machine.games();
+                let mut left = COVERS;
                 let games = drive.games().into_iter().map(|at| {
                     let folder = drive.path(at);
                     let game = known.iter().find(|game| steam::same(&game.folder, &folder)).cloned();
                     let name = game.as_ref().map_or_else(|| drive.folders[at].name.clone(), |game| game.name.clone());
-                    // Only the biggest get a tile of their own.
-                    let big = drive.folders[at].total() * 25 >= drive.folders[0].total();
-                    let art = game.as_ref().filter(|_| big).and_then(|game| machine.art(game.app)).map(|art| {
-                        let wide = art.width().min(460);
-                        let high = (wide * art.height() / art.width().max(1)).max(1);
-                        image::imageops::resize(&art, wide, high, image::imageops::FilterType::Triangle)
+                    // The biggest get a tile of their own, and more of them are inside.
+                    let art = game.as_ref().filter(|_| left > 0).and_then(|game| machine.art(game.app)).map(|art| {
+                        left -= 1;
+                        // The smaller ones never get a big tile.
+                        parts::fitting(art, if left + 10 > COVERS { 1000 } else { 620 })
                     });
                     Played { at, game, name, art, texture: None }
-                });
-                Box::new(Look { games: games.collect(), drive })
+                }).collect();
+                Box::new(Look { games, drive, days })
             });
             News::Looked(letter, look)
         });
@@ -369,15 +416,15 @@ impl App {
                 }
                 News::Looked(letter, Some(mut look)) if self.looking.as_ref().is_some_and(|(which, _)| *which == letter) => {
                     for game in &mut look.games {
-                        game.texture = game.art.take().map(|art| {
-                            let dots = egui::ColorImage::from_rgba_unmultiplied([art.width() as usize, art.height() as usize], art.as_raw());
-                            self.ctx.load_texture("game", dots, egui::TextureOptions::LINEAR)
-                        });
+                        let app = game.game.as_ref().map(|game| game.app);
+                        game.texture = game.art.take().map(|art| Face::new(&self.ctx, &art, app));
                     }
                     self.looks.insert(letter, *look);
+                    self.add_up(letter);
                     self.machine.rest();
                     self.looking = None;
-                    if let Some(panel) = &mut self.panel {
+                    // Someone may have gone on to another page meanwhile.
+                    if let Some(panel) = self.panel.as_mut().filter(|panel| panel.section == window::Section::Drives) {
                         panel.start_over(&self.ctx);
                     }
                 }
@@ -408,8 +455,10 @@ impl App {
                         look.drive.take(taken.at, taken.file.as_deref());
                         look.games.retain(|game| look.drive.folders[game.at].total() > 0);
                     }
-                    if let Some(panel) = &mut self.panel {
-                        panel.selected = None;
+                    self.closer.gone(taken.letter, &path);
+                    self.add_up(taken.letter);
+                    if let Some(panel) = self.panel.as_mut().filter(|panel| panel.section == window::Section::Drives) {
+                        (panel.selected, panel.sure) = (None, false);
                     }
                     self.say("In the Recycle Bin");
                     self.sound(Sound::Done);
@@ -422,11 +471,8 @@ impl App {
                     self.fresh = None;
                 }
                 News::Gathered(found) => self.gathered(found),
-                News::Face(id, face) => {
-                    let texture = face.map(|face| {
-                        let dots = egui::ColorImage::from_rgba_unmultiplied([face.width() as usize, face.height() as usize], face.as_raw());
-                        self.ctx.load_texture("face", dots, egui::TextureOptions::LINEAR)
-                    });
+                News::Face(id, app, face) => {
+                    let texture = face.map(|face| Face::new(&self.ctx, &face, app));
                     self.logos.insert(id, texture);
                 }
                 News::Opened(id, end) => self.opened_hit(id, end),
@@ -439,13 +485,17 @@ impl App {
                 }
                 // What went to a drive that isn't the one any more says nothing about this one.
                 News::Copied(folder, to, end) => {
-                    if self.copies_drive() == Some(to) {
+                    if self.copies_to() == Some(to) {
                         self.copied(&folder, end);
                     }
                 }
                 News::CopiedAll(sure) => self.copied_all(sure),
                 News::Copies(folder, copies) => self.seen_copies(folder, copies),
                 News::WentBack(end) => self.went_back(end),
+                News::Twins(letter, found, progress) => self.found_twins(letter, found, &progress),
+                News::Gone(letter, ends) => self.went(letter, ends),
+                News::Listed(path, list) => self.listed(path, list),
+                News::Remembered => {}
                 News::Checked(found) => {
                     for (title, words) in self.judge(found) {
                         platform::notify(tray_picture(), title, words);
@@ -475,9 +525,7 @@ impl App {
                     self.ctx.input_mut(|i| i.pointer = Default::default());
                     (self.hushed, self.unseen, self.open, self.toast) = (false, true, true, None);
                     (self.opened, self.had_focus) = (Instant::now(), false);
-                    if !self.machine.pretends() {
-                        self.along = platform::starts_with_windows();
-                    }
+                    self.see_along();
                     self.refresh(false);
                     let here = platform::anchor();
                     if self.prefs.anchor != here {
@@ -502,6 +550,7 @@ impl App {
                     }
                     self.check();
                     self.copy_if_due();
+                    self.remember_if_due();
                     if self.prefs.keys != tidy::prefs::Keys::None {
                         // So that everything's there at the first press.
                         self.gather();
@@ -512,6 +561,38 @@ impl App {
             }
         }
         self.take_news();
+    }
+
+    /// Settings and choices that couldn't be opened, as another program had them, are tried again until they can be.
+    fn read_late(&mut self) {
+        let (prefs, kept) = (self.folder.join("settings.json"), self.folder.join("backup.json"));
+        let (no_prefs, no_kept) = (disk::is_shut(&prefs), disk::is_shut(&kept));
+        if !no_prefs && !no_kept {
+            return;
+        }
+        const AGAIN: Duration = Duration::from_secs(3);
+        if self.tried.is_none_or(|at| at.elapsed() > AGAIN) {
+            self.tried = Some(Instant::now());
+            if no_prefs {
+                let found = Prefs::load(&prefs);
+                if !disk::is_shut(&prefs) {
+                    self.prefs = found;
+                    self.picked = Junk::ALL.into_iter().filter(|junk| self.prefs.picks(*junk)).collect();
+                    motion::settle(self.prefs.still);
+                    platform::set_anchor(self.prefs.anchor);
+                    platform::listen_for(self.prefs.keys.codes());
+                    self.refresh(true);
+                }
+            }
+            if no_kept {
+                let found = tidy::backup::Kept::load(&kept);
+                if !disk::is_shut(&kept) {
+                    self.keeping.kept = found.unwrap_or_default();
+                    self.watch();
+                }
+            }
+        }
+        self.ctx.request_repaint_after(AGAIN);
     }
 
     fn keep_prefs(&mut self) {
@@ -584,12 +665,26 @@ impl App {
         }
     }
 
+    /// On a low screen everything in the window is drawn smaller, or its lower part would be out of reach. False if this frame is still
+    /// the size it was.
+    fn fit(&mut self, ctx: &egui::Context) -> bool {
+        let dots = WINDOW * ctx.pixels_per_point() / self.fitted;
+        let fitted = if self.panel.is_some() { let (wide, high) = (self.room)(self.window); (wide as f32 / dots.x).min(high as f32 / dots.y).min(1.0) } else { 1.0 };
+        if fitted <= 0.0 || (fitted - self.fitted).abs() < 0.001 {
+            return true;
+        }
+        ctx.set_zoom_factor(ctx.zoom_factor() / self.fitted * fitted);
+        self.fitted = fitted;
+        false
+    }
+
     fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         notice::drawn(&ctx);
+        let fits = self.fit(&ctx);
         if self.panel.is_some() {
             self.draw_window(ui);
-            if self.panel.is_some() {
+            if self.panel.is_some() && fits {
                 let size = (WINDOW * ctx.pixels_per_point()).round();
                 self.window.centre((size.x as i32, size.y as i32));
             }
@@ -660,7 +755,7 @@ impl App {
             self.size = size;
             ctx.request_repaint();
         }
-        if !self.hushed {
+        if !self.hushed && fits {
             self.window.place(Some((size.x as i32, size.y as i32)));
         }
     }
@@ -706,19 +801,32 @@ impl App {
         self.updates.seen();
         // Nobody's waiting for it any more.
         self.stop_looking();
+        self.closer.stop();
+        self.closer.leave();
+        self.closer.typed.clear();
         if !self.prefs.keep_maps {
             self.looks.clear();
+            self.closer.twins.clear();
         }
         self.machine.rest();
     }
 
     fn open_window(&mut self, section: window::Section, letter: Option<char>) {
         let letter = letter.or(self.spaces.first().map(|space| space.letter)).unwrap_or('C');
-        self.panel = Some(window::Panel::at(section, letter));
+        let mut panel = window::Panel::at(section, letter);
+        panel.close = self.prefs.drives_on.view();
+        self.panel = Some(panel);
         (self.page, self.open, self.toast) = (Page::Main, true, None);
         self.window.spread();
         self.size = Vec2::ZERO;
         self.ctx.request_repaint();
+    }
+
+    /// Whether it starts with Windows. That can be changed in Windows too, so it's asked each time it opens.
+    fn see_along(&mut self) {
+        if !self.machine.pretends() {
+            self.along = platform::starts_with_windows();
+        }
     }
 
     fn flip_along(&mut self) {
@@ -737,7 +845,8 @@ impl App {
 
     fn quit(&mut self) {
         self.window.hide();
-        platform::leave()
+        // Not while something's being put back.
+        popup::ending::leave()
     }
 
     /// An app's own logo, or its first letter.
@@ -761,6 +870,7 @@ impl eframe::App for App {
         if platform::is_aside() {
             return;
         }
+        self.read_late();
         self.take_events();
         notice::tend(&self.updates, NAME, self.is_free());
     }

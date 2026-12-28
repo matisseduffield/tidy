@@ -252,7 +252,7 @@ pub fn run(app: &App, start: Start) -> Result<(), String> {
     // It's ours and hasn't got anywhere, so there's nothing it could lose. Its file can only be taken away once it's gone.
     let _ = child.kill();
     let _ = child.wait();
-    Err("It didn’t start. The old one is back".into())
+    Err("It didn’t start".into())
 }
 
 fn begin(app: &App, start: Start, renewed: bool) -> Result<Child, String> {

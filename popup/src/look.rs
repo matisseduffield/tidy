@@ -1,6 +1,14 @@
 //! Colours and fonts, the same in every app.
 
-use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Shadow, Stroke};
+use eframe::egui::{
+    self, Color32, CornerRadius, FontFamily, FontId, Shadow, Stroke,
+    epaint::text::{FontPriority, InsertFontFamily},
+};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 pub const WIDTH: f32 = 304.0;
 pub const CORNER: u8 = 14;
@@ -36,6 +44,32 @@ pub fn sheet(painter: &egui::Painter, rect: egui::Rect) {
     painter.rect(rect, corner, PANEL, Stroke::new(1.0, white(26)), egui::StrokeKind::Inside);
 }
 
+/// Which of Windows' own fonts have a letter that Inter lacks, the best first. Every Windows has them.
+fn has(letter: char) -> &'static [&'static str] {
+    match letter as u32 {
+        0x0900..=0x0DFF => &["Nirmala.ttf", "Nirmala.ttc"],
+        0x0E00..=0x0EFF | 0x1780..=0x17FF => &["LeelawUI.ttf"],
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7FF => &["malgun.ttf"],
+        0x3040..=0x30FF | 0x31F0..=0x31FF => &["YuGothM.ttc", "msgothic.ttc"],
+        0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFFEF | 0x20000..=0x3FFFF => &["msyh.ttc", "YuGothM.ttc", "msgothic.ttc"],
+        _ => &["segoeui.ttf", "seguisym.ttf"],
+    }
+}
+
+/// Names in other scripts, which would be a row of boxes. The fonts are big, so each is only read once there's a letter for it.
+fn lend(ctx: &egui::Context, folder: PathBuf) {
+    let read = Arc::new(Mutex::new(HashMap::<&str, Option<egui::FontData>>::new()));
+    // Each is asked in turn, until one's font really has the letter.
+    for turn in 0..3 {
+        let (folder, read) = (folder.clone(), read.clone());
+        ctx.add_font_provider(Arc::new(move |asked: &egui::FallbackRequest<'_>| {
+            let name = *has(asked.cluster.chars().next()?).get(turn)?;
+            let data = read.lock().unwrap().entry(name).or_insert_with(|| std::fs::read(folder.join(name)).ok().map(egui::FontData::from_owned)).clone()?;
+            Some(egui::FontInsert::new(name, data, vec![InsertFontFamily { family: asked.family.clone(), priority: FontPriority::Lowest }]))
+        }));
+    }
+}
+
 pub fn style(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::empty();
     for (name, bytes, families) in [
@@ -48,6 +82,7 @@ pub fn style(ctx: &egui::Context) {
         }
     }
     ctx.set_fonts(fonts);
+    lend(ctx, std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_default().join("Fonts"));
     ctx.set_theme(egui::Theme::Dark);
     // Ctrl and plus would make everything bigger until the next start.
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -55,4 +90,33 @@ pub fn style(ctx: &egui::Context) {
         style.visuals.override_text_color = Some(TEXT);
         style.visuals.panel_fill = Color32::TRANSPARENT;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_letter_that_inter_lacks_comes_from_windows() {
+        let folder = std::env::temp_dir().join(format!("popup-fonts-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        // It only has the one, and that isn't in the first font that's tried.
+        std::fs::write(folder.join("YuGothM.ttc"), include_bytes!("../one-letter.ttf")).unwrap();
+        let ctx = egui::Context::default();
+        style(&ctx);
+        ctx.set_font_providers(Vec::new());
+        // How wide it is, which is nothing for one that nobody has.
+        let wide = |letter: char| {
+            let mut wide = [0.0; 2];
+            let mut out = ctx.run_ui(Default::default(), |ui| wide = [medium(100.0), bold(100.0)].map(|font| ui.fonts_mut(|fonts| fonts.glyph_width(&font, letter))));
+            out.textures_delta.clear();
+            wide
+        };
+        let (boxed, plain) = (wide('\u{65E5}'), wide('a'));
+        lend(&ctx, folder.clone());
+        assert_eq!(wide('\u{65E5}'), [100.0; 2]);
+        assert_ne!(boxed, [100.0; 2]);
+        assert_eq!((wide('\u{65E6}'), wide('a')), (boxed, plain), "nobody has the first, and Inter has the other");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 }

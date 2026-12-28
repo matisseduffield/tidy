@@ -324,8 +324,8 @@ impl App {
             glow(&painter, rect, 12.0, 30, on.max(0.45 * near(&ctx, &answer)));
             let logo = Rect::from_center_size(pos2(rect.center().x, rect.top() + 35.0), Vec2::splat(44.0));
             match self.face(&hit.target) {
-                Some(face) if matches!(hit.target, Target::Game(_)) => cover(&painter, logo, round(12.0), &face, Color32::WHITE),
-                Some(face) => cover(&painter, logo.shrink(1.0), egui::CornerRadius::ZERO, &face, Color32::WHITE),
+                Some(face) if matches!(hit.target, Target::Game(_)) => game_cover(&painter, logo, logo.size(), round(12.0), &face, 1.0, 0.0),
+                Some(face) => cover(&painter, logo.shrink(1.0), egui::CornerRadius::ZERO, &face.picture, Color32::WHITE),
                 None => letter(&painter, logo, 12.0, &hit.name, own_colour(&hit.name)),
             }
             marked(&painter, pos2(rect.center().x, rect.bottom() - 19.0), hit, &typed, 12.5, wide - 12.0, true);
@@ -377,7 +377,7 @@ impl App {
     }
 
     /// The logo of an app or the picture of a game. None until it's been found, or if it has none.
-    pub(super) fn face(&mut self, target: &Target) -> Option<TextureHandle> {
+    pub(super) fn face(&mut self, target: &Target) -> Option<Face> {
         let id = target.id();
         if let Some(known) = self.logos.get(&id) {
             return known.clone();
@@ -385,13 +385,8 @@ impl App {
         self.logos.insert(id.clone(), None);
         let target = target.clone();
         self.aside(move |machine| {
-            let face = machine.face(&target).map(|face| {
-                let wide = face.width().min(460);
-                if wide == face.width() { return face }
-                let high = (wide * face.height() / face.width().max(1)).max(1);
-                image::imageops::resize(&face, wide, high, image::imageops::FilterType::Triangle)
-            });
-            News::Face(id, face)
+            let face = machine.face(&target).map(|face| fitting(face, 1000));
+            News::Face(id, if let Target::Game(app) = target { Some(app) } else { None }, face)
         });
         None
     }

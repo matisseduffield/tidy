@@ -5,6 +5,7 @@ use super::*;
 use eframe::egui::{Event as E, RawInput, Shape};
 use machine::MadeUp;
 use renew::Stage;
+use tidy::backup::To;
 use window::Section;
 
 pub struct Screen {
@@ -223,6 +224,9 @@ fn a_game_is_removed_by_steam_and_only_after_a_yes() {
 fn looking_inside_and_putting_a_video_in_the_bin() {
     let mut screen = window(Section::Drives);
     screen.press("Videos");
+    assert!(screen.has("100 GB") && screen.has("Downloads"), "{:?}", screen.words());
+    screen.press("100 GB");
+    screen.press("Look inside");
     assert!(screen.has("Holidays") && screen.has("birthday.mov"), "{:?}", screen.words());
     screen.press("birthday.mov");
     screen.press("Remove");
@@ -233,7 +237,7 @@ fn looking_inside_and_putting_a_video_in_the_bin() {
     screen.press("Holidays");
     screen.press("Look inside");
     assert!(screen.has("lisbon.mkv"));
-    screen.key(Key::Escape);
+    for _ in 0..2 { screen.key(Key::Escape) }
     screen.key(Key::Escape);
     assert!(screen.has("Orbiter") && screen.has("104 GB"));
 }
@@ -245,7 +249,8 @@ fn windows_and_apps_cannot_be_put_in_the_bin() {
         screen.press(kind);
         if screen.has(inside) { screen.press(inside) }
         assert!(!screen.has("Remove"), "{kind}: {:?}", screen.words());
-        screen.key(Key::Escape);
+        // Lets go of it first.
+        for _ in 0..2 { screen.key(Key::Escape) }
     }
 }
 
@@ -291,7 +296,7 @@ fn settings_do_what_they_say_and_are_kept() {
     let mut screen = window(Section::Settings);
     screen.press("Used");
     screen.press("USB drives");
-    screen.app.panel.as_mut().unwrap().scroll = 300.0;
+    screen.app.panel.as_mut().unwrap().scroll = 512.0;
     screen.wait(0.6);
     screen.press("1 week");
     screen.press("Reports");
@@ -322,7 +327,8 @@ fn nothing_on_a_stick_can_be_removed() {
 #[test]
 fn resetting_is_asked_about() {
     let mut screen = window(Section::Settings);
-    (screen.app.prefs.advanced, screen.app.prefs.still, screen.app.prefs.full_at) = (true, true, 10);
+    (screen.app.prefs.advanced, screen.app.prefs.still, screen.app.prefs.full_at, screen.app.prefs.twins_from) = (true, true, 10, 100);
+    screen.app.closer.twins.insert('C', vec![]);
     for _ in 0..2 {
         screen.app.panel.as_mut().unwrap().scroll = 9999.0;
         screen.wait(0.5);
@@ -334,6 +340,7 @@ fn resetting_is_asked_about() {
     screen.press("Reset");
     screen.press("Reset");
     assert_eq!((screen.app.prefs.full_at, screen.app.prefs.still), (0, false));
+    assert!(screen.app.closer.twins.is_empty(), "those are only the ones over 100 MB");
 }
 
 #[test]
@@ -507,7 +514,7 @@ fn it_says_once_that_copying_stopped() {
 fn another_drive_knows_nothing_yet() {
     let mut screen = popup();
     screen.app.prefs.often = tidy::prefs::Often::ByHand;
-    screen.app.move_copies(Some('E'));
+    screen.app.move_copies(To::Drive('E'));
     assert!(screen.app.keeping.kept.items.iter().all(|item| item.sure == 0 && item.copies == 0));
     assert_eq!(screen.app.backup_words(), "Not copied yet");
 }
@@ -556,7 +563,7 @@ fn a_folder_that_went_while_the_drive_was_gone_through_again() {
 #[test]
 fn nothing_goes_by_rules_that_were_just_changed() {
     let mut screen = window(Section::Settings);
-    screen.app.panel.as_mut().unwrap().scroll = 300.0;
+    screen.app.panel.as_mut().unwrap().scroll = 512.0;
     screen.wait(0.6);
     // Answers for the old rules are still on their way.
     (screen.app.asked, screen.app.fresh) = (2, Some(Instant::now()));
@@ -619,12 +626,12 @@ fn another_drive_gets_its_copies_once_the_last_ones_have_stopped() {
     let mut screen = popup();
     let progress = Arc::new(Progress::default());
     screen.app.keeping.copying = Some(("Ridgeline".into(), progress.clone()));
-    screen.app.move_copies(Some('E'));
+    screen.app.move_copies(To::Drive('E'));
     assert!(progress.stop.load(Ordering::Relaxed));
     let folder = screen.app.keeping.kept.items[0].folder.clone();
     // This one was done already, but on the other drive.
     let done = tidy::backup::Done { new: true, missed: 0, size: 1, copies: 1 };
-    screen.app.tell.send(News::Copied(folder, 'D', Ok(done))).unwrap();
+    screen.app.tell.send(News::Copied(folder, To::Drive('D'), Ok(done))).unwrap();
     screen.frame(Vec::new());
     assert_eq!(screen.app.keeping.kept.items[0].sure, 0, "nothing's on the new one yet");
     screen.app.tell.send(News::CopiedAll(true)).unwrap();
@@ -690,6 +697,131 @@ fn a_message_covers_nothing_on_a_page() {
             assert!(under.is_empty(), "{section:?}: {under:?}");
         }
     }
+}
+
+fn seeing(view: closer_page::View) -> Screen {
+    let mut screen = window(Section::Drives);
+    screen.app.see(view);
+    screen.settle();
+    screen
+}
+
+#[test]
+fn a_drive_can_be_seen_in_every_way() {
+    use closer_page::View;
+    for (view, words) in [(View::Folders, "Everything, by folder"), (View::Kinds, ".pak"), (View::Biggest, "world.pak"), (View::Twins, "Pick the sure ones"), (View::Untouched, "pc-old.zip"), (View::Grew, "38 GB more")] {
+        let mut screen = seeing(view);
+        assert!(screen.has(words), "{view:?}: {:?}", screen.words());
+        if view != View::Biggest { assert!(screen.delay > Duration::from_secs(60), "{view:?} keeps moving") }
+        screen.press("D:");
+        assert!(!screen.has("Clips") && screen.app.panel.as_ref().unwrap().letter == 'D');
+        screen.key(Key::Escape);
+        assert_eq!(screen.app.panel.is_some(), !view.is_whole(), "Escape goes back from a list first");
+    }
+}
+
+#[test]
+fn a_file_goes_to_the_bin_from_the_list_after_a_yes() {
+    let mut screen = seeing(closer_page::View::Biggest);
+    // It can be typed right away.
+    screen.write("lisbon");
+    assert!(screen.has("lisbon.mkv") && !screen.has("world.pak"), "{:?}", screen.words());
+    screen.press("lisbon.mkv");
+    assert!(screen.has("14 GB picked"));
+    screen.press("To Recycle Bin");
+    assert!(screen.has("Move 1 file?"));
+    screen.press("Cancel");
+    assert!(screen.pc.removed.lock().unwrap().is_empty());
+    screen.press("To Recycle Bin");
+    screen.press("Move");
+    assert_eq!(*screen.pc.removed.lock().unwrap(), [PathBuf::from("C:/Users/sam/Videos/Holidays/lisbon.mkv")]);
+    assert!(!screen.has("lisbon.mkv") && screen.has("14 GB in the Recycle Bin"), "{:?}", screen.words());
+    screen.key(Key::Escape);
+    assert!(screen.has("world.pak"), "Escape clears what's typed first: {:?}", screen.words());
+    screen.key(Key::Escape);
+    assert!(screen.has("110 GB"), "the map knows it too: {:?}", screen.words());
+}
+
+#[test]
+fn what_windows_and_games_need_cannot_be_picked() {
+    let mut screen = seeing(closer_page::View::Biggest);
+    for words in ["all.dll", "world.pak", "studio.bin"] {
+        screen.press(words);
+        assert!(screen.app.closer.picked.is_empty(), "{words}");
+    }
+}
+
+#[test]
+fn one_of_the_same_files_always_stays() {
+    let mut screen = seeing(closer_page::View::Twins);
+    assert!(screen.has("28 GB is there twice"), "{:?}", screen.words());
+    screen.press("Downloads");
+    screen.press("Documents / Orbiter");
+    assert_eq!(screen.words().iter().filter(|words| **words == "Stays").count(), 1);
+    screen.press("Desktop / Old");
+    assert!(screen.has("One of them has to stay") && screen.app.closer.picked.len() == 2);
+    screen.press("Desktop / Old");
+    assert_eq!(screen.app.closer.picked.len(), 2);
+    screen.press("To Recycle Bin");
+    screen.press("Move");
+    assert_eq!(screen.pc.removed.lock().unwrap().len(), 2);
+    assert!(!screen.has("mods.zip") && screen.has("alps.mkv") && screen.has("24 GB is there twice"));
+}
+
+#[test]
+fn picking_the_sure_ones_leaves_the_best() {
+    let mut screen = seeing(closer_page::View::Twins);
+    screen.press("Pick the sure ones");
+    let mut picked: Vec<String> = screen.app.closer.picked.keys().map(|path| path.to_string_lossy().replace('\\', "/")).collect();
+    picked.sort();
+    assert_eq!(picked, ["C:/Users/sam/Desktop/Old/mods.zip", "C:/Users/sam/Downloads/alps (1).mkv", "C:/Users/sam/Downloads/mods.zip"]);
+}
+
+#[test]
+fn folders_open_down_to_their_files() {
+    let mut screen = seeing(closer_page::View::Folders);
+    screen.press("Videos");
+    screen.press("Videos");
+    screen.press("Clips");
+    assert!(screen.has("best of.mp4"), "{:?}", screen.words());
+    screen.press("best of.mp4");
+    screen.press("Remove");
+    screen.press("Remove");
+    assert!(!screen.has("best of.mp4") && screen.has("finals.mp4"), "{:?}", screen.words());
+    assert_eq!(screen.pc.removed.lock().unwrap().len(), 1);
+    // A game goes by Steam, and what's Windows' stays.
+    screen.press("Games");
+    screen.press("Ridgeline");
+    screen.press("Remove");
+    assert!(screen.has("Steam asks once more"));
+    screen.press("Cancel");
+    screen.press("Games");
+    screen.press("Windows");
+    screen.app.panel.as_mut().unwrap().scroll = 9999.0;
+    screen.settle();
+    let inner = screen.texts.iter().filter(|(words, _)| words == "Windows").map(|(_, rect)| rect.center()).max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+    screen.click(inner);
+    assert!(screen.has("Show") && !screen.has("Remove"), "{:?}", screen.words());
+}
+
+#[test]
+fn an_ending_leads_to_its_files() {
+    let mut screen = seeing(closer_page::View::Kinds);
+    screen.press(".mkv");
+    assert!(screen.has("Biggest files") && screen.has("alps.mkv") && !screen.has("world.pak"));
+    screen.press("Zips");
+    assert!(screen.has("Nothing like that over 1 MB"));
+}
+
+#[test]
+fn what_grew_is_told_by_name() {
+    let mut screen = seeing(closer_page::View::Grew);
+    for words in ["Kart Club", "+41 GB", "Clips", "+9 GB", "Chat", "−16 GB", "than a week ago"] { assert!(screen.has(words), "{words}: {:?}", screen.words()) }
+    screen.press("Month");
+    assert!(screen.has("than a month ago"));
+    screen.app.looks.get_mut(&'C').unwrap().days.clear();
+    screen.settle();
+    assert!(screen.has("Tidy remembers from today on"));
 }
 
 /// A new version, as if it had been found.
@@ -826,4 +958,190 @@ fn a_new_version_waits_until_its_done() {
     s.app.keeping.copying = None;
     s.app.busy.fetch_add(1, Ordering::Relaxed);
     assert!(!s.app.is_free());
+}
+
+fn cloud() -> To {
+    To::Folder { name: "Google Drive".into(), path: "/My Drive".into() }
+}
+
+#[test]
+fn copies_go_where_kit_says_and_nothing_goes_by_itself() {
+    let mut screen = Screen::new(1.0);
+    screen.app.keeping.kept.items.clear();
+    *screen.pc.kit.lock().unwrap() = Some(cloud());
+    screen.app.see_drives();
+    screen.app.copy_if_due();
+    assert!(screen.app.keeping.copying.is_none() && screen.app.prefs.copy_kit.is_none());
+    screen.window(Section::Backup);
+    assert!(screen.has("Press what should be copied to Google Drive"), "{:?}", screen.words());
+    let name = screen.app.keeping.offers.as_ref().unwrap()[0].name.clone();
+    screen.press(&name);
+    screen.press("Start");
+    assert!(screen.has("Copied to Google Drive just now"), "{:?}", screen.words());
+    assert!(screen.app.prefs.copy_kit == Some(cloud()) && screen.app.prefs.copy_to.is_none());
+}
+
+#[test]
+fn copies_move_along_when_kit_changes_its_place() {
+    let mut screen = popup();
+    *screen.pc.kit.lock().unwrap() = Some(cloud());
+    screen.app.see_drives();
+    screen.app.move_copies(cloud());
+    screen.settle();
+    assert!(screen.app.keeping.kept.items.iter().all(|item| item.sure > 0));
+    screen.app.prefs.often = tidy::prefs::Often::ByHand;
+    // Another place there, which may be a drive.
+    *screen.pc.kit.lock().unwrap() = Some(To::Drive('E'));
+    screen.app.see_drives();
+    assert!(screen.app.copies_to() == Some(To::Drive('E')) && screen.app.prefs.copy_kit == Some(To::Drive('E')));
+    assert!(screen.app.keeping.kept.items.iter().all(|item| item.sure == 0));
+    // None any more, or Kit is gone: they stay with the last one.
+    *screen.pc.kit.lock().unwrap() = None;
+    screen.app.see_drives();
+    assert_eq!(screen.app.copies_to(), Some(To::Drive('E')));
+}
+
+#[test]
+fn a_drive_that_was_picked_here_stays_whatever_kit_says() {
+    let mut screen = popup();
+    screen.app.move_copies(To::Drive('D'));
+    *screen.pc.kit.lock().unwrap() = Some(cloud());
+    screen.app.see_drives();
+    assert_eq!(screen.app.copies_to(), Some(To::Drive('D')));
+    // Both can be picked in the settings, and going back to how the app came changes neither.
+    screen.app.move_copies(cloud());
+    screen.app.prefs.reset();
+    assert_eq!(screen.app.copies_to(), Some(cloud()));
+}
+
+#[test]
+fn the_map_leaves_the_backup_alone() {
+    let mut screen = window(Section::Drives);
+    screen.app.panel.as_mut().unwrap().letter = 'D';
+    let drive = Drive::of(&[("Mine/Cloud/Tidy Backup/PC/Pictures/Newest/a.jpg", 5 << 30), ("Mine/Other/b.jpg", 5 << 30)]);
+    let look = Look { days: vec![], drive, games: vec![] };
+    let may = |place: &str| {
+        let at = look.drive.find(&place.split('/').map(str::to_owned).collect::<Vec<_>>()).unwrap();
+        let tile = tidy::tiles::Tile { name: String::new(), size: 0, kind: kinds::Kind::Photos, what: tidy::tiles::What::Folder(at) };
+        screen.app.removal(&tile, &look, &look.drive.path(at)).is_some()
+    };
+    assert!(may("Mine/Other"));
+    for place in ["Mine/Cloud", "Mine/Cloud/Tidy Backup", "Mine/Cloud/Tidy Backup/PC/Pictures"] { assert!(!may(place), "{place}") }
+}
+
+#[test]
+fn copies_go_on_after_the_clock_was_wrong() {
+    let mut screen = popup();
+    let later = screen.app.now() + 30 * 86_400;
+    screen.app.keeping.kept.items.iter_mut().for_each(|item| item.sure = later);
+    // Also without copying by itself it doesn't say that all is safe.
+    screen.app.see_drives();
+    assert_eq!(screen.app.backup_words(), "Not copied yet");
+    screen.app.copy_if_due();
+    assert!(screen.app.keeping.copying.is_some());
+    (screen.app.prefs.clear_at, screen.app.prefs.counted) = (1, later);
+    screen.app.check();
+    assert_eq!(screen.app.prefs.counted, screen.pc.now);
+}
+
+#[test]
+fn a_cover_fits_a_tile_of_any_width() {
+    let screen = popup();
+    let face = Face::new(&screen.ctx, &fitting(image::RgbaImage::from_pixel(1920, 620, image::Rgba([90, 20, 200, 255])), 1000), None);
+    let painter = Painter::new(screen.ctx.clone(), egui::LayerId::background(), Rect::EVERYTHING);
+    for wide in 100..=620 {
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(wide as f32, 30.0));
+        game_cover(&painter, rect, rect.size(), round(10.0), &face, 1.0, 0.0);
+    }
+}
+
+#[test]
+fn what_is_asked_about_never_turns_into_something_else() {
+    let mut screen = window(Section::Drives);
+    screen.press("Videos");
+    screen.press("100 GB");
+    screen.press("Look inside");
+    screen.press("Clips");
+    screen.press("Remove");
+    assert!(screen.has("Remove Clips?"));
+    // Something that was sent off from another page before arrives now, and the tiles are in another order.
+    let gone = ["alps.mkv", "lisbon.mkv", "beach.mp4"].map(|name| (Path::new("C:/Users/sam/Videos/Holidays").join(name), 15 << 30, Ok(())));
+    screen.app.went('C', gone.into());
+    screen.settle();
+    assert!(!screen.words().iter().any(|words| words.starts_with("Remove")), "{:?}", screen.words());
+}
+
+#[test]
+fn a_look_that_ends_leaves_another_page_alone() {
+    let mut screen = window(Section::Backup);
+    screen.app.look_at('C');
+    screen.app.panel.as_mut().unwrap().view = backup_page::View::One("Orbiter".into());
+    screen.app.panel.as_mut().unwrap().sure = true;
+    screen.settle();
+    assert!(screen.app.looks.contains_key(&'C') && screen.app.panel.as_ref().is_some_and(|panel| panel.sure && panel.view != backup_page::View::All));
+}
+
+#[test]
+fn what_the_map_removed_is_not_there_twice() {
+    let mut screen = window(Section::Drives);
+    screen.press("Saved twice");
+    let known = |screen: &Screen, name: &str| screen.app.closer.twins[&'C'].iter().any(|group| group.paths.iter().any(|path| path.ends_with(name)));
+    assert!(known(&screen, "alps.mkv") && known(&screen, "Old/mods.zip"));
+    screen.key(Key::Escape);
+    for words in ["Videos", "Downloads", "Look inside", "alps (1).mkv", "Remove", "Remove"] { screen.press(words) }
+    assert_eq!(screen.pc.removed.lock().unwrap().len(), 1);
+    assert!(!known(&screen, "alps.mkv"), "it's the only one now");
+    // A folder takes what's in it along.
+    screen.app.went('C', vec![("C:/Users/sam/Desktop/Old".into(), 2 << 30, Ok(()))]);
+    assert!(!known(&screen, "Old/mods.zip") && known(&screen, "Orbiter/mods.zip"));
+}
+
+#[test]
+fn a_first_try_that_fails_is_no_reason_to_tell() {
+    let mut screen = popup();
+    screen.app.keeping.kept.items.truncate(1);
+    let item = &mut screen.app.keeping.kept.items[0];
+    (item.sure, item.copies) = (0, 0);
+    let folder = item.folder.clone();
+    let mut fails = |days: u64| {
+        screen.app.frozen = Some(screen.pc.now + days * 86_400);
+        screen.app.copied(&folder, Err(tidy::backup::Trouble::Away));
+        screen.app.copied_all(false);
+        screen.app.prefs.told_copies
+    };
+    assert!(!fails(0) && !fails(2), "it was only just added");
+    assert!(fails(4));
+}
+
+#[test]
+fn a_drive_that_goes_while_it_is_looked_at_ends_the_look() {
+    let mut screen = popup();
+    screen.pc.went.store(true, Ordering::Relaxed);
+    screen.app.open_window(Section::Drives, None);
+    screen.settle();
+    assert!(screen.app.looking.is_none() && screen.has("Nothing here"), "{:?}", screen.words());
+}
+
+#[test]
+fn looking_again_from_the_menu_looks_for_doubles_again() {
+    let mut screen = popup();
+    screen.app.closer.twins.insert('C', vec![]);
+    screen.app.close();
+    screen.open(true);
+    screen.press("Look again");
+    assert!(screen.app.closer.twins.is_empty());
+}
+
+#[test]
+fn on_a_low_screen_all_of_the_window_is_smaller() {
+    // As high as a usual screen at 200%, without its bar.
+    const LOW: (i32, i32) = (1920, 984);
+    let mut screen = Screen::new(2.0);
+    screen.app.room = |_| LOW;
+    screen.window(window::Section::Drives);
+    let size = WINDOW * screen.ctx.pixels_per_point();
+    assert!(size.y <= LOW.1 as f32 + 0.5 && size.y > LOW.1 as f32 - 2.0, "{size}");
+    screen.app.close();
+    screen.open(false);
+    assert_eq!(screen.ctx.pixels_per_point(), 2.0, "the popup is as big as ever");
 }

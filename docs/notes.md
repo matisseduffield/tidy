@@ -3,6 +3,8 @@
 What fills the drives, what can go, and what slows startup. Windows, Rust, eframe/egui 0.38.
 
 - `src/*.rs` is everything that can be tested without a window: going through a drive (`scan`), what counts as what (`kinds`, `tiles`), the map (`map`), what can go (`clean`), what starts along (`startup`), Steam's lists (`steam`).
+- How heavy an app is at startup is measured a minute and a half after signing in, from the processor time of apps that were started in the last five minutes. Older ones aren't measured, as they've been busy with other things. Until there's a measurement it's a guess from their memory.
+- A file that OneDrive took off the PC to make room stays in the newest copy, as long as it's the same one. Nothing is fetched from the cloud for a copy.
 - `machine.rs` is the PC as the app sees it. `win.rs` is the real one, and the only file that changes anything.
 - `src/app` is what's seen: `popup_page.rs`, `window.rs`, `find_page.rs`, `backup_page.rs`, `settings.rs`. `popup` is the crate shared in spirit with Swap, Mixer and Charge.
 
@@ -11,6 +13,8 @@ What fills the drives, what can go, and what slows startup. Windows, Rust, efram
 `src/find.rs` holds every name that can be found and picks the best for what's typed; nothing goes online. `src/app/find_page.rs` is its popup. The keys are asked for with `platform::listen_for`.
 
 `src/backup.rs` copies, thins out and puts back; `src/saves.rs` knows where games keep their saves. Each copy is an ordinary folder, `<drive>:\Tidy Backup\<name>\<date and time>`, in which files that didn't change are hard links to the copy before. So deleting one copy never harms another, and they can be read without Tidy. What's kept safe is in `backup.json` beside the settings. If one of these files can't be read, it's put beside itself as `….broken` before anything new is written. Nothing is copied until something is picked. Putting something back copies how it is now first.
+
+Copies can also follow the place chosen in Kit, the app for all of these. Tidy only reads that from Kit's `settings.json`, and offers it beside the drives. If it changes there, copies move along; a drive picked in Tidy itself stays. Kit's place may be in the cloud, where a file can't have two names. There `src/apart.rs` does it: `<place>\Tidy Backup\<PC>\<name>\Newest` is the last copy as a whole, `Older\<date and time>` has what changed or went after that copy, and `Lists` says what was in each. An older copy is put together from those, so nothing in there should be moved by hand.
 
 ## Trying it safely
 - `TIDY_MADE_UP=1` starts it on a PC that isn't there.

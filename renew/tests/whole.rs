@@ -128,7 +128,7 @@ fn falls_back(folder: &Path, own: &[u8]) {
     for bad in ["stops", "spoils", "hangs"] {
         let since = Instant::now();
         let (went, aside, back) = go(&app, folder, &made(own, bad), Start::Quietly);
-        assert!(went.unwrap_err().contains("old one is back"), "{bad}");
+        assert_eq!(went.unwrap_err(), "It didn’t start. The old one is back", "{bad}");
         assert_eq!((aside, back), (1, 1));
         assert!(bad == "hangs" || since.elapsed() < Duration::from_secs(30), "it's not waited for once it's gone");
         assert!(fs::read(&app.exe).unwrap() == old);
@@ -150,7 +150,7 @@ fn nothing_there_yet(folder: &Path, own: &[u8]) {
     assert_eq!(names(&folder.join("new folder")), ["Made up.exe"]);
     // One that doesn't start leaves nothing behind.
     fs::remove_file(&app.exe).unwrap();
-    assert!(go(&app, folder, &made(own, "stops"), Start::Quietly).0.is_err());
+    assert_eq!(go(&app, folder, &made(own, "stops"), Start::Quietly).0, Err("It didn’t start".into()), "there's no old one");
     assert!(names(&folder.join("new folder")).is_empty());
 }
 

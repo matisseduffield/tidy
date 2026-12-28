@@ -1,6 +1,6 @@
 //! Writing files so that there's always a whole one, the way Stash does it.
 
-use std::{fs, io, io::Write, path::Path, time::Duration};
+use std::{fs, io, io::Write, path::{Path, PathBuf}, sync::Mutex, time::Duration};
 
 const CHANGED: &str = "Couldn’t save: the disk didn’t keep what was written.";
 
@@ -16,9 +16,20 @@ pub fn patiently<T>(mut action: impl FnMut() -> io::Result<T>) -> io::Result<T> 
     action()
 }
 
+/// Files that are there but couldn't be opened. What counts instead isn't what's in them, so nothing's written over them.
+static SHUT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn shut() -> std::sync::MutexGuard<'static, Vec<PathBuf>> { SHUT.lock().unwrap_or_else(|broken| broken.into_inner()) }
+
+/// Whether this one couldn't be opened when it was last asked for.
+pub fn is_shut(path: &Path) -> bool { shut().iter().any(|known| known == path) }
+
 /// What was written there. None if there's nothing, or nothing that makes sense: that's then put beside it, as the next save takes its place.
 pub fn load<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
-    let bytes = patiently(|| fs::read(path)).ok()?;
+    let bytes = patiently(|| fs::read(path));
+    shut().retain(|known| known != path);
+    if let Err(why) = &bytes && why.kind() != io::ErrorKind::NotFound { shut().push(path.to_owned()) }
+    let bytes = bytes.ok()?;
     let read = serde_json::from_slice(&bytes).ok();
     if read.is_none() && let Some(name) = path.file_name() {
         let mut name = name.to_owned();
@@ -31,6 +42,7 @@ pub fn load<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
 /// Writes beside the target, flushes, checks, then swaps it in: a crash leaves the old file or the new one, never half of one.
 pub fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let failed = |e: io::Error| format!("Couldn’t save: {e}");
+    if is_shut(path) { return Err("Another program has that file open.".into()) }
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder).map_err(failed)?;
     }

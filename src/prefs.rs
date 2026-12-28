@@ -1,12 +1,16 @@
 //! What's remembered between two starts.
 
-use crate::{clean::Rules, disk, find::Part, machine::Junk, startup::Weight};
+use crate::{backup::To, clean::Rules, disk, find::Part, machine::Junk, startup::Weight};
 use serde::{Deserialize, Serialize};
 use std::{collections::{HashMap, HashSet}, path::Path};
 
 /// Which page the window opens on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum First { #[default] Drives, Clean, Startup, Backup }
+
+/// How a drive is shown at first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Shown { #[default] Map, Folders, Kinds }
 
 /// The keys that open Find from anywhere.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,7 +47,9 @@ impl Speed {
 #[serde(default)]
 pub struct Prefs {
     pub anchor: Option<(i32, i32)>,
-    /// How much work each app was, measured just after signing in to Windows.
+    /// How much work each app was, measured just after signing in to Windows. Up to 0.7.2 it was also measured hours later, and then all
+    /// were heavy. That's why what was kept as `weights` doesn't count any more.
+    #[serde(rename = "weighed")]
     pub weights: HashMap<String, Weight>,
 
     pub first: First,
@@ -78,11 +84,21 @@ pub struct Prefs {
     pub often: Often,
     /// The drive that copies go to. None until one was picked, and then it's the one with the most room.
     pub copy_to: Option<char>,
+    /// The place that was chosen in Kit, as it was last, if copies go there. They then move along when it changes.
+    pub copy_kit: Option<To>,
     /// After how many days an old copy goes. 0 for never.
     pub copy_days: u32,
     /// Tells when something couldn't be copied for days.
     pub tell_copies: bool,
     pub told_copies: bool,
+
+    pub drives_on: Shown,
+    /// After how many days without a change a file counts as untouched.
+    pub untouched_days: u32,
+    /// From how many MB files are compared to find those that are there twice.
+    pub twins_from: u32,
+    /// Every how many days the sizes of folders are looked at by itself, to know what grew. 0 for only when someone looks.
+    pub remember_days: u32,
 
     pub advanced: bool,
     pub speed: Speed,
@@ -107,7 +123,8 @@ impl Default for Prefs {
             first: First::Drives, used: false, usb: false, sounds: 0, unpicked: vec![], rest_days: 2, old_days: 90,
             full_at: 0, tell_starts: false, clear_at: 0,
             keys: Keys::default(), unfound: vec![], everywhere: false, only_apps: false, opened: HashMap::new(),
-            often: Often::Hourly, copy_to: None, copy_days: 90, tell_copies: true, told_copies: false,
+            often: Often::Hourly, copy_to: None, copy_kit: None, copy_days: 90, tell_copies: true, told_copies: false,
+            drives_on: Shown::Map, untouched_days: 365, twins_from: 1, remember_days: 0,
             advanced: false, speed: Speed::Normal, keep_maps: true, by_name: false, still: false,
             told: HashSet::new(), told_clear: false, seen: None, counted: 0,
         }
@@ -130,7 +147,7 @@ impl Prefs {
 
     /// Whether there's anything to look out for while nobody's looking.
     pub fn watches(&self) -> bool {
-        self.full_at > 0 || self.tell_starts || self.clear_at > 0
+        self.full_at > 0 || self.tell_starts || self.clear_at > 0 || self.remember_days > 0
     }
 
     pub fn finds(&self) -> Vec<Part> {
@@ -150,8 +167,8 @@ impl Prefs {
 
     /// The way it came. What was measured and where the icon is aren't settings.
     pub fn reset(&mut self) {
-        // Nor is what was opened, or the drive that the copies are on already.
-        *self = Self { anchor: self.anchor, weights: std::mem::take(&mut self.weights), opened: std::mem::take(&mut self.opened), copy_to: self.copy_to, ..Self::default() };
+        // Nor is what was opened, or where the copies are already.
+        *self = Self { anchor: self.anchor, weights: std::mem::take(&mut self.weights), opened: std::mem::take(&mut self.opened), copy_to: self.copy_to, copy_kit: self.copy_kit.take(), ..Self::default() };
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {

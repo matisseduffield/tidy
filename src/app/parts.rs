@@ -1,6 +1,7 @@
 //! What every page is made of. Everything's given its place, and nothing here knows about drives.
 
 use super::*;
+use tidy::crop::Columns;
 use egui::{CornerRadius, Response, StrokeKind, epaint::RectShape, text::LayoutJob};
 
 pub const GREEN: Color32 = Color32::from_rgb(0x34, 0xC1, 0x6B);
@@ -209,12 +210,61 @@ pub fn cover(painter: &Painter, rect: Rect, radius: CornerRadius, picture: &Text
     painter.add(RectShape::filled(rect, radius, ink).with_texture(picture.id(), uv));
 }
 
-/// The same from closer by: the middle of the picture, `near` times as big.
-pub fn closer(painter: &Painter, rect: Rect, radius: CornerRadius, picture: &TextureHandle, near: f32) {
-    let (have, want) = (picture.resolution_vec2(), rect.size());
-    let scale = (want.x / have.x).max(want.y / have.y) * near;
-    let uv = Rect::from_center_size(pos2(0.5, 0.5), want / (have * scale));
-    painter.add(RectShape::filled(rect, radius, Color32::WHITE).with_texture(picture.id(), uv));
+/// A picture of a game or an app.
+#[derive(Clone)]
+pub struct Face {
+    pub picture: TextureHandle,
+    /// Only its colours, for one that shouldn't be cut because its title is in it.
+    soft: Option<TextureHandle>,
+    columns: Option<std::sync::Arc<Columns>>,
+}
+
+/// Those without words are three times as wide as high, and the others about twice.
+fn is_plain(wide: u32, high: u32) -> bool { wide * 10 > high * 26 }
+
+/// As big as it's ever shown. `wide` is for those without words, which are cut.
+pub fn fitting(face: image::RgbaImage, wide: u32) -> image::RgbaImage {
+    let most = if is_plain(face.width(), face.height()) { wide } else { 460 };
+    if face.width() <= most { return face }
+    let high = (most * face.height() / face.width()).max(1);
+    image::imageops::resize(&face, most, high, image::imageops::FilterType::Triangle)
+}
+
+impl Face {
+    pub fn new(ctx: &egui::Context, face: &image::RgbaImage, app: Option<u32>) -> Self {
+        let load = |face: &image::RgbaImage| ctx.load_texture("face", egui::ColorImage::from_rgba_unmultiplied([face.width() as usize, face.height() as usize], face.as_raw()), egui::TextureOptions::LINEAR);
+        let (wide, high) = face.dimensions();
+        // The logo of an app is a square, and is never cut either.
+        let titled = wide * 2 > high * 3 && !is_plain(wide, high);
+        Self { picture: load(face), soft: titled.then(|| load(&image::imageops::resize(face, 5, 3, image::imageops::FilterType::Triangle))), columns: is_plain(wide, high).then(|| Columns::of(face).around(app.and_then(tidy::steam::middle)).into()) }
+    }
+}
+
+/// The picture of a game in a box of any shape. One without words fills it. One with its title in it is shown whole, on its own colours,
+/// and stays clear of the `words` at the bottom. `shape` is the size of the box when it's not moving, so that it's always cut the same.
+pub fn game_cover(painter: &Painter, rect: Rect, shape: Vec2, radius: CornerRadius, face: &Face, near: f32, words: f32) {
+    let Some(soft) = &face.soft else {
+        let have = face.picture.resolution_vec2();
+        let part = |want: Vec2| want / (have * (want.x / have.x).max(want.y / have.y));
+        let middle = face.columns.as_ref().map_or(0.5, |columns| columns.best(part(shape).x));
+        // Rounding can make the whole width a hair more than that, and there's no middle for it then.
+        let size = (part(rect.size()) / near).min(Vec2::splat(1.0));
+        let middle = middle.clamp(size.x / 2.0, 1.0 - size.x / 2.0);
+        painter.add(RectShape::filled(rect, radius, Color32::WHITE).with_texture(face.picture.id(), Rect::from_center_size(pos2(middle, 0.5), size)));
+        return;
+    };
+    cover(painter, rect, radius, soft, Color32::from_gray(150));
+    let have = face.picture.resolution_vec2();
+    let edge = if rect.width().min(rect.height()) < 74.0 { 3.0 } else { 9.0 };
+    let above = Rect::from_min_max(rect.min, pos2(rect.max.x, rect.max.y - words)).shrink(edge);
+    // On a low box there's more room beside the words.
+    let beside = Rect::from_min_max(pos2(rect.center().x, rect.min.y), rect.max).shrink(edge);
+    let fit = |room: Rect| have * (room.width() / have.x).min(room.height() / have.y).max(0.0);
+    let (room, size) = if words > 0.0 && fit(beside).x > fit(above).x { (beside, fit(beside)) } else { (above, fit(above)) };
+    // Too small to read it, and in the way of the words. Its colours are enough then.
+    if words > 0.0 && size.x < 96.0 { return }
+    let place = Rect::from_center_size(room.center(), size * (1.0 + (near - 1.0) * 0.5));
+    cover(painter, place, round((size.y * 0.08).clamp(2.0, 7.0)), &face.picture, Color32::WHITE);
 }
 
 /// A few sparks that fly out from something that's done. `gone` goes from 0 to 1.
@@ -284,11 +334,16 @@ fn made(ctx: &egui::Context, name: &'static str, size: [usize; 2], dot: impl Fn(
 
 const WHOLE: Rect = Rect { min: Pos2::ZERO, max: pos2(1.0, 1.0) };
 
-/// A rounded box that gets a little darker towards its bottom.
-pub fn shaded(painter: &Painter, rect: Rect, radius: f32, colour: Color32) {
-    let shade = made(painter.ctx(), "shade", [1, 32], |_, y| Color32::WHITE.lerp_to_gamma(Color32::from_gray(206), y));
-    painter.add(RectShape::filled(rect, round(radius), colour).with_texture(shade.id(), WHOLE));
+/// White that fades out from the top right.
+pub fn light(ctx: &egui::Context) -> TextureHandle {
+    made(ctx, "light", [48, 48], |x, y| {
+        let far = (x - 0.78).hypot(y - 0.12) / 0.95;
+        Color32::from_white_alpha(((1.0 - far).clamp(0.0, 1.0).powf(1.2) * 255.0) as u8)
+    })
 }
+
+/// A colour that's easy to see on a dark one of its own.
+pub fn bright(colour: Color32) -> Color32 { colour.lerp_to_gamma(Color32::WHITE, 0.2) }
 
 /// Darkens the lower half, so that words can be read on a picture.
 pub fn darken(painter: &Painter, rect: Rect, radius: f32) {

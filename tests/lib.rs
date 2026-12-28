@@ -143,6 +143,8 @@ fn on_and_off_the_way_windows_writes_it() {
 #[test]
 fn heavy_or_light() {
     assert_eq!([50, 400, 1200].map(startup::weight), [Weight::Light, Weight::Medium, Weight::Heavy]);
+    // Hours later it says nothing about starting any more.
+    assert_eq!([90_000, 3 * 3_600_000].map(|since| startup::measured(60_000, since)), [Some(Weight::Heavy), None]);
     assert_eq!([20 << 20, 100 << 20, 600 << 20].map(startup::guess), [Weight::Light, Weight::Medium, Weight::Heavy]);
 }
 
@@ -168,7 +170,8 @@ fn only_ones_own_things_can_be_removed() {
     let yes = |p: &str| may_remove(&p.split('/').map(str::to_owned).collect::<Vec<_>>());
     for p in ["Users/sam/Videos/holiday.mkv", "Users/sam/Documents/old", "Users/sam/Downloads/x.zip", "Backups/2019", "clip.mkv"] { assert!(yes(p), "{p}") }
     for p in ["", "Users", "Users/sam", "Users/sam/Videos", "Users/sam/AppData/Local/x", "Users/sam/.ssh/key", "Windows/System32", "Program Files/x", "pagefile.sys", "$Recycle.Bin/x",
-        "ProgramData/x", "SteamLibrary/steamapps/common/Orbiter", "Backups", "Users/sam/OneDrive", "Users/sam/OneDrive/Documents", "SteamLibrary/steamapps"] { assert!(!yes(p), "{p}") }
+        "ProgramData/x", "SteamLibrary/steamapps/common/Orbiter", "Backups", "Users/sam/OneDrive", "Users/sam/OneDrive/Documents", "SteamLibrary/steamapps",
+        "Tidy Backup/Pictures", "Users/sam/OneDrive/Tidy Backup", "Users/sam/Documents/Cloud/tidy backup/PC/Work/Newest/plan.pdf"] { assert!(!yes(p), "{p}") }
 }
 
 #[test]
@@ -259,7 +262,7 @@ fn settings_from_an_older_version_still_load() {
     use tidy::prefs::Prefs;
     let made = Made::new("prefs");
     let at = made.0.join("settings.json");
-    fs::write(&at, r#"{"anchor":[5,6],"weights":{"Mine/x":"Heavy"}}"#).unwrap();
+    fs::write(&at, r#"{"anchor":[5,6],"weights":{"Mine/y":"Heavy","Mine/z":"Heavy"},"weighed":{"Mine/x":"Heavy"}}"#).unwrap();
     let mut prefs = Prefs::load(&at);
     assert_eq!((prefs.anchor, prefs.rest_days, prefs.keep_maps, prefs.watches()), (Some((5, 6)), 2, true, false));
     (prefs.full_at, prefs.still) = (10, true);
@@ -358,4 +361,24 @@ fn settings_that_are_in_use_for_a_moment_are_waited_for() {
     let scanner = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(80)); drop(held) });
     assert_eq!(tidy::prefs::Prefs::load(&at).rest_days, 30);
     scanner.join().unwrap();
+}
+
+#[test]
+fn more_games_are_the_games_themselves() {
+    use tidy::{scan::Drive, tiles::{What, inside, more_games}};
+    const COMMON: &str = "Program Files (x86)/Steam/steamapps/common";
+    let mut list: Vec<(String, u64)> = [("Big", 500 << 30), ("Second", 300 << 30), ("Csgo Folder", 9 << 30), ("Small", 6 << 30), ("Tiny", 5 << 20)].map(|(name, size)| (format!("{COMMON}/{name}/a.pak"), size)).into();
+    // A few bytes of a game somewhere else.
+    list.push(("Games/Old/b.pak".into(), 3 << 20));
+    let drive = Drive::of(&list.iter().map(|(place, size)| (place.as_str(), *size)).collect::<Vec<_>>());
+    let names = |at: usize| drive.folders[at].name.clone();
+    let games: Vec<(usize, String)> = drive.games().into_iter().map(|at| (at, if names(at) == "Csgo Folder" { "Strike".into() } else { names(at) })).collect();
+    let tiles = more_games(&drive, &games);
+    assert_eq!(tiles.iter().map(|tile| tile.name.as_str()).collect::<Vec<_>>(), ["Strike", "Small"], "not those that are on the map already, by the names people know");
+    assert!(tiles.iter().all(|tile| matches!(tile.what, What::Game(_))));
+    assert!(more_games(&drive, &[]).is_empty());
+    // Those few bytes don't stop it going down to where the games are either.
+    let (at, tiles) = inside(&drive, Kind::Games, 0);
+    assert_eq!(names(at), "common");
+    assert_eq!(tiles[0].name, "Big");
 }

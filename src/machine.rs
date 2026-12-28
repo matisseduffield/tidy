@@ -1,8 +1,8 @@
 //! The PC, as far as the app needs it. There's the real one, one that's made up for tests and pictures, and the real one with its
 //! hands tied, for trying the app without changing a thing.
 
-use crate::{backup::{self, Copy, Done, Item, Kept, Offer, Trouble}, clean::{Pile, Rules}, find::{self, Files, Index, Target, Thing}, prefs::Speed, scan::{Drive, Progress}, startup::{self, Place, Start, Weight}, steam::Game};
-use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}}};
+use crate::{backup::{self, Copy, Done, Item, Kept, Offer, To, Trouble}, clean::{Pile, Rules}, find::{self, Files, Index, Target, Thing}, grew::{self, Day}, listing::Entry, prefs::Speed, scan::{Drive, Progress}, startup::{self, Place, Start, Weight}, steam::Game, twins};
+use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}}};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Space {
@@ -40,9 +40,16 @@ const LOOKING: &str = "Only looking";
 
 pub trait Machine: Send + Sync {
     fn drives(&self, usb: bool) -> Vec<Space>;
-    /// Everything on a drive. None if it was stopped.
+    /// Everything on a drive. None if it was stopped, or if the drive went.
     fn look(&self, letter: char, speed: Speed, progress: &Progress) -> Option<Drive>;
+    /// What's in one folder. Those in `known` are only named, the sizes of the others are added up here: they're small.
+    fn list(&self, path: &Path, known: &HashSet<String>) -> Vec<Entry> { crate::listing::list(path, known) }
+    /// Which of these files are the same, reading as many at a time as there are helpers.
+    fn twins(&self, groups: Vec<(u64, Vec<PathBuf>)>, progress: &Progress) -> Option<Vec<(u64, Vec<PathBuf>)>> { twins::find(groups, 4, progress) }
+    /// How big folders were on other days, on a made-up PC.
+    fn days(&self, _drive: &Drive, _used: u64) -> Option<Vec<Day>> { None }
     fn games(&self) -> Vec<Game>;
+    /// A game's picture: a very wide one without any words in it, or else one with its title.
     fn art(&self, app: u32) -> Option<image::RgbaImage>;
     fn heaps(&self, rules: Rules) -> Vec<Heap>;
     fn starts(&self, weights: &HashMap<String, Weight>) -> Vec<Start>;
@@ -73,23 +80,33 @@ pub trait Machine: Send + Sync {
     fn offers(&self) -> Vec<Offer>;
     /// Lets someone pick a folder of their own.
     fn pick_folder(&self) -> Option<PathBuf>;
-    fn copies(&self, item: &Item, to: char) -> Vec<Copy>;
-    fn copies_folder(&self, item: &Item, to: char) -> PathBuf { Path::new(&format!("{to}:/")).join(backup::PLACE).join(&item.folder) }
-    /// Whether that folder on this drive has copies of something else in it.
-    fn has_anothers(&self, _folder: &str, _to: char, _from: &[PathBuf]) -> bool { false }
+    /// What this PC is called.
+    fn pc(&self) -> String { "DESKTOP".into() }
+    /// The place for copies that was chosen in Kit, if it's here. Only read, never changed.
+    fn kit_place(&self) -> Option<To> { None }
+    /// How much can still go there. None if it's not there now.
+    fn room(&self, to: &To) -> Option<u64>;
+    fn copies(&self, item: &Item, to: &To) -> Vec<Copy>;
+    fn copies_folder(&self, item: &Item, to: &To) -> PathBuf { to.all(&self.pc()).join(&item.folder) }
+    /// Whether that folder in this place has copies of something else in it.
+    fn has_anothers(&self, _folder: &str, _to: &To, _from: &[PathBuf]) -> bool { false }
     /// This only adds to the folder with copies, and thins those out. `sure` if someone asked for it by hand just now.
-    fn copy(&self, item: &Item, to: char, days: u32, sure: bool, progress: &Progress) -> Result<Done, Trouble>;
+    fn copy(&self, item: &Item, to: &To, days: u32, sure: bool, progress: &Progress) -> Result<Done, Trouble>;
 
     // These change something, and are only asked for after a yes.
 
     /// How much that freed.
     fn clear(&self, heap: &Heap) -> Result<u64, String>;
     fn recycle(&self, path: &Path) -> Result<(), String>;
+    /// The same, but only if that other file is there and the same, looked at again right now.
+    fn recycle_twin(&self, path: &Path, stays: &Path) -> Result<(), String> {
+        if twins::still_there(path, stays) { self.recycle(path) } else { Err("They aren’t the same any more".into()) }
+    }
     /// Steam asks for itself before it removes anything.
     fn uninstall(&self, app: Option<u32>);
     fn set_start(&self, start: &Start, on: bool) -> Result<(), String>;
     /// Puts back what was copied, after making a copy of how it is now.
-    fn go_back(&self, item: &Item, copy: &Copy, to: char) -> Result<(), String>;
+    fn go_back(&self, item: &Item, copy: &Copy, to: &To) -> Result<(), String>;
 }
 
 /// Looks at the real thing, and refuses to touch it.
@@ -98,6 +115,9 @@ pub struct OnlyLooking<M>(pub M);
 impl<M: Machine> Machine for OnlyLooking<M> {
     fn drives(&self, usb: bool) -> Vec<Space> { self.0.drives(usb) }
     fn look(&self, letter: char, speed: Speed, progress: &Progress) -> Option<Drive> { self.0.look(letter, speed, progress) }
+    fn list(&self, path: &Path, known: &HashSet<String>) -> Vec<Entry> { self.0.list(path, known) }
+    fn twins(&self, groups: Vec<(u64, Vec<PathBuf>)>, progress: &Progress) -> Option<Vec<(u64, Vec<PathBuf>)>> { self.0.twins(groups, progress) }
+    fn days(&self, drive: &Drive, used: u64) -> Option<Vec<Day>> { self.0.days(drive, used) }
     fn games(&self) -> Vec<Game> { self.0.games() }
     fn art(&self, app: u32) -> Option<image::RgbaImage> { self.0.art(app) }
     fn heaps(&self, rules: Rules) -> Vec<Heap> { self.0.heaps(rules) }
@@ -113,10 +133,13 @@ impl<M: Machine> Machine for OnlyLooking<M> {
     fn ahead(&self, now: u64) -> i64 { self.0.ahead(now) }
     fn offers(&self) -> Vec<Offer> { self.0.offers() }
     fn pick_folder(&self) -> Option<PathBuf> { self.0.pick_folder() }
-    fn copies(&self, item: &Item, to: char) -> Vec<Copy> { self.0.copies(item, to) }
-    fn has_anothers(&self, folder: &str, to: char, from: &[PathBuf]) -> bool { self.0.has_anothers(folder, to, from) }
-    fn copy(&self, _: &Item, _: char, _: u32, _: bool, _: &Progress) -> Result<Done, Trouble> { Err(Trouble::Failed(LOOKING.into())) }
-    fn go_back(&self, _: &Item, _: &Copy, _: char) -> Result<(), String> { Err(LOOKING.into()) }
+    fn pc(&self) -> String { self.0.pc() }
+    fn kit_place(&self) -> Option<To> { self.0.kit_place() }
+    fn room(&self, to: &To) -> Option<u64> { self.0.room(to) }
+    fn copies(&self, item: &Item, to: &To) -> Vec<Copy> { self.0.copies(item, to) }
+    fn has_anothers(&self, folder: &str, to: &To, from: &[PathBuf]) -> bool { self.0.has_anothers(folder, to, from) }
+    fn copy(&self, _: &Item, _: &To, _: u32, _: bool, _: &Progress) -> Result<Done, Trouble> { Err(Trouble::Failed(LOOKING.into())) }
+    fn go_back(&self, _: &Item, _: &Copy, _: &To) -> Result<(), String> { Err(LOOKING.into()) }
     fn clear(&self, _: &Heap) -> Result<u64, String> { Err(LOOKING.into()) }
     fn recycle(&self, _: &Path) -> Result<(), String> { Err(LOOKING.into()) }
     fn uninstall(&self, _: Option<u32>) {}
@@ -126,11 +149,11 @@ impl<M: Machine> Machine for OnlyLooking<M> {
 const GB: u64 = 1 << 30;
 
 /// A PC that isn't there. Nothing in here goes near a disk.
-pub struct MadeUp { cleared: Mutex<Vec<Junk>>, off: Mutex<Vec<String>>, pub removed: Mutex<Vec<PathBuf>>, pub opened: Mutex<Vec<Target>>, pub went_back: Mutex<Vec<i64>>, more: Mutex<Vec<(String, i64)>>, pub now: u64 }
+pub struct MadeUp { cleared: Mutex<Vec<Junk>>, off: Mutex<Vec<String>>, pub removed: Mutex<Vec<PathBuf>>, pub opened: Mutex<Vec<Target>>, pub went_back: Mutex<Vec<i64>>, more: Mutex<Vec<(String, i64)>>, pub kit: Mutex<Option<To>>, pub went: AtomicBool, pub now: u64 }
 
 impl Default for MadeUp {
     fn default() -> Self {
-        Self { cleared: Mutex::default(), off: Mutex::new(vec!["Mine/Spotify".into()]), removed: Mutex::default(), opened: Mutex::default(), went_back: Mutex::default(), more: Mutex::default(), now: 1_798_300_012 }
+        Self { cleared: Mutex::default(), off: Mutex::new(vec!["Mine/Spotify".into()]), removed: Mutex::default(), opened: Mutex::default(), went_back: Mutex::default(), more: Mutex::default(), kit: Mutex::default(), went: AtomicBool::new(false), now: 1_798_300_012 }
     }
 }
 
@@ -155,28 +178,83 @@ impl Machine for MadeUp {
     }
 
     fn look(&self, letter: char, _: Speed, progress: &Progress) -> Option<Drive> {
+        if self.went.load(Relaxed) { return None }
         let game = |name: &str| format!("{STEAM}/{name}/world.pak");
-        let list: Vec<(String, u64)> = if letter == 'C' {
-            [(game("Ridgeline"), 142), (game("Orbiter"), 118), (game("Bladewake"), 87), (game("Kart Club"), 41),
-                ("Users/sam/Videos/Holidays/lisbon.mkv".into(), 38), ("Users/sam/Videos/Holidays/alps.mkv".into(), 24), ("Users/sam/Videos/Holidays/beach.mp4".into(), 8),
-                ("Users/sam/Videos/Clips/best of.mp4".into(), 21), ("Users/sam/Videos/Clips/finals.mp4".into(), 13), ("Users/sam/Videos/birthday.mov".into(), 20),
-                ("Program Files/Studio/studio.bin".into(), 40), ("Program Files/Editor/editor.bin".into(), 30), ("Users/sam/AppData/Local/Chat/cache.bin".into(), 26),
-                ("Windows/System32/all.dll".into(), 62), ("Users/sam/Pictures/2026/a.jpg".into(), 26), ("Users/sam/Pictures/2025/b.jpg".into(), 15), ("Users/sam/Documents/Projects/big.dat".into(), 31)].into()
+        // Where it is, how many GB, and how many days ago it was changed.
+        let list: Vec<(String, u64, u64)> = if letter == 'C' {
+            [(game("Ridgeline"), 142, 9), (game("Orbiter"), 118, 3), (game("Bladewake"), 87, 190), (game("Kart Club"), 41, 4),
+                ("Users/sam/Videos/Holidays/lisbon.mkv".into(), 14, 730), ("Users/sam/Videos/Holidays/alps.mkv".into(), 24, 540), ("Users/sam/Videos/Holidays/beach.mp4".into(), 8, 400),
+                ("Users/sam/Videos/Clips/best of.mp4".into(), 21, 5), ("Users/sam/Videos/Clips/finals.mp4".into(), 13, 45), ("Users/sam/Videos/birthday.mov".into(), 20, 8), ("Users/sam/Downloads/alps (1).mkv".into(), 24, 539),
+                ("Program Files/Studio/studio.bin".into(), 40, 100), ("Program Files/Editor/editor.dll".into(), 30, 60), ("Users/sam/AppData/Local/Chat/cache.bin".into(), 26, 0),
+                ("Windows/System32/all.dll".into(), 62, 20), ("Users/sam/Pictures/2026/a.jpg".into(), 26, 70), ("Users/sam/Pictures/2025/b.jpg".into(), 15, 420),
+                ("Users/sam/Documents/pc-old.zip".into(), 14, 1100), ("Users/sam/Documents/Orbiter/mods.zip".into(), 2, 300), ("Users/sam/Downloads/mods.zip".into(), 2, 299), ("Users/sam/Desktop/Old/mods.zip".into(), 2, 310),
+                ("Users/sam/Downloads/photos-2019.7z".into(), 6, 580), ("Users/sam/Documents/Machines/disk.vhdx".into(), 5, 0)].into()
         } else {
-            [("Bigger", 0)].iter().map(|_| ("SteamLibrary/steamapps/common/Mossgrove/world.pak".to_owned(), 610)).chain([("SteamLibrary/steamapps/common/Farorbit/world.pak".into(), 320), ("Backups/2025/pc.dat".into(), 124)]).collect()
+            [("SteamLibrary/steamapps/common/Mossgrove/world.pak".into(), 610, 9), ("SteamLibrary/steamapps/common/Farorbit/world.pak".into(), 114, 400), ("SteamLibrary/steamapps/common/Neon Mile/world.pak".into(), 55, 12),
+                ("SteamLibrary/steamapps/common/Deepwater/world.pak".into(), 48, 80), ("SteamLibrary/steamapps/common/Moonkeep/world.pak".into(), 26, 30), ("SteamLibrary/steamapps/common/Redsand/world.pak".into(), 26, 200),
+                ("SteamLibrary/steamapps/common/Icefall/world.pak".into(), 26, 300), ("SteamLibrary/steamapps/common/Tin Friend/world.pak".into(), 25, 21), ("Backups/2025/pc.dat".into(), 124, 380)].into()
         };
         let removed = self.removed.lock().unwrap();
         let gone = |place: &str| removed.iter().any(|path| Path::new(&format!("{letter}:/{place}")).starts_with(path));
-        let list: Vec<(&str, u64)> = list.iter().filter(|(place, _)| !gone(place)).map(|(place, size)| (place.as_str(), size * GB)).collect();
-        progress.bytes.store(list.iter().map(|(_, size)| size).sum(), Relaxed);
-        let mut drive = Drive::of(&list);
+        let list: Vec<(&str, u64, u64)> = list.iter().filter(|(place, ..)| !gone(place)).map(|(place, size, days)| (place.as_str(), size * GB, self.now - days * 86_400 - 60)).collect();
+        progress.bytes.store(list.iter().map(|(_, size, _)| size).sum(), Relaxed);
+        let mut drive = Drive::dated(&list);
+        for (ending, sum) in &mut drive.endings { sum.many *= match ending.as_str() { "pak" => 301, "dll" => 9210, "jpg" => 4655, "bin" => 640, "mp4" | "mkv" => 20, _ => 4 } }
         drive.root = format!("{letter}:/").into();
         Some(drive)
     }
 
+    fn list(&self, path: &Path, _: &HashSet<String>) -> Vec<Entry> {
+        let whole = path.to_string_lossy().replace('\\', "/");
+        let Some(drive) = whole.chars().next().and_then(|letter| self.look(letter, Speed::Normal, &Progress::default())) else { return vec![] };
+        let parts: Vec<String> = whole.split('/').skip(1).filter(|part| !part.is_empty()).map(str::to_owned).collect();
+        let Some(at) = drive.find(&parts) else { return vec![] };
+        let folder = &drive.folders[at];
+        let inside = folder.inside.iter().map(|&at| Entry { name: drive.folders[at].name.clone(), folder: true, size: 0, room: 0, changed: 0 });
+        inside.chain(folder.files.iter().map(|file| Entry { name: file.name.clone(), folder: false, size: file.long, room: file.size, changed: file.changed })).collect()
+    }
+
+    /// The same are those with the same size and nearly the same name.
+    fn twins(&self, groups: Vec<(u64, Vec<PathBuf>)>, _: &Progress) -> Option<Vec<(u64, Vec<PathBuf>)>> {
+        let name = |path: &PathBuf| path.file_stem().map(|name| name.to_string_lossy().split(' ').next().unwrap_or_default().to_owned());
+        let mut all = vec![];
+        for (size, mut paths) in groups {
+            while let Some(first) = paths.first().and_then(name) {
+                let (same, rest): (Vec<_>, Vec<_>) = paths.into_iter().partition(|path| name(path).as_ref() == Some(&first));
+                if same.len() > 1 { all.push((size, same)) }
+                paths = rest;
+            }
+        }
+        Some(all)
+    }
+
+    fn recycle_twin(&self, path: &Path, _: &Path) -> Result<(), String> { self.recycle(path) }
+
+    fn days(&self, drive: &Drive, used: u64) -> Option<Vec<Day>> {
+        let mut days = vec![];
+        for (ago, less) in [(30, 61), (21, 55), (14, 44), (8, 38), (7, 38), (6, 36), (5, 34), (4, 30), (3, 12), (2, 7), (1, 3)] {
+            let mut day = grew::today(drive, self.now - ago * 86_400, used.saturating_sub(less * GB));
+            // What came since: a game, some videos and a bit of another game. And something that went.
+            if ago > 3 {
+                day.sizes.retain(|place, _| !place.ends_with("/Kart Club"));
+                for (end, by) in [("common", 41), ("steamapps", 41), ("Steam", 41), ("Program Files (x86)", 41)] {
+                    if let Some(size) = day.sizes.iter_mut().find(|(place, _)| place.rsplit('/').next() == Some(end)).map(|(_, size)| size) { *size = size.saturating_sub(by * GB) }
+                }
+            }
+            for (place, size) in &mut day.sizes {
+                let less = [("C/Users/sam/Videos/Clips", 9), ("common/Orbiter", 2)].iter().filter(|(end, _)| format!("C/{place}").ends_with(end) || end.starts_with(&format!("C/{place}/")) || (*end == "common/Orbiter" && (STEAM == place.as_str() || STEAM.starts_with(&format!("{place}/"))))).map(|(_, by)| by).sum::<u64>();
+                *size = size.saturating_sub(less * GB);
+                if ["Users/sam/AppData/Local/Chat", "Users/sam/AppData/Local", "Users/sam/AppData", "Users/sam", "Users"].contains(&place.as_str()) { *size += 16 * GB }
+            }
+            days.push(day);
+        }
+        Some(days)
+    }
+
     fn games(&self) -> Vec<Game> {
         let day = 86_400;
-        [(101, "Ridgeline", 'C', 0), (102, "Orbiter", 'C', 3), (103, "Bladewake", 'C', 190), (104, "Kart Club", 'C', 40), (105, "Mossgrove", 'D', 9), (106, "Farorbit", 'D', 400)]
+        [(101, "Ridgeline", 'C', 0), (102, "Orbiter", 'C', 3), (103, "Bladewake", 'C', 190), (104, "Kart Club", 'C', 40), (105, "Mossgrove", 'D', 9), (106, "Farorbit", 'D', 400),
+            (107, "Neon Mile", 'D', 12), (108, "Deepwater", 'D', 80), (109, "Moonkeep", 'D', 30), (110, "Redsand", 'D', 200), (111, "Icefall", 'D', 300), (112, "Tin Friend", 'D', 21)]
             .map(|(app, name, letter, days)| {
                 let folder = if letter == 'C' { format!("C:/{STEAM}/{name}") } else { format!("D:/SteamLibrary/steamapps/common/{name}") };
                 Game { app, name: name.into(), folder: folder.into(), last: self.now - days * day }
@@ -191,6 +269,12 @@ impl Machine for MadeUp {
             103 => include_bytes!("../assets/made-up/103.jpg"),
             104 => include_bytes!("../assets/made-up/104.jpg"),
             105 => include_bytes!("../assets/made-up/105.jpg"),
+            107 => include_bytes!("../assets/made-up/107.jpg"),
+            108 => include_bytes!("../assets/made-up/108.jpg"),
+            109 => include_bytes!("../assets/made-up/109.jpg"),
+            110 => include_bytes!("../assets/made-up/110.jpg"),
+            111 => include_bytes!("../assets/made-up/111.jpg"),
+            112 => include_bytes!("../assets/made-up/112.jpg"),
             _ => return None,
         };
         image::load_from_memory(bytes).ok().map(image::DynamicImage::into_rgba8)
@@ -234,7 +318,7 @@ impl Machine for MadeUp {
         let mut kept = Kept::default();
         let offers = self.offers();
         ["Ridgeline", "Orbiter", "Bladewake", "Documents", "Pictures"].iter().filter_map(|name| offers.iter().find(|offer| offer.name == *name)).for_each(|offer| kept.add(offer));
-        for item in &mut kept.items { (item.sure, item.copies) = (self.now - 1200, self.copies(item, 'D').len()) }
+        for item in &mut kept.items { (item.sure, item.copies) = (self.now - 1200, self.copies(item, &To::Drive('D')).len()) }
         Some(kept)
     }
 
@@ -246,7 +330,13 @@ impl Machine for MadeUp {
 
     fn pick_folder(&self) -> Option<PathBuf> { Some("C:/Users/sam/Projects".into()) }
 
-    fn copies(&self, item: &Item, _: char) -> Vec<Copy> {
+    fn kit_place(&self) -> Option<To> { self.kit.lock().unwrap().clone() }
+
+    fn room(&self, to: &To) -> Option<u64> {
+        match to { To::Drive(letter) => self.drives(true).iter().find(|space| space.letter == *letter).map(|space| space.free), To::Folder { .. } => Some(88 * GB) }
+    }
+
+    fn copies(&self, item: &Item, _: &To) -> Vec<Copy> {
         let now = self.now as i64;
         let many = match item.app { Some(101) => 12, Some(102) => 8, Some(103) => 5, None => 9, _ => 0 };
         let more = self.more.lock().unwrap();
@@ -255,12 +345,12 @@ impl Machine for MadeUp {
         own.chain(old).enumerate().map(|(n, at)| Copy { at, path: format!("D:/{}", backup::stamp(at)).into(), size: item.size.saturating_sub((n as u64 / 2) << 20).max(1 << 20) }).collect()
     }
 
-    fn copy(&self, item: &Item, to: char, _: u32, _: bool, _: &Progress) -> Result<Done, Trouble> {
+    fn copy(&self, item: &Item, to: &To, _: u32, _: bool, _: &Progress) -> Result<Done, Trouble> {
         if item.copies == 0 { self.more.lock().unwrap().push((item.folder.clone(), self.now as i64)) }
         Ok(Done { new: item.copies == 0, missed: 0, size: item.size, copies: self.copies(item, to).len() })
     }
 
-    fn go_back(&self, _: &Item, copy: &Copy, _: char) -> Result<(), String> {
+    fn go_back(&self, _: &Item, copy: &Copy, _: &To) -> Result<(), String> {
         self.went_back.lock().unwrap().push(copy.at);
         Ok(())
     }

@@ -2,6 +2,7 @@
 
 #[cfg(windows)]
 pub mod careful;
+pub mod ending;
 pub mod look;
 pub mod motion;
 pub mod notice;

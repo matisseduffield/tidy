@@ -1,7 +1,8 @@
 //! The real PC.
 
 use crate::{
-    backup::{self, Copy, Done, Item, Offer, Trouble},
+    apart,
+    backup::{self, Copy, Done, Item, Offer, To, Trouble},
     find::{self, Files, Index, Target, Thing},
     saves::{self, Places},
     clean::{self, Pile, Rules},
@@ -473,9 +474,13 @@ fn set_task(key: &str, on: bool) -> u32 {
     result
 }
 
+/// What an app has used so far: milliseconds of the processor and bytes of memory. And for how many milliseconds it's been running.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Used { time: u64, memory: u64, since: u64 }
+
 /// Every program that's running: where it is, how long it kept the processor busy in milliseconds, and its memory.
-fn running() -> Vec<(String, u64, u64)> {
-    let mut all = vec![];
+fn running() -> Vec<(String, Used)> {
+    let (mut all, now) = (vec![], SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis() as u64 + EPOCH * 1000);
     unsafe {
         let list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if list == INVALID_HANDLE_VALUE { return all }
@@ -494,7 +499,7 @@ fn running() -> Vec<(String, u64, u64)> {
                     GetProcessTimes(process, &mut made, &mut ended, &mut kernel, &mut user);
                     GetProcessMemoryInfo(process, &mut memory, memory.cb);
                     let ms = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) / 10_000;
-                    all.push((text(&path).to_lowercase(), ms(kernel) + ms(user), memory.WorkingSetSize as u64));
+                    all.push((text(&path).to_lowercase(), Used { time: ms(kernel) + ms(user), memory: memory.WorkingSetSize as u64, since: now.saturating_sub(ms(made)) }));
                 }
                 CloseHandle(process);
             }
@@ -506,13 +511,13 @@ fn running() -> Vec<(String, u64, u64)> {
 }
 
 /// Adds up what an app's processes use. They're often in folders beside or below the one that's started.
-fn used(program: &Path, running: &[(String, u64, u64)]) -> Option<(u64, u64)> {
+fn used(program: &Path, running: &[(String, Used)]) -> Option<Used> {
     let whole = program.to_string_lossy().to_lowercase().replace('/', "\\");
     let home = program.parent()?.to_string_lossy().to_lowercase().replace('/', "\\") + "\\";
     // Windows' own folder, and a drive's, hold programs that have nothing to do with each other.
     let shared = home.contains("\\windows\\") || home.matches('\\').count() < 3;
-    let mine: Vec<_> = running.iter().filter(|(path, ..)| if shared { *path == whole } else { path.starts_with(&home) }).collect();
-    (!mine.is_empty()).then(|| mine.iter().fold((0, 0), |sum, (_, time, memory)| (sum.0 + time, sum.1 + memory)))
+    let mine: Vec<_> = running.iter().filter(|(path, _)| if shared { *path == whole } else { path.starts_with(&home) }).collect();
+    (!mine.is_empty()).then(|| mine.iter().fold(Used::default(), |sum, (_, one)| Used { time: sum.time + one.time, memory: sum.memory + one.memory, since: sum.since.max(one.since) }))
 }
 
 /// Seconds from 1601, where Windows starts counting, to 1970.
@@ -522,21 +527,35 @@ fn now() -> u64 {
     (SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs() + EPOCH) * 10_000_000
 }
 
-fn copy(pc: &Real, item: &Item, to: char, days: Option<u32>, sure: bool, progress: &Progress) -> Result<Done, Trouble> {
-    let Some(space) = pc.drives(true).into_iter().find(|space| space.letter == to) else { return Err(Trouble::Away) };
-    // It may also only seem to be on another drive, by way of a link.
-    if item.from.iter().any(|from| letter_of(from) == Some(to) || from.canonicalize().is_ok_and(|real| letter_of(&real) == Some(to))) { return Err(Trouble::Same) }
+fn copy(pc: &Real, item: &Item, to: &To, days: Option<u32>, sure: bool, progress: &Progress) -> Result<Done, Trouble> {
+    let Some(free) = pc.room(to) else { return Err(Trouble::Away) };
+    // It may also only seem to be somewhere else, by way of a link.
+    let is_there = |from: &PathBuf| match to {
+        To::Drive(letter) => letter_of(from) == Some(*letter) || from.canonicalize().is_ok_and(|real| letter_of(&real) == Some(*letter)),
+        To::Folder { .. } => to.has(from),
+    };
+    if item.from.iter().any(is_there) { return Err(Trouble::Same) }
     let home = pc.copies_folder(item, to);
     // Another drive may have got its letter. Someone who asks for it by hand knows which one is there.
     if !sure && item.copies > 0 && !home.parent().is_some_and(Path::is_dir) { return Err(Trouble::Away) }
     let now = now() / 10_000_000 - EPOCH;
     let at = now as i64 + pc.ahead(now);
-    let end = backup::copy(&item.from, &home, at, days, Some(space.free), progress);
-    if end == Err(Trouble::Full) && days.is_some_and(|days| backup::make_room(&home, at, days)) {
-        let free = pc.drives(true).into_iter().find(|space| space.letter == to).map(|space| space.free);
-        return backup::copy(&item.from, &home, at, days, free, progress);
+    // A file in the cloud can't have two names, as those on a drive have.
+    let (make, make_room): (Make, MakeRoom) = match to { To::Drive(_) => (backup::copy, backup::make_room), To::Folder { .. } => (apart::copy, apart::make_room) };
+    let end = make(&item.from, &home, at, days, Some(free), progress);
+    if end == Err(Trouble::Full) && days.is_some_and(|days| make_room(&home, at, days)) {
+        return make(&item.from, &home, at, days, pc.room(to), progress);
     }
     end
+}
+
+type Make = fn(&[PathBuf], &Path, i64, Option<u32>, Option<u64>, &Progress) -> Result<Done, Trouble>;
+type MakeRoom = fn(&Path, i64, u32) -> bool;
+
+/// How much can still be written there, also in a folder that's really somewhere else.
+fn free_in(folder: &Path) -> Option<u64> {
+    let mut free = 0;
+    (unsafe { GetDiskFreeSpaceExW(wide(&format!("{}\\", folder.to_string_lossy().trim_end_matches(['/', '\\']))).as_ptr(), &mut free, null_mut(), null_mut()) } != 0).then_some(free)
 }
 
 impl Machine for Real {
@@ -556,6 +575,8 @@ impl Machine for Real {
                 GetVolumeInformationW(root.as_ptr(), name.as_mut_ptr(), 256, null_mut(), null_mut(), null_mut(), null_mut(), 0);
             }
             let name = text(&name);
+            // The one that Google's program makes up for what's in the cloud. It isn't in the PC, and nothing can be written beside its folders.
+            if name == "Google Drive" { return None }
             Some(Space { letter, name: if name.is_empty() { "Local Disk".into() } else { name }, free, total, loose: kind == LOOSE })
         });
         inside.collect()
@@ -573,8 +594,9 @@ impl Machine for Real {
     }
 
     fn art(&self, app: u32) -> Option<image::RgbaImage> {
-        let bytes = std::fs::read(steam::banner(&steam_folder()?, app)?).ok()?;
-        image::load_from_memory(&bytes).ok().map(image::DynamicImage::into_rgba8)
+        let open = |path: PathBuf| image::load_from_memory(&std::fs::read(path).ok()?).ok().map(image::DynamicImage::into_rgba8);
+        // Some are only there so that something is.
+        steam::banners(&steam_folder()?, app).into_iter().filter_map(open).find(|art| !crate::crop::Columns::of(art).is_empty())
     }
 
     fn heaps(&self, rules: Rules) -> Vec<Heap> {
@@ -591,14 +613,14 @@ impl Machine for Real {
                 None => startup::name(own_name(&face).as_deref(), &key),
             };
             let mut start = Start { on: is_on(place, &key), place, key, name, weight: None, picture: picture(&face).map(Arc::new) };
-            start.weight = weights.get(&start.id()).copied().or_else(|| used(&program, &running).map(|(_, memory)| startup::guess(memory)));
+            start.weight = weights.get(&start.id()).copied().or_else(|| used(&program, &running).map(|used| startup::guess(used.memory)));
             start
         }).collect();
         all.extend(tasks().into_iter().map(|Task { key, on, home, app }| {
             let (name, picture) = store_face(&app);
             let plain = key.split('_').next().and_then(|name| name.rsplit('.').next()).unwrap_or(&key);
             let mut start = Start { place: Place::Store, on, name: name.unwrap_or_else(|| startup::name(None, plain)), key, weight: None, picture: picture.map(Arc::new) };
-            start.weight = weights.get(&start.id()).copied().or_else(|| used(&home.join("app"), &running).map(|(_, memory)| startup::guess(memory)));
+            start.weight = weights.get(&start.id()).copied().or_else(|| used(&home.join("app"), &running).map(|used| startup::guess(used.memory)));
             start
         }));
         startup::tell_apart(&mut all);
@@ -610,8 +632,8 @@ impl Machine for Real {
         let running = running();
         let all = entries().into_iter().map(|entry| (entry.place, entry.key, entry.program));
         all.chain(tasks().into_iter().map(|task| (Place::Store, task.key, task.home.join("app")))).filter_map(|(place, key, program)| {
-            let (time, _) = used(&program, &running)?;
-            Some((format!("{place:?}/{key}"), startup::weight(time)))
+            let used = used(&program, &running)?;
+            Some((format!("{place:?}/{key}"), startup::measured(used.time, used.since)?))
         }).collect()
     }
 
@@ -697,29 +719,51 @@ impl Machine for Real {
 
     fn pick_folder(&self) -> Option<PathBuf> { pick_folder() }
 
-    fn copies(&self, item: &Item, to: char) -> Vec<Copy> { backup::copies(&self.copies_folder(item, to)) }
+    fn pc(&self) -> String { std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into()) }
 
-    fn has_anothers(&self, folder: &str, to: char, from: &[PathBuf]) -> bool { backup::is_anothers(&PathBuf::from(format!("{to}:/")).join(backup::PLACE).join(folder), from) }
+    fn kit_place(&self) -> Option<To> {
+        let settings = std::fs::read(folder("APPDATA")?.join("Kit\\settings.json")).ok()?;
+        To::of_kit(&serde_json::from_slice(&settings).ok()?)
+    }
 
-    fn copy(&self, item: &Item, to: char, days: u32, sure: bool, progress: &Progress) -> Result<Done, Trouble> {
+    fn room(&self, to: &To) -> Option<u64> {
+        match to {
+            To::Drive(letter) => self.drives(true).into_iter().find(|space| space.letter == *letter).map(|space| space.free),
+            // Not every place knows how much it has left.
+            To::Folder { path, .. } => path.is_dir().then(|| free_in(path).unwrap_or(u64::MAX)),
+        }
+    }
+
+    fn copies(&self, item: &Item, to: &To) -> Vec<Copy> {
+        let home = self.copies_folder(item, to);
+        match to { To::Drive(_) => backup::copies(&home), To::Folder { .. } => apart::copies(&home) }
+    }
+
+    fn has_anothers(&self, folder: &str, to: &To, from: &[PathBuf]) -> bool { backup::is_anothers(&to.all(&self.pc()).join(folder), from) }
+
+    fn copy(&self, item: &Item, to: &To, days: u32, sure: bool, progress: &Progress) -> Result<Done, Trouble> {
         let _quietly = Quietly::new();
         copy(self, item, to, Some(days), sure, progress)
     }
 
-    fn go_back(&self, item: &Item, chosen: &Copy, to: char) -> Result<(), String> {
+    fn go_back(&self, item: &Item, chosen: &Copy, to: &To) -> Result<(), String> {
         // Without thinning out, or the very one that's wanted could go.
         match copy(self, item, to, None, true, &Progress::default()) {
             // There's nothing left that could be lost.
             Err(Trouble::Gone) => {}
             Ok(done) if done.missed == 0 => {}
             Ok(_) | Err(Trouble::Missed(_)) => return Err(format!("Close {} first", item.name)),
-            Err(Trouble::Full) => return Err(format!("{to}: is full")),
-            Err(Trouble::Away) => return Err(format!("{to}: isn’t connected")),
-            Err(Trouble::Same) => return Err("It’s on the same drive".into()),
+            Err(Trouble::Full) => return Err(format!("{} is full", to.name())),
+            Err(Trouble::Away) => return Err(to.away()),
+            Err(Trouble::Same) => return Err(format!("It’s {}", to.same())),
             Err(Trouble::Failed(why)) => return Err(why),
         }
         let mut away = |path: &Path| to_recycle_bin(path);
-        backup::restore(&chosen.path, &item.from, if item.game { Some(&mut away) } else { None }).map(|_| ())
+        let away: Option<&mut dyn FnMut(&Path) -> Result<(), String>> = if item.game { Some(&mut away) } else { None };
+        match to {
+            To::Drive(_) => backup::restore(&chosen.path, &item.from, away),
+            To::Folder { .. } => apart::restore(&self.copies_folder(item, to), chosen.at, &item.from, away),
+        }.map(|_| ())
     }
 
     /// Going through a drive takes a lot for a moment, and Windows keeps that set aside unless it's told not to.
@@ -779,6 +823,46 @@ impl Machine for Real {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_runs_is_measured_with_how_long_it_has() {
+        let own = std::env::current_exe().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let mine = used(&own, &running()).unwrap();
+        assert!(mine.memory > 0 && (20..600_000).contains(&mine.since), "{mine:?}");
+        // The oldest of an app's processes says how long it's been there.
+        let of = |name: &str, time, since| (format!("c:\\apps\\thing\\{name}.exe"), Used { time, memory: 5, since });
+        let all = [of("thing", 400, 7_200_000), of("helper", 900, 60_000), ("c:\\apps\\other\\other.exe".into(), Used { time: 9, memory: 9, since: 9 })];
+        assert_eq!(used(Path::new("C:\\Apps\\Thing\\thing.exe"), &all), Some(Used { time: 1300, memory: 10, since: 7_200_000 }));
+    }
+
+    #[test]
+    fn copies_go_to_a_folder_and_come_back() {
+        let home = std::env::temp_dir().join(format!("tidy-folder-{}", std::process::id()));
+        let (own, place) = (home.join("own"), home.join("My Drive"));
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join("a.sav"), "old").unwrap();
+        let to = To::Folder { name: "Google Drive".into(), path: place.clone() };
+        let item = Item { name: "Game".into(), app: None, game: false, from: vec![own.clone()], folder: "Game".into(), sure: 0, waits: 0, trouble: None, copies: 0, size: 0 };
+        let copy = || Real.copy(&item, &to, 90, false, &Progress::default());
+        // Not there, so nothing's made either.
+        assert_eq!(copy(), Err(Trouble::Away));
+        assert!(!place.exists());
+        std::fs::create_dir_all(&place).unwrap();
+        assert!(copy().unwrap().new && !copy().unwrap().new);
+        let newest = place.join("Tidy Backup").join(Real.pc()).join("Game").join("Newest").join("own").join("a.sav");
+        assert_eq!(std::fs::read_to_string(&newest).unwrap(), "old");
+        std::fs::write(own.join("a.sav"), "newer").unwrap();
+        let first = Real.copies(&item, &to).remove(0);
+        Real.go_back(&item, &first, &to).unwrap();
+        // How it was before that was copied too.
+        assert_eq!((std::fs::read_to_string(own.join("a.sav")).unwrap(), std::fs::read_to_string(&newest).unwrap()), ("old".into(), "newer".into()));
+        assert_eq!(Real.copies(&item, &to).len(), 2);
+        // Something that's in the place already.
+        let inside = Item { from: vec![place.join("Tidy Backup")], ..item.clone() };
+        assert_eq!(Real.copy(&inside, &to, 90, true, &Progress::default()), Err(Trouble::Same));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
 
     #[test]
     fn a_name_with_a_dot_at_its_end_never_takes_the_one_without() {

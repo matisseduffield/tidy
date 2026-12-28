@@ -344,6 +344,7 @@ pub fn switch(ui: &egui::Ui, rect: Rect, updates: &Updates) -> bool {
     write(painter, left - vec2(0.0, 9.5), SAYS, medium(14.0), rect.width() - 110.0, TEXT);
     let under = match updates.looked() {
         _ if !on => "Asks GitHub once a day when it’s on".to_owned(),
+        None if updates.failed() => "Couldn’t reach GitHub. Tries again every hour".into(),
         None => "Looking".into(),
         Some(_) if updates.release().is_some() => "There’s a new one".into(),
         Some(ago) if ago < 3600 => "You have the newest. Checked just now".into(),
