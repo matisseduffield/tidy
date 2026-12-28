@@ -20,9 +20,10 @@ fn main() {
     unsafe { std::env::set_var("RENEW_TEST", name()) };
     let folder = std::env::temp_dir().join(format!("renew-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()));
     for (what, test) in [("works", works as fn(&Path, &[u8])), ("falls back", falls_back), ("nothing there yet", nothing_there_yet), ("refuses", refuses)] {
-        let _ = fs::remove_dir_all(&folder);
-        fs::create_dir_all(&folder).unwrap();
-        test(&folder, &own);
+        // A folder of its own: a program from the one before may still be on its way out, and Windows keeps its file until then.
+        let own_folder = folder.join(what);
+        fs::create_dir_all(&own_folder).unwrap();
+        test(&own_folder, &own);
         println!("{what}: ok");
     }
     let _ = fs::remove_dir_all(&folder);
