@@ -210,6 +210,9 @@ impl App {
             badge(painter, rect.left_center() + vec2(20.0, 0.0), icon, colour, 22.0);
             write(painter, rect.left_center() + vec2(41.0, 0.0), words, medium(14.0), 100.0, TEXT);
             write_to(painter, rect.right_center() - vec2(10.0, 0.0), &end, medium(12.5), 60.0, QUIET);
+            if section == Section::About {
+                notice::spot(painter, rect.right_center() - vec2(17.0, 0.0), motion::turn(&ctx, answer.id.with("spot"), self.updates.dot(), motion::QUICK));
+            }
             if answer.clicked()
                 && let Some(panel) = &mut self.panel
             {
@@ -758,7 +761,7 @@ impl App {
         let middle = pos2(room.center().x, 172.0);
         mark(painter, middle, 88.0);
         write_mid(painter, middle + vec2(0.0, 72.0), NAME, bold(22.0), 200.0, TEXT);
-        write_mid(painter, middle + vec2(0.0, 96.0), concat!("Version ", env!("CARGO_PKG_VERSION")), medium(13.0), 200.0, QUIET);
+        write_mid(painter, middle + vec2(0.0, 96.0), &format!("Version {VERSION}"), medium(13.0), 200.0, QUIET);
         let free: u64 = self.spaces.iter().map(|space| space.free).sum();
         let on = self.starts.iter().filter(|start| start.on).count();
         let tiles = [
@@ -769,12 +772,19 @@ impl App {
         let top = middle.y + 130.0;
         const WIDE: f32 = 132.0;
         let left = room.center().x - (3.0 * WIDE + 20.0) / 2.0;
-        for (at, (icon, colour, number, words)) in tiles.into_iter().enumerate() {
-            let rect = Rect::from_min_size(pos2(left + at as f32 * (WIDE + 10.0), top), vec2(WIDE, 104.0));
-            card(painter, rect);
-            badge(painter, rect.min + vec2(27.0, 27.0), icon, colour, 26.0);
-            write(painter, rect.min + vec2(14.0, 62.0), &number, bold(17.0), WIDE - 28.0, TEXT);
-            write(painter, rect.min + vec2(14.0, 83.0), words, medium(12.5), WIDE - 28.0, QUIET);
+        if notice::has_card(&self.updates) {
+            notice::card(ui, Rect::from_min_size(pos2(left, top), vec2(3.0 * WIDE + 20.0, 104.0)), &self.updates, NAME);
+        } else {
+            for (at, (icon, colour, number, words)) in tiles.into_iter().enumerate() {
+                let rect = Rect::from_min_size(pos2(left + at as f32 * (WIDE + 10.0), top), vec2(WIDE, 104.0));
+                card(painter, rect);
+                badge(painter, rect.min + vec2(27.0, 27.0), icon, colour, 26.0);
+                write(painter, rect.min + vec2(14.0, 62.0), &number, bold(17.0), WIDE - 28.0, TEXT);
+                write(painter, rect.min + vec2(14.0, 83.0), words, medium(12.5), WIDE - 28.0, QUIET);
+            }
+        }
+        if notice::switch(ui, Rect::from_min_size(pos2(left, top + 116.0), vec2(3.0 * WIDE + 20.0, notice::SWITCH)), &self.updates) {
+            self.sound(Sound::Tick);
         }
     }
 }

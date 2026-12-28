@@ -3,7 +3,7 @@
 use eframe::egui::{self, Color32, Id, Key, Painter, PointerButton, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2, pos2, vec2};
 use popup::{
     look::{self, BLUE, QUIET, ROOM, TEXT, WIDTH, bold, medium, white},
-    motion, paint,
+    motion, notice, paint,
     platform::{self, Event, Window},
     sound::Sound,
 };
@@ -39,6 +39,7 @@ use parts::*;
 
 const MARGIN: f32 = 8.0;
 pub const WINDOW: Vec2 = vec2(860.0, 580.0);
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// After signing in, when what started along has had time to finish starting. In milliseconds.
 const STARTED: u32 = 90_000;
 /// How often it looks out for what it was asked to tell. In milliseconds.
@@ -51,6 +52,8 @@ pub enum Page {
     Find,
     /// What would be cleared, and whether that's right.
     Ask,
+    /// What the new version brings.
+    News,
 }
 
 /// What other threads found out.
@@ -154,6 +157,7 @@ pub struct App {
     opened: Instant,
     had_focus: bool,
     size: Vec2,
+    updates: renew::Updates,
     /// For tests and pictures: the time it is.
     frozen: Option<u64>,
     #[cfg(test)]
@@ -190,6 +194,10 @@ impl App {
         let window = Window::of(cc);
         let (tell, events) = mpsc::channel();
         let mut app = Self::with(cc.egui_ctx.clone(), window, std::env::var_os("TIDY_DIR").map_or_else(platform::data_folder, PathBuf::from), machine::find(), events);
+        // One that only looks, or that's made up, replaces nothing.
+        if !app.machine.pretends() {
+            app.updates = notice::begin(&cc.egui_ctx, NAME, VERSION, &["settings.json", "backup.json"]);
+        }
         platform::set_anchor(app.prefs.anchor);
         platform::set_icon(tray_picture(), NAME.into());
         let waker = cc.egui_ctx.clone();
@@ -220,6 +228,7 @@ impl App {
         let prefs = Prefs::load(&folder.join("settings.json"));
         let kept = tidy::backup::Kept::load(&folder.join("backup.json")).or_else(|| machine.kept()).unwrap_or_default();
         Self {
+            updates: notice::asleep(NAME, VERSION, &folder),
             ctx,
             window,
             picked: Junk::ALL.into_iter().filter(|junk| prefs.picks(*junk)).collect(),
@@ -506,6 +515,10 @@ impl App {
     }
 
     fn keep_prefs(&mut self) {
+        // A new version that's starting has the files to itself.
+        if platform::is_aside() {
+            return;
+        }
         if let Err(why) = self.prefs.save(&self.folder.join("settings.json")) {
             self.say_bad(format!("Not saved. {why}"));
         }
@@ -558,12 +571,22 @@ impl App {
 
     // ------------------------------------------------------------ a frame
 
-    fn draw(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
+    /// Whether a new version can take over: not while it's copying, clearing or looking through a drive.
+    fn is_free(&self) -> bool {
+        !self.clearing && self.keeping.copying.is_none() && self.busy.load(Ordering::Relaxed) == 0
+    }
+
+    /// The bar and Alt + F4 can ask any window to close. That's for the window: Tidy goes on.
+    fn asked_to_close(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.close();
         }
+    }
+
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        notice::drawn(&ctx);
         if self.panel.is_some() {
             self.draw_window(ui);
             if self.panel.is_some() {
@@ -575,7 +598,7 @@ impl App {
         let whole = self.whole();
         let sheet = Rect::from_min_size(Pos2::ZERO, whole).shrink(ROOM);
         let (focused, escape, beside) = ctx.input(|i| {
-            let beside = i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| !sheet.contains(at));
+            let beside = i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| !sheet.contains(at) && !(self.page == Page::Main && notice::on_badge(&self.updates, sheet, at)));
             (i.viewport().focused == Some(true), i.key_pressed(Key::Escape), beside)
         });
         let left = !focused && self.had_focus && self.opened.elapsed() > Duration::from_millis(250);
@@ -583,7 +606,7 @@ impl App {
             self.had_focus = true;
             platform::has_focus();
         }
-        let back = escape && (self.page == Page::Ask || self.page == Page::Find && !self.finder.typed.is_empty());
+        let back = escape && (matches!(self.page, Page::Ask | Page::News) || self.page == Page::Find && !self.finder.typed.is_empty());
         if back {
             if self.page == Page::Find { self.finder.typed.clear() } else { self.page = Page::Main }
         }
@@ -610,7 +633,17 @@ impl App {
             let sheet = sheet.translate(vec2(motion::near(ui.ctx(), 10.0 * (1.0 - flip) * if self.page == Page::Main { -1.0 } else { 1.0 }), 0.0));
             match self.page {
                 Page::Menu => self.menu(ui, sheet),
-                Page::Main => self.main(ui, sheet),
+                Page::Main => {
+                    self.main(ui, sheet);
+                    if notice::badge(ui, sheet, &self.updates) {
+                        self.page = Page::News;
+                    }
+                }
+                Page::News => {
+                    if !notice::page(ui, sheet, &self.updates, NAME, mark) {
+                        self.page = Page::Main;
+                    }
+                }
                 Page::Ask => self.ask(ui, sheet),
                 Page::Find => self.find(ui, sheet),
             }
@@ -670,6 +703,7 @@ impl App {
 
     fn put_away(&mut self) {
         (self.had_focus, self.open) = (false, false);
+        self.updates.seen();
         // Nobody's waiting for it any more.
         self.stop_looking();
         if !self.prefs.keep_maps {
@@ -721,8 +755,14 @@ impl App {
 
 impl eframe::App for App {
     /// Also runs while the popup is hidden.
-    fn logic(&mut self, _: &egui::Context, _: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.asked_to_close(ctx);
+        // A new version is taking over, and whatever comes in is for that one.
+        if platform::is_aside() {
+            return;
+        }
         self.take_events();
+        notice::tend(&self.updates, NAME, self.is_free());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {

@@ -88,6 +88,9 @@ impl App {
     }
 
     fn keep_kept(&mut self) {
+        if platform::is_aside() {
+            return;
+        }
         if let Err(why) = self.keeping.kept.save(&self.folder.join("backup.json")) {
             self.say_bad(format!("Not saved. {why}"));
         }

@@ -1,9 +1,9 @@
 [workspace]
-members = [".", "popup"]
+members = [".", "popup", "renew"]
 
 [package]
 name = "tidy"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2024"
 description = "What fills the drives and what slows startup"
 license = "MIT"
@@ -11,6 +11,7 @@ repository = "https://github.com/matisseduffield/tidy"
 
 [dependencies]
 popup = { path = "popup" }
+renew = { path = "renew" }
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "glow"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 serde = { version = "1", features = ["derive"] }
@@ -26,6 +27,9 @@ windows-sys = { version = "0.61", features = [
 # Only so that the tests can run where there's no Windows.
 [target.'cfg(not(windows))'.dependencies]
 eframe = { version = "0.38", default-features = false, features = ["x11"] }
+
+[dev-dependencies]
+renew = { path = "renew", features = ["pretend"] }
 
 [build-dependencies]
 winresource = "0.1"

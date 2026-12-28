@@ -4,6 +4,7 @@ use super::pictures::Paper;
 use super::*;
 use eframe::egui::{Event as E, RawInput, Shape};
 use machine::MadeUp;
+use renew::Stage;
 use window::Section;
 
 pub struct Screen {
@@ -689,4 +690,140 @@ fn a_message_covers_nothing_on_a_page() {
             assert!(under.is_empty(), "{section:?}: {under:?}");
         }
     }
+}
+
+/// A new version, as if it had been found.
+pub fn found(s: &Screen, stage: Stage) {
+    s.app.updates.pretend("9.8.7", &["Finds more games", "Quicker to look"], stage);
+}
+
+#[test]
+fn a_new_version_is_told_about_on_the_corner() {
+    let mut s = popup();
+    let (words, size) = (s.words().len(), s.size());
+    found(&s, Stage::Found);
+    s.wait(0.5);
+    // Only the badge: the popup keeps its size and its words.
+    assert_eq!((s.words().len(), s.size()), (words, size));
+    assert!(s.delay > Duration::from_secs(3600), "it rests");
+    // The half of it that's outside the popup counts as well, and doesn't close it.
+    let sheet = Rect::from_min_size(Pos2::ZERO, size).shrink(ROOM);
+    s.click(sheet.right_top() + vec2(2.0, -2.0));
+    s.wait(0.5);
+    assert_eq!(s.words(), ["Tidy 9.8.7", "Finds more games", "Quicker to look", "Later", "Update"]);
+    s.press("Update");
+    assert_eq!(s.app.updates.stage(), Stage::Getting(0));
+    for (stage, words) in [
+        (Stage::Getting(62), &["Getting 9.8.7", "62%", "Stop"][..]),
+        (Stage::Ready, &["Got 9.8.7", "Waits until it’s free", "Stop"]),
+        (Stage::Starting, &["Starting 9.8.7", "One moment"]),
+        (Stage::Trouble("It didn’t start. The old one is back".into()), &["Didn’t update", "It didn’t start. The old one is back", "Later", "Again"]),
+        (Stage::Done, &["Tidy is up to date", "This is the new version", "OK"]),
+    ] {
+        found(&s, stage.clone());
+        s.wait(0.5);
+        assert_eq!(s.words(), words);
+        assert!(s.delay > Duration::from_secs(3600), "{stage:?} wants another frame");
+        let sheet = Rect::from_min_size(Pos2::ZERO, s.size()).shrink(ROOM + 7.0);
+        assert!(s.texts.iter().all(|(_, rect)| sheet.contains_rect(*rect)), "{stage:?} sticks out");
+    }
+    // Once it's been read that it's up to date, that goes.
+    s.press("OK");
+    s.wait(0.5);
+    assert_ne!(s.app.updates.stage(), Stage::Done);
+    assert_eq!((s.app.page, s.size()), (Page::Main, size));
+}
+
+/// The badge goes, and it can still be had from the menu and from the About page.
+#[test]
+fn later_leaves_it_one_press_away() {
+    let mut s = popup();
+    let size = s.size();
+    found(&s, Stage::Found);
+    s.wait(0.5);
+    let sheet = Rect::from_min_size(Pos2::ZERO, size).shrink(ROOM);
+    s.click(sheet.right_top() + vec2(2.0, -2.0));
+    s.wait(0.5);
+    s.press("Later");
+    s.wait(0.5);
+    assert_eq!((s.app.updates.stage(), s.app.page, s.size()), (Stage::Quiet, Page::Main, size));
+    assert!(!s.app.updates.dot());
+    let sheet = Rect::from_min_size(Pos2::ZERO, size).shrink(ROOM);
+    assert!(!notice::on_badge(&s.app.updates, sheet, sheet.right_top()));
+    s.open(true);
+    assert_eq!(s.words()[0], "Update to 9.8.7");
+    s.press("Update to 9.8.7");
+    s.wait(0.5);
+    assert_eq!((s.app.updates.stage(), s.app.page), (Stage::Getting(0), Page::News));
+    // Stopped, it's as left alone as before.
+    s.press("Stop");
+    found(&s, Stage::Quiet);
+    s.wait(0.5);
+    assert!(s.words().contains(&"Update") && s.words().contains(&"Later"));
+    s.app.open_window(Section::About, None);
+    s.settle();
+    assert!(s.words().contains(&"Tidy 9.8.7") && s.words().contains(&"Update"), "{:?}", s.words());
+    // Escape goes back to the popup first.
+    s.app.close();
+    s.open(false);
+    s.app.page = Page::News;
+    s.wait(0.3);
+    s.key(Key::Escape);
+    assert_eq!(s.app.page, Page::Main);
+}
+
+/// The bar and Alt + F4 can ask for it, also when nothing is drawn.
+#[test]
+fn closing_a_window_leaves_tidy_running() {
+    let mut s = popup();
+    for big in [false, true] {
+        if big {
+            s.app.open_window(Section::Settings, None);
+        }
+        let mut input = RawInput::default();
+        input.viewports.entry(input.viewport_id).or_default().events.push(egui::ViewportEvent::Close);
+        let out = s.ctx.clone().run_logic(&input, |ctx| s.app.asked_to_close(ctx));
+        assert!(out.viewport_commands.values().flatten().any(|command| *command == egui::ViewportCommand::CancelClose), "all of Tidy would end");
+        assert!(s.app.panel.is_none());
+    }
+}
+
+#[test]
+fn looking_for_versions_is_off_until_its_switched_on() {
+    let mut s = window(Section::About);
+    let said = s.folder.join("updates.json");
+    assert!(!s.app.updates.on() && !said.exists());
+    s.press("Tell me about new versions");
+    assert!(s.app.updates.on() && std::fs::read_to_string(&said).unwrap().contains("\"on\": true"));
+    found(&s, Stage::Found);
+    s.wait(0.5);
+    assert!(s.has("Quicker to look") && !s.has("Can go"));
+    s.press("Tell me about new versions");
+    assert!(!s.app.updates.on());
+    // Putting everything back switches it off too.
+    s.press("Tell me about new versions");
+    s.app.open_window(Section::Settings, None);
+    s.app.prefs.advanced = true;
+    for _ in 0..2 {
+        s.app.panel.as_mut().unwrap().scroll = 9999.0;
+        s.settle();
+    }
+    s.press("Reset");
+    s.press("Reset");
+    assert!(!s.app.updates.on());
+}
+
+/// Not in the middle of clearing or copying.
+#[test]
+fn a_new_version_waits_until_its_done() {
+    let mut s = popup();
+    assert!(s.app.is_free());
+    s.app.clearing = true;
+    assert!(!s.app.is_free());
+    s.app.clearing = false;
+    s.app.keeping.copying = Some(("Orbiter".into(), Default::default()));
+    assert!(!s.app.is_free());
+    s.app.keeping.copying = None;
+    s.app.busy.fetch_add(1, Ordering::Relaxed);
+    assert!(!s.app.is_free());
 }

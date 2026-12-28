@@ -79,6 +79,7 @@ const LATER: u32 = WM_APP + 3;
 const LEAVE: u32 = WM_APP + 4;
 const ICON: u32 = WM_APP + 5;
 const CHECK: u32 = WM_APP + 6;
+const HAND_OVER: u32 = WM_APP + 8;
 const KEYS: u32 = WM_APP + 7;
 // Its timers.
 const RETRY: usize = 1;
@@ -111,8 +112,16 @@ static QUIET: AtomicBool = AtomicBool::new(false);
 static TRAY_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static HAS_ICON: AtomicBool = AtomicBool::new(false);
 static HEARS: AtomicBool = AtomicBool::new(false);
+/// The keys that were asked for last.
+static WISHED: Mutex<(usize, isize)> = Mutex::new((0, 0));
 /// Whether another program has the keys that were asked for.
 static TAKEN: AtomicBool = AtomicBool::new(false);
+/// There's a new version, so the icon has a dot.
+static DOT: AtomicBool = AtomicBool::new(false);
+/// What says that this is the only copy, for as long as it's open.
+static ONLY: AtomicIsize = AtomicIsize::new(0);
+/// A new version is taking over.
+static ASIDE: AtomicBool = AtomicBool::new(false);
 /// What the icon should be, and the words when pointing at it.
 static WANTED: Mutex<Option<(Picture, String)>> = Mutex::new(None);
 /// Messages that are waiting to be shown, the oldest first.
@@ -154,6 +163,7 @@ pub fn wake_in(milliseconds: u32) {
 /// one that's pressed. None to stop that.
 pub fn listen_for(keys: Option<(u32, u32)>) {
     let (held, pressed) = keys.unwrap_or_default();
+    *WISHED.lock().unwrap() = (held as usize, pressed as isize);
     if !tray_window().is_null() {
         unsafe { PostMessageW(tray_window(), KEYS, held as usize, pressed as isize) };
     }
@@ -424,6 +434,11 @@ impl Window {
     }
 }
 
+/// Whether the popup or the settings can be seen.
+pub fn is_open() -> bool {
+    SHELL.get().is_some_and(|shell| shell.window.visible())
+}
+
 pub fn anchor() -> Option<(i32, i32)> {
     *ANCHOR.lock().unwrap()
 }
@@ -548,11 +563,12 @@ pub fn first_instance(quietly: bool) -> bool {
     unsafe {
         // The other copy may only just have been started and have no window yet, or be stopping and have none any more.
         for _ in 0..50 {
-            // Held for the life of the process on purpose, if it's ours.
+            // Held for the life of the process, if it's ours, or until a new version takes over.
             let ours = CreateMutexW(ptr::null(), 0, wide(&format!("Local\\{}.single-instance", name())).as_ptr());
             let why = GetLastError();
             // Refused: it exists, and belongs to a copy that was started as administrator.
             if why != ERROR_ALREADY_EXISTS && !(ours.is_null() && why == ERROR_ACCESS_DENIED) {
+                ONLY.store(ours as isize, Relaxed);
                 return true;
             }
             // Otherwise it would go on existing after the other copy is gone.
@@ -625,6 +641,50 @@ pub fn set_icon(picture: Picture, words: String) {
     }
 }
 
+/// Whether the icon has a dot, for a new version.
+pub fn set_dot(on: bool) {
+    if DOT.swap(on, Relaxed) != on && !tray_window().is_null() {
+        unsafe { PostMessageW(tray_window(), ICON, 0, 0) };
+    }
+}
+
+/// Lets go of all that only one copy can have, for a new version that's about to start: being the only one, the icon, and the keys.
+/// Nothing should be written to the app's files from here on, see `is_aside`.
+pub fn step_aside() {
+    ASIDE.store(true, Relaxed);
+    if let Some(shell) = SHELL.get() {
+        shell.window.hide_itself();
+    }
+    unsafe {
+        if !tray_window().is_null() {
+            SendMessageW(tray_window(), HAND_OVER, 1, 0);
+        }
+        let only = ONLY.swap(0, Relaxed);
+        if only != 0 {
+            CloseHandle(only as _);
+        }
+    }
+}
+
+/// The new version didn't start, so this one goes on. `open` brings the popup back for whoever had it open.
+pub fn come_back(open: bool) {
+    unsafe {
+        ONLY.store(CreateMutexW(ptr::null(), 0, wide(&format!("Local\\{}.single-instance", name())).as_ptr()) as isize, Relaxed);
+        ASIDE.store(false, Relaxed);
+        if !tray_window().is_null() {
+            SendMessageW(tray_window(), HAND_OVER, 0, 0);
+            if open {
+                PostMessageW(tray_window(), OPEN, 0, 0);
+            }
+        }
+    }
+}
+
+/// Whether a new version is taking over just now. The files are its own then.
+pub fn is_aside() -> bool {
+    ASIDE.load(Relaxed)
+}
+
 /// One quiet message from Windows, without a sound, which waits while it's asked not to disturb.
 pub fn notify(picture: Picture, title: String, text: String) {
     MESSAGES.lock().unwrap().push((picture, title, text));
@@ -645,6 +705,9 @@ fn tray_icon(hwnd: HWND, message: NOTIFY_ICON_MESSAGE) -> bool {
     let Some((mut picture, words)) = WANTED.lock().unwrap().clone() else { return false };
     if taskbar::draw_light() {
         taskbar::ink(&mut picture.dots);
+    }
+    if DOT.load(Relaxed) {
+        crate::notice::dot(&mut picture);
     }
     let mut entry = entry(hwnd);
     entry.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
@@ -682,6 +745,9 @@ fn messages(hwnd: HWND) {
 /// Puts the icon there, or brings it up to date. Windows may refuse while it's still starting, so then it's asked again in a
 /// while, and only then: nothing has to wake up once it's there.
 fn settle(hwnd: HWND) {
+    if ASIDE.load(Relaxed) {
+        return;
+    }
     // A busy bar can say no and still add it. Then changing it works.
     let there = if HAS_ICON.load(Relaxed) { tray_icon(hwnd, NIM_MODIFY) || tray_icon(hwnd, NIM_ADD) } else { tray_icon(hwnd, NIM_ADD) || tray_icon(hwnd, NIM_MODIFY) };
     HAS_ICON.store(there, Relaxed);
@@ -693,6 +759,22 @@ fn settle(hwnd: HWND) {
         }
     }
     messages(hwnd);
+}
+
+/// Only the thread that owns the icon's window can give up its keys.
+fn hand_over(hwnd: HWND, away: bool) {
+    if away {
+        HAS_ICON.store(false, Relaxed);
+        unsafe {
+            Shell_NotifyIconW(NIM_DELETE, &entry(hwnd));
+            KillTimer(hwnd, RETRY);
+            UnregisterHotKey(hwnd, 1);
+        }
+    } else {
+        check(hwnd);
+        let (held, pressed) = *WISHED.lock().unwrap();
+        unsafe { PostMessageW(hwnd, KEYS, held, pressed) };
+    }
 }
 
 /// Puts the icon there again, even if it was there already. A bar that replaces Windows' own may start later than this does,
@@ -791,6 +873,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
             tip(hwnd, w - EARLY);
         }
         CHECK => check(hwnd),
+        HAND_OVER => hand_over(hwnd, w == 1),
         WM_HOTKEY => keyed(shell),
         KEYS => unsafe {
             UnregisterHotKey(hwnd, 1);
@@ -935,6 +1018,7 @@ mod tests {
     fn a_start_while_the_last_copy_is_still_stopping_waits_for_it() {
         // A name of its own, or it would meet a real one.
         call_it("PopupTestOfStarting");
+        let _turn = STARTING.lock();
         let old = unsafe { CreateMutexW(ptr::null(), 0, wide("Local\\PopupTestOfStarting.single-instance").as_ptr()) } as isize;
         assert!(!first_instance(true), "there is one, and a quiet start leaves it at that");
         let stopping = std::thread::spawn(move || {
@@ -943,7 +1027,11 @@ mod tests {
         });
         assert!(first_instance(false));
         stopping.join().unwrap();
+        unsafe { CloseHandle(ONLY.swap(0, Relaxed) as _) };
     }
+
+    /// Both tests that are about being the only copy use the same name.
+    static STARTING: Mutex<()> = Mutex::new(());
 
     /// One test at a time: there's one window in front, and one popup being watched.
     static TURN: Mutex<()> = Mutex::new(());
@@ -1030,6 +1118,23 @@ mod tests {
             DestroyWindow(hwnd);
         }
         assert_eq!(MINIMISED.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn a_new_version_can_start_while_this_one_steps_aside() {
+        call_it("PopupTestOfStarting");
+        let _turn = STARTING.lock();
+        assert!(first_instance(true));
+        assert!(!first_instance(true), "there's one");
+        step_aside();
+        assert!(is_aside());
+        let new = unsafe { CreateMutexW(ptr::null(), 0, wide("Local\\PopupTestOfStarting.single-instance").as_ptr()) };
+        assert_ne!(unsafe { GetLastError() }, ERROR_ALREADY_EXISTS, "it could still be told that there's another");
+        // It didn't get far.
+        unsafe { CloseHandle(new) };
+        come_back(false);
+        assert!(!is_aside() && !first_instance(true));
+        unsafe { CloseHandle(ONLY.swap(0, Relaxed) as _) };
     }
 
     /// The window in front goes away. The one before it should get what's typed next.

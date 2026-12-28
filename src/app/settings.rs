@@ -298,6 +298,7 @@ impl App {
                 }
                 if yes {
                     self.prefs.reset();
+                    self.updates.turn(false);
                     platform::listen_for(self.prefs.keys.codes());
                     self.finder.forget();
                     self.picked = Junk::ALL.into_iter().filter(|junk| self.prefs.picks(*junk)).collect();

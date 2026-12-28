@@ -139,6 +139,28 @@ fn pictures() {
     };
     std::thread::scope(|s| {
         s.spawn(|| {
+            use renew::Stage;
+            let mut screen = popup(false);
+            for (name, stage) in [("found", Stage::Found), ("getting", Stage::Getting(62)), ("trouble", Stage::Trouble("No internet".into())), ("done", Stage::Done)] {
+                super::tests::found(&screen, stage);
+                for page in [Page::Main, Page::News] {
+                    screen.app.page = page;
+                    screen.wait(0.5);
+                    save(&format!("update {name} {page:?}"), &screen);
+                }
+            }
+            super::tests::found(&screen, Stage::Quiet);
+            screen.app.page = Page::Main;
+            screen.wait(0.5);
+            save("update later", &screen);
+            screen.open(true);
+            save("update menu", &screen);
+            let mut screen = window(Section::About);
+            super::tests::found(&screen, Stage::Found);
+            screen.wait(0.5);
+            save("update about", &screen);
+        });
+        s.spawn(|| {
             let mut screen = popup(false);
             screen.keys();
             save("h1 find", &screen);

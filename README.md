@@ -1,7 +1,7 @@
 <p align="center"><img src="docs/banner.webp" alt="Tidy: what fills your drives and what slows startup"></p>
 
 <p align="center"><a href="https://github.com/matisseduffield/tidy/releases/latest/download/Tidy.exe"><img src="docs/download.webp" width="260" alt="Download for Windows"></a><br>
-<sub>One small program. No installer, no account, nothing online.</sub></p>
+<sub>One small program. No installer, no account. Online only to look for new versions, if you switch that on.</sub></p>
 
 - **See what's big** on a map of each drive.
 - **Clean up** what can go. It always asks first, and personal files go to the Recycle Bin.

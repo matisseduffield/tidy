@@ -6,6 +6,7 @@ description = "What the small taskbar apps share: the icon, the popup, how thing
 license = "MIT"
 
 [dependencies]
+renew = { path = "../renew" }
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "glow"] }
 raw-window-handle = "0.6"
 zeroize = "1.9"

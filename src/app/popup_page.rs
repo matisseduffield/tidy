@@ -11,6 +11,7 @@ const LINE: f32 = 42.0;
 
 #[derive(Clone, Copy)]
 enum Choice {
+    Update,
     Again,
     Window,
     Settings,
@@ -38,7 +39,11 @@ pub(super) fn drive_colour(at: usize, space: &Space) -> Color32 {
 impl App {
     pub(super) fn whole(&self) -> Vec2 {
         let inside = match self.page {
-            Page::Menu => CHOICES.iter().map(|choice| if choice.is_some() { OPTION } else { BREAK }).sum(),
+            Page::Menu => {
+                let offer = if notice::offer(&self.updates).is_some() { OPTION } else { 0.0 };
+                offer + CHOICES.iter().map(|choice| if choice.is_some() { OPTION } else { BREAK }).sum::<f32>()
+            }
+            Page::News => notice::PAGE - 2.0 * MARGIN,
             Page::Main => {
                 let many = self.spaces.len().clamp(1, 6);
                 many.div_ceil(across(many)) as f32 * (RINGS + GAP) + 2.0 * ROW + GAP
@@ -164,7 +169,8 @@ impl App {
 
     pub(super) fn menu(&mut self, ui: &mut egui::Ui, sheet: Rect) {
         let mut top = sheet.top() + MARGIN;
-        for choice in CHOICES {
+        let offer = notice::offer(&self.updates);
+        for choice in offer.is_some().then_some(Some(Choice::Update)).into_iter().chain(CHOICES) {
             let Some(choice) = choice else {
                 let y = motion::near(ui.ctx(), top + BREAK / 2.0) + 0.5 / ui.ctx().pixels_per_point();
                 ui.painter().hline(sheet.left() + 18.0..=sheet.right() - 18.0, y, Stroke::new(1.0, white(20)));
@@ -174,6 +180,7 @@ impl App {
             let rect = Rect::from_min_size(pos2(sheet.left() + MARGIN, top), vec2(WIDTH - 2.0 * MARGIN, OPTION));
             top += OPTION;
             let (icon, colour, words, on) = match choice {
+                Choice::Update => (Icon::Get, BLUE, offer.as_deref().unwrap_or_default(), None),
                 Choice::Again => (Icon::Again, LEAF, "Look again", None),
                 Choice::Window => (Icon::Drive, VIOLET, "Open Tidy", None),
                 Choice::Settings => (Icon::Sliders, GREY, "Settings", None),
@@ -192,6 +199,10 @@ impl App {
                 continue;
             }
             match choice {
+                Choice::Update => {
+                    self.updates.get();
+                    self.page = Page::News;
+                }
                 Choice::Again => {
                     self.looks.clear();
                     self.refresh(true);

@@ -4,6 +4,7 @@
 pub mod careful;
 pub mod look;
 pub mod motion;
+pub mod notice;
 pub mod paint;
 pub mod sound;
 #[cfg(windows)]
