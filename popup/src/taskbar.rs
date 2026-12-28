@@ -305,6 +305,10 @@ fn words(name: &str) -> (String, String) {
     (format!("{name} is under the ^ arrow"), "Drag its icon onto the taskbar to keep it in sight.".into())
 }
 
+/// Held by a test that shows a window. Another one that looks for windows in the same program would see it.
+#[cfg(test)]
+pub static SHOWING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,6 +433,7 @@ mod tests {
 
     #[test]
     fn the_tip_only_waits_for_what_is_in_sight() {
+        let _alone = SHOWING.lock();
         let rect = |left, top, wide, high| RECT { left, top, right: left + wide, bottom: top + high };
         assert!(counts(&rect(2220, 1040, 360, 372)) && counts(&rect(-1800, 200, 860, 580)));
         assert!(!counts(&rect(-10_000, -10_000, 360, 372)) && !counts(&rect(0, 0, 0, 0)));

@@ -1094,6 +1094,7 @@ mod tests {
 
     #[test]
     fn a_minimised_window_is_there_again_when_the_app_hears_it_should_close() {
+        let _alone = crate::taskbar::SHOWING.lock();
         static MINIMISED: AtomicIsize = AtomicIsize::new(-1);
         unsafe extern "system" fn app(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             if message == WM_CLOSE {
