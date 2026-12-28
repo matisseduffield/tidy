@@ -277,3 +277,85 @@ fn the_same_name_twice_is_told_apart() {
     startup::tell_apart(&mut all);
     assert_eq!(all.map(|start| start.name), ["Sam CloudDrive", "Cloud Drive Setup", "Chat", "Chat (Store)", "Kart Club"]);
 }
+
+#[test]
+fn a_game_that_steam_has_is_never_left_over() {
+    let made = Made::new("not-left");
+    let list = |app: u32, folder: &str| fs::write(made.0.join(format!("steamapps/appmanifest_{app}.acf")), format!("\"AppState\"\n{{\n\"appid\" \"{app}\"\n\"name\" \"Game {app}\"\n\"installdir\" \"{folder}\"\n}}")).unwrap();
+    for folder in ["Orbiter/Base", "Ridgeline", "Steam Controller Configs/7", "steamworks shared", "Gone"] { made.file(&format!("steamapps/common/{folder}/x.bin"), 2000); }
+    list(102, "Orbiter\\\\Base");
+    list(103, "ridgeline/");
+    assert_eq!(tidy::steam::leftovers(&made.0), [made.0.join("steamapps/common/Gone")]);
+    // One without its folder could be about any of them.
+    list(104, "");
+    assert!(tidy::steam::leftovers(&made.0).is_empty());
+}
+
+#[test]
+fn one_broken_list_does_not_hide_the_other_games() {
+    let made = Made::new("broken-list");
+    fs::create_dir_all(made.0.join("steamapps")).unwrap();
+    fs::write(made.0.join("steamapps/appmanifest_1.acf"), [0; 200]).unwrap();
+    fs::write(made.0.join("steamapps/appmanifest_2.acf"), r#""AppState" { "appid" "2" "name" "Orbiter" "installdir" "Orbiter" }"#).unwrap();
+    assert_eq!(tidy::steam::games(&made.0).iter().map(|game| game.app).collect::<Vec<_>>(), [2]);
+}
+
+#[test]
+fn what_changed_since_it_was_agreed_to_stays() {
+    let made = Made::new("still");
+    let zip = made.file("one.zip", 100);
+    made.file("one/a.txt", 1);
+    let (old, other) = (made.file("old.iso", 70), made.file("other.iso", 70));
+    let look = || { let (old, zips) = clean::downloads(&made.0, later(200), Rules::default()); [[old], [zips]] };
+    let agreed = look();
+    let still = || { let now = look(); [0, 1].map(|kind| clean::still(&agreed[kind], &now[kind])) };
+    assert_eq!(still(), [vec![(old.clone(), 70), (other.clone(), 70)], vec![(zip, 100)]]);
+    // The folder that made the zip one too many is gone, and one of the old ones was written to.
+    fs::remove_dir_all(made.0.join("one")).unwrap();
+    fs::write(&old, "used again").unwrap();
+    assert_eq!(still(), [vec![(other, 70)], vec![]]);
+}
+
+#[test]
+fn names_that_windows_takes_for_others_are_left_alone() {
+    for (path, meant) in [("C:/x/report.txt", true), ("C:/x/report", true), ("C:/x/report.", false), ("C:/x/report ", false), ("C:/x./report", false), ("C:/x/../report", false)] { assert_eq!(clean::is_meant(Path::new(path)), meant, "{path}") }
+}
+
+#[test]
+fn copies_that_share_their_files_are_counted_once() {
+    let made = Made::new("shared");
+    let first = made.file("Tidy Backup/Pictures/2026-12-01 10.00.00/Pictures/cat.jpg", 70 << 20);
+    let own = made.file("Other/cat.jpg", 5 << 20);
+    fs::create_dir_all(made.0.join("Tidy Backup/Pictures/2026-12-02 10.00.00/Pictures")).unwrap();
+    fs::hard_link(&first, made.0.join("Tidy Backup/Pictures/2026-12-02 10.00.00/Pictures/cat.jpg")).unwrap();
+    made.file("Tidy Backup/Pictures/2026-12-02 10.00.00/Pictures/dog.jpg", 9 << 20);
+    for helpers in [1, 8] { assert_eq!(scan::drive(&made.0, helpers, &Progress::default()).unwrap().folders[0].total() >> 20, 84) }
+    assert!(own.exists());
+}
+
+#[test]
+fn a_broken_file_with_settings_is_not_lost() {
+    use tidy::prefs::Prefs;
+    let made = Made::new("broken-prefs");
+    let at = made.0.join("settings.json");
+    fs::write(&at, r#"{"rest_days":30,"speed":"Warp"}"#).unwrap();
+    let prefs = Prefs::load(&at);
+    prefs.save(&at).unwrap();
+    assert!(fs::read_to_string(made.0.join("settings.json.broken")).unwrap().contains("Warp"));
+    // Nothing there yet is no reason for one.
+    assert!(Prefs::load(&made.0.join("none.json")) == Prefs::default() && !made.0.join("none.json.broken").exists());
+}
+
+/// A virus scanner has it open just as the PC starts. The next save would then write what it came with over everything.
+#[cfg(windows)]
+#[test]
+fn settings_that_are_in_use_for_a_moment_are_waited_for() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let made = Made::new("busy-prefs");
+    let at = made.0.join("settings.json");
+    fs::write(&at, r#"{"rest_days":30}"#).unwrap();
+    let held = fs::File::options().read(true).share_mode(0).open(&at).unwrap();
+    let scanner = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(80)); drop(held) });
+    assert_eq!(tidy::prefs::Prefs::load(&at).rest_days, 30);
+    scanner.join().unwrap();
+}

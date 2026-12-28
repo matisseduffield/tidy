@@ -16,6 +16,18 @@ pub fn patiently<T>(mut action: impl FnMut() -> io::Result<T>) -> io::Result<T> 
     action()
 }
 
+/// What was written there. None if there's nothing, or nothing that makes sense: that's then put beside it, as the next save takes its place.
+pub fn load<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let bytes = patiently(|| fs::read(path)).ok()?;
+    let read = serde_json::from_slice(&bytes).ok();
+    if read.is_none() && let Some(name) = path.file_name() {
+        let mut name = name.to_owned();
+        name.push(".broken");
+        let _ = fs::write(path.with_file_name(name), &bytes);
+    }
+    read
+}
+
 /// Writes beside the target, flushes, checks, then swaps it in: a crash leaves the old file or the new one, never half of one.
 pub fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let failed = |e: io::Error| format!("Couldn’t save: {e}");

@@ -59,7 +59,7 @@ enum News {
     Starts(Vec<Start>),
     Looked(char, Option<Box<Look>>),
     Cleared(Result<u64, String>),
-    Removed(Taken, Result<(), String>),
+    Removed(PathBuf, Taken, Result<(), String>),
     Weighed(HashMap<String, Weight>),
     Checked(settings::Found),
     /// The names of everything that can be found, and when each game was last played. None if it was stopped.
@@ -70,7 +70,8 @@ enum News {
     /// A folder that someone picked, and its size.
     Picked(Option<(PathBuf, u64)>),
     Copying(String),
-    Copied(String, Result<tidy::backup::Done, tidy::backup::Trouble>),
+    /// Also to which drive.
+    Copied(String, char, Result<tidy::backup::Done, tidy::backup::Trouble>),
     CopiedAll(bool),
     Copies(String, Vec<tidy::backup::Copy>),
     WentBack(Result<(), String>),
@@ -281,6 +282,10 @@ impl App {
     /// Brings the numbers of the popup up to date, unless that was done just now.
     fn refresh(&mut self, sure: bool) {
         self.spaces = self.machine.drives(self.prefs.usb);
+        if self.asked > 0 && sure {
+            // What's on its way may be from before whatever changed. It's asked again once it's here.
+            self.fresh = None;
+        }
         if self.asked > 0 || !sure && self.fresh.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
             return;
         }
@@ -340,7 +345,11 @@ impl App {
         while let Ok(news) = self.news.try_recv() {
             match news {
                 News::Heaps(heaps) => {
-                    (self.heaps, self.known.0, self.asked) = (heaps, true, self.asked.saturating_sub(1));
+                    self.asked = self.asked.saturating_sub(1);
+                    // Without this it's asked again anyway, as these are for other rules or from before something went.
+                    if self.fresh.is_some() {
+                        (self.heaps, self.known.0) = (heaps, true);
+                    }
                     self.ask_again();
                 }
                 News::Starts(starts) => {
@@ -380,7 +389,12 @@ impl App {
                     }
                     self.refresh(true);
                 }
-                News::Removed(taken, Ok(())) => {
+                News::Removed(path, taken, Ok(())) => {
+                    // The drive may have been gone through again since, and then that place is another folder's.
+                    let same = |look: &mut Look| taken.at < look.drive.folders.len() && taken.file.iter().fold(look.drive.path(taken.at), |at, file| at.join(file)) == path;
+                    if self.looks.get_mut(&taken.letter).is_some_and(|look| !same(look)) {
+                        self.looks.remove(&taken.letter);
+                    }
                     if let Some(look) = self.looks.get_mut(&taken.letter) {
                         look.drive.take(taken.at, taken.file.as_deref());
                         look.games.retain(|game| look.drive.folders[game.at].total() > 0);
@@ -392,7 +406,7 @@ impl App {
                     self.sound(Sound::Done);
                     self.refresh(true);
                 }
-                News::Removed(_, Err(why)) => self.say_bad(why),
+                News::Removed(_, _, Err(why)) => self.say_bad(why),
                 News::Weighed(weights) => {
                     self.prefs.weights.extend(weights);
                     self.keep_prefs();
@@ -407,19 +421,21 @@ impl App {
                     self.logos.insert(id, texture);
                 }
                 News::Opened(id, end) => self.opened_hit(id, end),
-                News::Offers(mut offers) => {
-                    offers.retain(|offer| !self.keeping.kept.has(offer));
-                    self.keeping.offers = Some(offers);
-                }
+                News::Offers(offers) => self.offered(offers),
                 News::Picked(picked) => self.picked_folder(picked),
                 News::Copying(name) => {
                     if let Some(copying) = &mut self.keeping.copying {
                         copying.0 = name;
                     }
                 }
-                News::Copied(folder, end) => self.copied(&folder, end),
+                // What went to a drive that isn't the one any more says nothing about this one.
+                News::Copied(folder, to, end) => {
+                    if self.copies_drive() == Some(to) {
+                        self.copied(&folder, end);
+                    }
+                }
                 News::CopiedAll(sure) => self.copied_all(sure),
-                News::Copies(folder, copies) => self.keeping.copies = Some((folder, copies)),
+                News::Copies(folder, copies) => self.seen_copies(folder, copies),
                 News::WentBack(end) => self.went_back(end),
                 News::Checked(found) => {
                     for (title, words) in self.judge(found) {
@@ -599,7 +615,7 @@ impl App {
                 Page::Find => self.find(ui, sheet),
             }
             *ui = whole;
-            self.draw_toast(ui, sheet);
+            self.draw_toast(ui, sheet, false);
         });
         if self.panel.is_some() {
             // It becomes another window from the next frame on.
@@ -616,7 +632,8 @@ impl App {
         }
     }
 
-    fn draw_toast(&mut self, ui: &egui::Ui, area: Rect) {
+    /// At the bottom of the popup, and beside the title of the big window: the tiles there reach down to its edge.
+    fn draw_toast(&mut self, ui: &egui::Ui, area: Rect, up: bool) {
         let Some(toast) = &self.toast else { return };
         let long = if toast.bad { 5.0 } else { 2.2 };
         let gone = toast.since.elapsed().as_secs_f32();
@@ -629,11 +646,13 @@ impl App {
         let mut painter = ui.painter().clone();
         painter.multiply_opacity(there);
         let ink = if toast.bad { WARM } else { TEXT };
-        let mut job = egui::text::LayoutJob::simple(toast.words.clone(), bold(13.0), ink, area.width() - 56.0);
+        let mut job = egui::text::LayoutJob::simple(toast.words.clone(), bold(13.0), ink, if up { 340.0 } else { area.width() - 56.0 });
         job.halign = egui::Align::Center;
         let galley = painter.layout_job(job);
         let size = galley.size() + vec2(30.0, 17.0);
-        let rect = Rect::from_center_size(pos2(area.center().x, area.bottom() - 14.0 - size.y / 2.0 + 4.0 * (1.0 - there)), size);
+        let away = 4.0 * (1.0 - there);
+        let y = if up { area.top() + 33.0 - away } else { area.bottom() - 14.0 - size.y / 2.0 + away };
+        let rect = Rect::from_center_size(pos2(area.center().x, y), size);
         painter.add(look::SHADOW.as_shape(rect, round(12.0)));
         painter.rect(rect, round(12.0), RAISED, Stroke::new(1.0, white(26)), egui::StrokeKind::Inside);
         painter.galley(pos2(rect.center().x, rect.center().y - galley.size().y / 2.0), galley, ink);

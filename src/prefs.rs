@@ -116,7 +116,7 @@ impl Default for Prefs {
 
 impl Prefs {
     pub fn load(path: &Path) -> Self {
-        std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+        disk::load(path).unwrap_or_default()
     }
 
     /// Whatever the file says, a temporary file always gets its two days and a download its month.

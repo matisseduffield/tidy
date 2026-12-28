@@ -121,6 +121,24 @@ struct About {
     sizes: HashMap<String, u64>,
 }
 
+/// A source without its drive, or without whose folder it's in: after Windows was set up anew it's still the same one.
+fn plain(source: &Path) -> Vec<String> {
+    let parts: Vec<String> = source.to_string_lossy().to_lowercase().split(['/', '\\']).filter(|part| !part.is_empty()).map(str::to_owned).collect();
+    let above = if parts.get(1).is_some_and(|part| part == "users") { 3 } else { 1 };
+    parts.into_iter().skip(above).collect()
+}
+
+/// Whether a folder has copies of something else in it. New ones there would push those out.
+pub fn is_anothers(home: &Path, from: &[PathBuf]) -> bool {
+    let known = about(home).from;
+    !known.is_empty() && !known.iter().any(|(_, old)| from.iter().any(|new| plain(old) == plain(new)))
+}
+
+/// Where something really is, also if a link leads there or a part of it isn't there yet.
+fn really(path: &Path) -> PathBuf {
+    path.ancestors().find_map(|up| Some(up.canonicalize().ok()?.join(path.strip_prefix(up).ok()?))).unwrap_or_else(|| path.to_owned())
+}
+
 fn about(home: &Path) -> About {
     fs::read(home.join("about.json")).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
 }
@@ -153,19 +171,45 @@ pub fn too_many(all: &[i64], now: i64, days: u32) -> Vec<i64> {
     }).map(|(_, copy)| *copy).collect()
 }
 
+/// Takes away the copies that `too_many` says can go, and gives back which. One that's half gone never passes for a whole one.
+fn thin(home: &Path, now: i64, days: u32) -> Vec<String> {
+    let all: Vec<i64> = copies(home).iter().map(|copy| copy.at).collect();
+    too_many(&all, now, days).into_iter().map(stamp).filter(|name| {
+        let going = home.join(format!("{name}{HALF}"));
+        fs::rename(home.join(name), &going).map(|()| { let _ = fs::remove_dir_all(&going); }).is_ok()
+    }).collect()
+}
+
+/// The same when there's no room for a new copy, as old ones otherwise only go along with one. False if there was nothing to take away.
+pub fn make_room(home: &Path, now: i64, days: u32) -> bool {
+    clear_halves(home);
+    !thin(home, now, days).is_empty()
+}
+
+/// What a crash or a shutdown left half done.
+fn clear_halves(home: &Path) {
+    for entry in fs::read_dir(home).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.strip_suffix(HALF).is_some_and(|name| read_stamp(name).is_some()) && entry.file_type().is_ok_and(|kind| kind.is_dir()) { let _ = fs::remove_dir_all(entry.path()); }
+    }
+}
+
 struct Found { below: PathBuf, size: u64, changed: SystemTime }
 
-/// Every file below a folder. Links are left out, and so is what's only online and what can be made again.
-fn walk(root: &Path, missed: &mut u32, stop: &Progress) -> Vec<Found> {
+/// Every file below a folder. Links are left out, and so is what's only online and what can be made again. `shut` gets the folders that
+/// Windows didn't show, or not all of.
+fn walk(root: &Path, shut: &mut Vec<PathBuf>, stop: &Progress) -> Vec<Found> {
     let mut all = vec![];
     let mut left = vec![PathBuf::new()];
     while let Some(below) = left.pop() {
         if stop.stop.load(Relaxed) { break }
-        let Ok(inside) = fs::read_dir(root.join(&below)) else { *missed += 1; continue };
-        let inside: Vec<_> = inside.flatten().collect();
+        let Ok(all_inside) = fs::read_dir(root.join(&below)) else { shut.push(below); continue };
+        let mut whole = true;
+        let inside: Vec<_> = all_inside.filter_map(|entry| { whole &= entry.is_ok(); entry.ok() }).collect();
+        if !whole { shut.push(below.clone()) }
         if !below.as_os_str().is_empty() && inside.iter().any(|entry| entry.file_name() == "CACHEDIR.TAG") { continue }
         for entry in inside {
-            let Ok(about) = entry.metadata() else { *missed += 1; continue };
+            let Ok(about) = entry.metadata() else { shut.push(below.clone()); continue };
             if crate::scan::elsewhere(&about) { continue }
             let below = below.join(entry.file_name());
             if about.is_dir() { if entry.file_name() != "node_modules" { left.push(below) } }
@@ -177,7 +221,7 @@ fn walk(root: &Path, missed: &mut u32, stop: &Progress) -> Vec<Found> {
 }
 
 /// How much is in there.
-pub fn size(root: &Path) -> u64 { walk(root, &mut 0, &Progress::default()).iter().map(|file| file.size).sum() }
+pub fn size(root: &Path) -> u64 { walk(root, &mut vec![], &Progress::default()).iter().map(|file| file.size).sum() }
 
 /// Some drives only remember times to two seconds.
 fn same_time(a: SystemTime, b: SystemTime) -> bool {
@@ -191,7 +235,9 @@ fn is_copy_of(copy: &Path, file: &Found) -> bool {
 /// Copies one file, and makes sure that all of it arrived and that it didn't change on the way.
 fn copy_file(from: &Path, to: &Path) -> io::Result<u64> {
     let before = fs::metadata(from)?;
-    let done = fs::copy(from, to).and_then(|written| {
+    let done = fs::copy(from, to).and_then(|_| {
+        // The file itself knows best how much of it there is.
+        let written = fs::metadata(to)?.len();
         let after = fs::metadata(from)?;
         if written != before.len() || after.len() != before.len() || after.modified()? != before.modified()? {
             return Err(io::Error::other("it changed while it was copied"));
@@ -203,7 +249,10 @@ fn copy_file(from: &Path, to: &Path) -> io::Result<u64> {
             free.set_readonly(false);
             fs::set_permissions(to, free)?;
         }
-        fs::File::options().write(true).open(to)?.set_modified(before.modified()?)?;
+        let made = fs::File::options().write(true).open(to)?;
+        made.set_modified(before.modified()?)?;
+        // Later on only its size and time are looked at. So when the power goes, what's in it has to be there too.
+        made.sync_all()?;
         Ok(written)
     });
     if done.is_err() { let _ = fs::remove_file(to); }
@@ -237,40 +286,44 @@ pub struct Done {
 /// copies are thinned out, see `too_many`.
 pub fn copy(from: &[PathBuf], home: &Path, now: i64, days: Option<u32>, free: Option<u64>, progress: &Progress) -> Result<Done, Trouble> {
     let failed = |why: io::Error| if is_full(&why) { Trouble::Full } else { Trouble::Failed(why.to_string()) };
-    if from.iter().any(|from| home.starts_with(from) || from.starts_with(home)) { return Err(Trouble::Same) }
+    let place_of_all = really(home);
+    if from.iter().map(|from| really(from)).any(|from| place_of_all.starts_with(&from) || from.starts_with(&place_of_all)) { return Err(Trouble::Same) }
     let before = copies(home);
     let last = before.first().map(|copy| copy.path.clone());
     let mut missed = 0;
     let mut sources = vec![];
     let mut any = false;
     for (label, path) in labels(from) {
-        let files = if path.is_dir() { walk(&path, &mut missed, progress) } else { vec![] };
+        let mut shut = vec![];
+        let mut files = if path.is_dir() { walk(&path, &mut shut, progress) } else { vec![] };
+        missed += shut.len() as u32;
+        // What nobody could look into just now is still in the last copy, and stays in the next.
+        if !shut.is_empty() && let Some(last) = &last {
+            let seen: HashSet<PathBuf> = files.iter().map(|file| file.below.clone()).collect();
+            files.extend(walk(&last.join(&label), &mut vec![], progress).into_iter().filter(|file| !seen.contains(&file.below) && shut.iter().any(|at| file.below.starts_with(at))));
+        }
         any |= !files.is_empty();
         // What's gone from one of its places is still in the last copy, and stays in the next.
         let kept = last.as_ref().map(|last| last.join(&label)).filter(|kept| files.is_empty() && kept.is_dir());
         match kept {
-            Some(kept) => sources.push((label, walk(&kept, &mut 0, progress), kept)),
+            Some(kept) => sources.push((label, walk(&kept, &mut vec![], progress), kept)),
             None => sources.push((label, files, path)),
         }
     }
     if progress.stop.load(Relaxed) { return Err(Trouble::Failed("Stopped".into())) }
-    if !any { return Err(Trouble::Gone) }
+    if !any { return Err(if missed > 0 { Trouble::Missed(missed) } else { Trouble::Gone }) }
     let place = |copy: &Path, label: &str, file: &Found| copy.join(label).join(&file.below);
     let is_new = |label: &str, file: &Found| !last.as_ref().is_some_and(|last| is_copy_of(&place(last, label, file), file));
     let new: u64 = sources.iter().flat_map(|(label, files, _)| files.iter().filter(|file| is_new(label, file))).map(|file| file.size).sum();
     let size = sources.iter().flat_map(|(_, files, _)| files).map(|file| file.size).sum();
     let many: usize = sources.iter().map(|(_, files, _)| files.len()).sum();
     let changed = sources.iter().any(|(label, files, _)| files.iter().any(|file| is_new(label, file)));
-    let same_many = last.as_ref().is_some_and(|last| walk(last, &mut 0, progress).len() == many);
+    let same_many = last.as_ref().is_some_and(|last| walk(last, &mut vec![], progress).len() == many);
     if !changed && same_many { return Ok(Done { new: false, missed, size, copies: before.len() }) }
     if free.is_some_and(|free| free < new.saturating_add(SPARE)) { return Err(Trouble::Full) }
 
     fs::create_dir_all(home).map_err(failed)?;
-    // What a crash or a shutdown left half done.
-    for entry in fs::read_dir(home).into_iter().flatten().flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.strip_suffix(HALF).is_some_and(|name| read_stamp(name).is_some()) && entry.file_type().is_ok_and(|kind| kind.is_dir()) { let _ = fs::remove_dir_all(entry.path()); }
-    }
+    clear_halves(home);
     // When the clocks go back, this one still has to come after the last one.
     let at = now.max(before.first().map_or(i64::MIN, |last| last.at + 1));
     let name = stamp(at);
@@ -319,12 +372,7 @@ pub fn copy(from: &[PathBuf], home: &Path, now: i64, days: Option<u32>, free: Op
     let mut notes = about(home);
     notes.from = labels(from);
     notes.sizes.insert(name, size);
-    let all: Vec<i64> = copies(home).iter().map(|copy| copy.at).collect();
-    let old = days.map(|days| too_many(&all, at, days)).unwrap_or_default();
-    for at in &old {
-        let name = stamp(*at);
-        if fs::remove_dir_all(home.join(&name)).is_ok() { notes.sizes.remove(&name); }
-    }
+    for gone in days.map(|days| thin(home, at, days)).unwrap_or_default() { notes.sizes.remove(&gone); }
     let _ = serde_json::to_vec_pretty(&notes).map(|bytes| crate::disk::write(&home.join("about.json"), &bytes));
     Ok(Done { new: true, missed, size, copies: copies(home).len() })
 }
@@ -333,12 +381,23 @@ pub fn copy(from: &[PathBuf], home: &Path, now: i64, days: Option<u32>, free: Op
 /// A copy of how it is now has to be made before this.
 pub fn restore(copy: &Path, from: &[PathBuf], mut away: Option<&mut dyn FnMut(&Path) -> Result<(), String>>) -> Result<u32, String> {
     let mut back = 0;
+    // How it is now was only copied as far as it's on this PC. So nothing's written over what's only online, and that's known before
+    // anything changes.
+    for (label, target) in labels(from) {
+        for file in walk(&copy.join(&label), &mut vec![], &Progress::default()) {
+            let to = target.join(&file.below);
+            let online = fs::symlink_metadata(&to).is_ok_and(|about| !about.file_type().is_symlink() && crate::scan::elsewhere(&about));
+            if online && !is_copy_of(&to, &file) { return Err(format!("{} is only online", file.below.file_name().unwrap_or_default().to_string_lossy())) }
+        }
+    }
+    // Windows doesn't tell big letters in a name from small ones, and a game may write them another way now.
+    let same_name = |path: &Path| path.to_string_lossy().to_lowercase();
     for (label, target) in labels(from) {
         let root = copy.join(&label);
         if !root.is_dir() { continue }
-        let mut missed = 0;
-        let files = walk(&root, &mut missed, &Progress::default());
-        if missed > 0 { return Err("That copy can’t be read".into()) }
+        let mut shut = vec![];
+        let files = walk(&root, &mut shut, &Progress::default());
+        if !shut.is_empty() { return Err("That copy can’t be read".into()) }
         if files.is_empty() { continue }
         for file in &files {
             let to = target.join(&file.below);
@@ -361,9 +420,9 @@ pub fn restore(copy: &Path, from: &[PathBuf], mut away: Option<&mut dyn FnMut(&P
             back += 1;
         }
         if let Some(away) = &mut away {
-            let then: HashSet<&Path> = files.iter().map(|file| file.below.as_path()).collect();
-            for file in walk(&target, &mut 0, &Progress::default()) {
-                if !then.contains(file.below.as_path()) { away(&target.join(&file.below))?; back += 1 }
+            let then: HashSet<String> = files.iter().map(|file| same_name(&file.below)).collect();
+            for file in walk(&target, &mut vec![], &Progress::default()) {
+                if !then.contains(&same_name(&file.below)) { away(&target.join(&file.below))?; back += 1 }
             }
         }
     }
@@ -375,14 +434,17 @@ pub fn restore(copy: &Path, from: &[PathBuf], mut away: Option<&mut dyn FnMut(&P
 pub struct Kept { pub items: Vec<Item> }
 
 impl Kept {
-    pub fn load(path: &Path) -> Option<Self> { fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()) }
+    pub fn load(path: &Path) -> Option<Self> { crate::disk::load(path) }
 
     pub fn save(&self, path: &Path) -> Result<(), String> { crate::disk::write(path, &serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?) }
 
-    pub fn add(&mut self, offer: &Offer) {
+    pub fn add(&mut self, offer: &Offer) { self.add_beside(offer, |_| false) }
+
+    /// The same, but not into a folder that's `taken` by the copies of something that isn't kept safe any more.
+    pub fn add_beside(&mut self, offer: &Offer, taken: impl Fn(&str) -> bool) {
         if self.has(offer) { return }
         let name = folder_name(&offer.name);
-        let folder = (1..).map(|n| if n == 1 { name.clone() } else { format!("{name} {n}") }).find(|own| !self.items.iter().any(|item| item.folder.eq_ignore_ascii_case(own))).expect("there's always another number");
+        let folder = (1..).map(|n| if n == 1 { name.clone() } else { format!("{name} {n}") }).find(|own| !self.items.iter().any(|item| item.folder.eq_ignore_ascii_case(own)) && !taken(own)).expect("there's always another number");
         self.items.push(Item { name: offer.name.clone(), app: offer.app, game: offer.game, from: offer.from.clone(), folder, sure: 0, trouble: None, copies: 0, size: offer.size });
     }
 

@@ -10,7 +10,7 @@ What fills the drives, what can go, and what slows startup. Windows, Rust, efram
 
 `src/find.rs` holds every name that can be found and picks the best for what's typed; nothing goes online. `src/app/find_page.rs` is its popup. The keys are asked for with `platform::listen_for`.
 
-`src/backup.rs` copies, thins out and puts back; `src/saves.rs` knows where games keep their saves. Each copy is an ordinary folder, `<drive>:\Tidy Backup\<name>\<date and time>`, in which files that didn't change are hard links to the copy before. So deleting one copy never harms another, and they can be read without Tidy. What's kept safe is in `backup.json` beside the settings. Nothing is copied until something is picked. Putting something back copies how it is now first.
+`src/backup.rs` copies, thins out and puts back; `src/saves.rs` knows where games keep their saves. Each copy is an ordinary folder, `<drive>:\Tidy Backup\<name>\<date and time>`, in which files that didn't change are hard links to the copy before. So deleting one copy never harms another, and they can be read without Tidy. What's kept safe is in `backup.json` beside the settings. If one of these files can't be read, it's put beside itself as `….broken` before anything new is written. Nothing is copied until something is picked. Putting something back copies how it is now first.
 
 ## Trying it safely
 - `TIDY_MADE_UP=1` starts it on a PC that isn't there.

@@ -161,7 +161,7 @@ impl App {
         if icon_button(ui, close, 30.0, Icon::Cross, "Close").clicked() || ctx.input(|i| i.key_pressed(Key::Escape)) && !self.step_back() {
             self.close();
         }
-        self.draw_toast(ui, all);
+        self.draw_toast(ui, room, true);
     }
 
     /// Escape takes back what was asked or gone into first. False if there was nothing.
@@ -384,7 +384,7 @@ impl App {
                 panel.sure = false;
                 self.aside(move |machine| {
                     let end = machine.recycle(&path);
-                    News::Removed(taken, end)
+                    News::Removed(path, taken, end)
                 });
             }
         }
@@ -673,6 +673,10 @@ impl App {
                     // It stays where it is in the list, so nothing jumps away from under the mouse.
                     Ok(()) => {
                         self.starts.iter_mut().filter(|other| other.id() == start.id()).for_each(|other| other.on = !start.on);
+                        if self.asked > 0 {
+                            // What's on its way may still be from before.
+                            self.fresh = None;
+                        }
                         self.sound(Sound::Tick);
                     }
                     Err(why) => self.say_bad(why),

@@ -320,6 +320,11 @@ impl App {
             self.watch();
             let counts = |prefs: &Prefs| (prefs.usb, prefs.rest_days, prefs.old_days);
             if counts(&self.prefs) != counts(&before) {
+                if self.prefs.rules() != before.rules() {
+                    // Until it's known, nothing can be cleared that the new ones would leave alone.
+                    self.heaps.clear();
+                    self.known.0 = false;
+                }
                 self.recount();
             }
         }

@@ -127,10 +127,14 @@ impl App {
 
     /// Goes through all of them, or only one, on the side. `sure` if someone asked for it.
     pub(super) fn copy_all(&mut self, only: Option<&str>, sure: bool) {
+        self.copy_these(|item| only.is_none_or(|only| item.folder == only), sure);
+    }
+
+    fn copy_these(&mut self, which: impl Fn(&Item) -> bool, sure: bool) {
         if self.keeping.copying.is_some() || self.keeping.going_back {
             return;
         }
-        let items: Vec<Item> = self.keeping.kept.items.iter().filter(|item| only.is_none_or(|only| item.folder == only)).cloned().collect();
+        let items: Vec<Item> = self.keeping.kept.items.iter().filter(|item| which(item)).cloned().collect();
         let Some(first) = items.first().map(|item| item.name.clone()) else { return };
         let Some(to) = self.copies_drive() else {
             if sure {
@@ -154,7 +158,7 @@ impl App {
                 let _ = tell.send(News::Copying(item.name.clone()));
                 ctx.request_repaint();
                 let end = machine.copy(&item, to, days, sure, &progress);
-                let _ = tell.send(News::Copied(item.folder, end));
+                let _ = tell.send(News::Copied(item.folder, to, end));
                 ctx.request_repaint();
             }
             News::CopiedAll(sure)
@@ -174,11 +178,18 @@ impl App {
     }
 
     pub(super) fn copied_all(&mut self, sure: bool) {
-        self.keeping.copying = None;
+        let stopped = self.keeping.copying.take().is_some_and(|(_, progress)| progress.stop.load(Ordering::Relaxed));
         self.keep_kept();
+        if stopped {
+            // For another drive, which couldn't begin before this had ended.
+            if self.prefs.often != Often::ByHand {
+                self.copy_all(None, true);
+            }
+            return;
+        }
         self.spaces = self.machine.drives(self.prefs.usb);
-        if let Some((folder, _)) = self.keeping.copies.take() {
-            self.see_copies(&folder);
+        if let Some((folder, _)) = &self.keeping.copies {
+            self.see_copies(&folder.clone());
         }
         let bad = self.keeping.kept.items.iter().any(|item| item.trouble.is_some());
         if sure && self.open {
@@ -226,11 +237,14 @@ impl App {
 
     /// If it's been long enough.
     pub(super) fn copy_if_due(&mut self) {
-        let long = if self.prefs.often == Often::Hourly { 50 * 60 } else { 23 * 3600 };
+        let hourly = self.prefs.often == Often::Hourly;
+        let long = if hourly { 50 * 60 } else { 23 * 3600 };
         let now = self.now();
-        if self.copies_by_itself() && self.keeping.kept.items.iter().any(|item| now.saturating_sub(item.sure) >= long) {
+        let due = |item: &Item| now.saturating_sub(item.sure) >= long;
+        if self.copies_by_itself() && self.keeping.kept.items.iter().any(due) {
             self.spaces = self.machine.drives(self.prefs.usb);
-            self.copy_all(None, false);
+            // One that can't be copied is tried again every hour, which is no reason to copy the others that often.
+            self.copy_these(|item| hourly || due(item), false);
         }
     }
 
@@ -242,6 +256,32 @@ impl App {
         });
     }
 
+    /// Only for the one that's open: someone may have gone on to another.
+    pub(super) fn seen_copies(&mut self, folder: String, copies: Vec<Copy>) {
+        let Some(panel) = self.panel.as_mut().filter(|panel| panel.view == View::One(folder.clone())) else { return };
+        // A new one comes on top, and the one that was chosen stays that.
+        if let Some(at) = self.keeping.copies.as_ref().and_then(|(_, before)| before.get(self.keeping.chosen)).map(|copy| copy.at) {
+            let place = copies.iter().position(|copy| copy.at == at);
+            panel.sure &= place.is_some();
+            self.keeping.chosen = place.unwrap_or(0);
+        }
+        self.keeping.copies = Some((folder, copies));
+    }
+
+    /// What was found, and below it the folders someone picked meanwhile.
+    pub(super) fn offered(&mut self, mut offers: Vec<Offer>) {
+        offers.retain(|offer| !self.keeping.kept.has(offer));
+        let before = self.keeping.offers.take().unwrap_or_default();
+        let place = |offers: &[Offer], one: &Offer| offers.iter().position(|offer| offer.from == one.from);
+        for own in &before {
+            if place(&offers, own).is_none() {
+                offers.push(own.clone());
+            }
+        }
+        self.keeping.picked = self.keeping.picked.iter().filter_map(|at| place(&offers, before.get(*at)?)).collect();
+        self.keeping.offers = Some(offers);
+    }
+
     pub(super) fn went_back(&mut self, end: Result<(), String>) {
         self.keeping.going_back = false;
         match end {
@@ -251,8 +291,8 @@ impl App {
             }
             Err(why) => self.say_bad(why),
         }
-        if let Some((folder, _)) = self.keeping.copies.take() {
-            self.see_copies(&folder);
+        if let Some((folder, _)) = &self.keeping.copies {
+            self.see_copies(&folder.clone());
         }
     }
 
@@ -467,7 +507,8 @@ impl App {
                 new.sort_unstable();
                 for at in new {
                     if let Some(offer) = offers.as_ref().and_then(|offers| offers.get(at)) {
-                        self.keeping.kept.add(offer);
+                        let taken = |folder: &str| to.is_some_and(|to| self.machine.has_anothers(folder, to, &offer.from));
+                        self.keeping.kept.add_beside(offer, taken);
                     }
                 }
                 self.keep_kept();
@@ -517,7 +558,8 @@ impl App {
         let copies = self.keeping.copies.as_ref().filter(|(folder, _)| *folder == item.folder).map(|(_, copies)| copies.clone());
         let all = copies.clone().unwrap_or_default();
         let Some(panel) = &self.panel else { return };
-        let (sure, stopping) = (panel.sure, panel.switching.is_some());
+        // While something's copied nothing can go back, also if it was asked about already.
+        let (sure, stopping) = (panel.sure && self.keeping.copying.is_none(), panel.switching.is_some());
 
         let top = Rect::from_min_size(pos2(room.left(), TOP), vec2(room.width(), 116.0));
         match item.app.and_then(|app| self.face(&Target::Game(app))) {

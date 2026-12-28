@@ -538,3 +538,155 @@ fn a_name_too_long_for_a_tile_keeps_its_last_words() {
     assert_eq!(kept("Call of Duty: Black Ops II - Multiplayer").as_deref(), Some("Multiplayer"));
     assert_eq!(kept("Onelongwordwithoutanybreaks"), None);
 }
+
+#[test]
+fn a_folder_that_went_while_the_drive_was_gone_through_again() {
+    let mut screen = window(Section::Drives);
+    let taken = |at: usize| Taken { letter: 'C', at, file: None };
+    // The places are other ones by now: this one has another folder, and that one isn't there at all.
+    for at in [1, 9999] {
+        let before = screen.app.looks[&'C'].drive.folders[0].total();
+        screen.app.tell.send(News::Removed("C:/Users/sam/Videos/Holidays".into(), taken(at), Ok(()))).unwrap();
+        screen.settle();
+        assert_eq!(screen.app.looks[&'C'].drive.folders[0].total(), before, "it's looked at again instead");
+    }
+}
+
+#[test]
+fn nothing_goes_by_rules_that_were_just_changed() {
+    let mut screen = window(Section::Settings);
+    screen.app.panel.as_mut().unwrap().scroll = 300.0;
+    screen.wait(0.6);
+    // Answers for the old rules are still on their way.
+    (screen.app.asked, screen.app.fresh) = (2, Some(Instant::now()));
+    let at = screen.place("1 week");
+    screen.point(at);
+    for pressed in [true, false] {
+        screen.frame(vec![E::PointerMoved(at), E::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() }]);
+    }
+    assert!(screen.app.prefs.rest_days == 7 && screen.app.picked_size() == 0);
+    let old = screen.pc.heaps(Default::default());
+    screen.app.tell.send(News::Heaps(old)).unwrap();
+    screen.frame(Vec::new());
+    assert_eq!(screen.app.picked_size(), 0, "these were counted by the old ones");
+    screen.app.tell.send(News::Starts(vec![])).unwrap();
+    screen.settle();
+    assert!(screen.app.picked_size() > 0 && !screen.app.starts.is_empty(), "and then it's asked again");
+}
+
+#[test]
+fn a_folder_picked_while_it_still_looks_for_saves_stays_picked() {
+    let mut screen = window(Section::Backup);
+    screen.press("Add");
+    let found = screen.app.keeping.offers.take().unwrap();
+    screen.app.picked_folder(Some(("C:/Users/sam/Projects".into(), 5)));
+    screen.app.offered(found.clone());
+    let names = |screen: &Screen| screen.app.keeping.picked.iter().map(|at| screen.app.keeping.offers.as_ref().unwrap()[*at].name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&screen), ["Projects"]);
+    screen.app.offered(found.clone());
+    assert_eq!((names(&screen), screen.app.keeping.offers.as_ref().unwrap().len()), (vec!["Projects".to_owned()], found.len() + 1));
+}
+
+#[test]
+fn the_version_that_was_chosen_stays_chosen() {
+    let mut screen = window(Section::Backup);
+    screen.press("Ridgeline");
+    let (folder, before) = screen.app.keeping.copies.clone().unwrap();
+    screen.app.keeping.chosen = 2;
+    let new = tidy::backup::Copy { at: before[0].at + 99, ..before[0].clone() };
+    screen.app.seen_copies(folder.clone(), [vec![new], before.clone()].concat());
+    assert_eq!(screen.app.keeping.copies.as_ref().unwrap().1[screen.app.keeping.chosen], before[2]);
+    // A late answer about another one doesn't leave this page looking for ever.
+    screen.app.seen_copies("Orbiter".into(), vec![]);
+    assert_eq!(screen.app.keeping.copies.as_ref().unwrap().0, folder);
+}
+
+#[test]
+fn nothing_goes_back_while_something_is_copied() {
+    let mut screen = window(Section::Backup);
+    screen.press("Ridgeline");
+    screen.press("Go back");
+    let yes = screen.place("Go back");
+    // The hour is over just now.
+    screen.app.keeping.copying = Some(("Orbiter".into(), Default::default()));
+    screen.click(yes);
+    assert!(screen.pc.went_back.lock().unwrap().is_empty());
+}
+
+#[test]
+fn another_drive_gets_its_copies_once_the_last_ones_have_stopped() {
+    let mut screen = popup();
+    let progress = Arc::new(Progress::default());
+    screen.app.keeping.copying = Some(("Ridgeline".into(), progress.clone()));
+    screen.app.move_copies(Some('E'));
+    assert!(progress.stop.load(Ordering::Relaxed));
+    let folder = screen.app.keeping.kept.items[0].folder.clone();
+    // This one was done already, but on the other drive.
+    let done = tidy::backup::Done { new: true, missed: 0, size: 1, copies: 1 };
+    screen.app.tell.send(News::Copied(folder, 'D', Ok(done))).unwrap();
+    screen.frame(Vec::new());
+    assert_eq!(screen.app.keeping.kept.items[0].sure, 0, "nothing's on the new one yet");
+    screen.app.tell.send(News::CopiedAll(true)).unwrap();
+    screen.settle();
+    assert!(screen.app.keeping.copying.is_none() && screen.app.keeping.kept.items.iter().all(|item| item.sure > 0));
+}
+
+#[test]
+fn one_that_cannot_be_copied_does_not_make_every_day_every_hour() {
+    let mut screen = popup();
+    screen.app.prefs.often = tidy::prefs::Often::Daily;
+    let hour_ago = screen.pc.now - 3600;
+    for item in &mut screen.app.keeping.kept.items { item.sure = hour_ago }
+    screen.app.keeping.kept.items[0].sure = 1000;
+    screen.app.copy_if_due();
+    screen.settle();
+    let sure: Vec<u64> = screen.app.keeping.kept.items.iter().map(|item| item.sure).collect();
+    assert_eq!(sure, [screen.pc.now, hour_ago, hour_ago, hour_ago, hour_ago]);
+}
+
+#[test]
+fn what_was_cleared_while_it_was_counted_is_counted_again() {
+    let mut screen = popup();
+    // An answer from before the clearing is still on its way.
+    let old = screen.pc.heaps(Default::default());
+    (screen.app.asked, screen.app.fresh) = (2, Some(Instant::now()));
+    for heap in &old { screen.pc.clear(heap).unwrap(); }
+    for news in [News::Cleared(Ok(1)), News::Heaps(old), News::Starts(vec![])] { screen.app.tell.send(news).unwrap(); }
+    screen.settle();
+    assert_eq!(screen.app.picked_size(), 0);
+}
+
+#[test]
+fn the_rings_fill_from_empty_each_time_it_opens() {
+    let mut s = popup();
+    let space = s.app.spaces[0].clone();
+    let part = space.used() as f32 / space.total as f32;
+    let full = |s: &Screen| motion::follow(&s.ctx, Id::unique(("ring", space.letter)).with("full"), part, 0.5);
+    assert_eq!(full(&s), part);
+    s.tell.send(Event::Closed).unwrap();
+    s.frame(Vec::new());
+    s.tell.send(Event::Opened { menu: false }).unwrap();
+    s.frame(Vec::new());
+    s.tell.send(Event::Shown).unwrap();
+    s.frame(Vec::new());
+    s.frame(Vec::new());
+    assert!(full(&s) < part * 0.5, "{} of {part}", full(&s));
+    s.wait(0.6);
+    assert_eq!(full(&s), part);
+}
+
+/// The tiles reach down to the bottom of the big window, so a message there would hide one of the sizes.
+#[test]
+fn a_message_covers_nothing_on_a_page() {
+    for section in [Section::Drives, Section::Clean, Section::Startup, Section::Backup, Section::Settings, Section::About] {
+        let mut s = window(section);
+        for words in ["Cleared 14.9 GB", "Some of it is in use, and that couldn’t be moved to the Recycle Bin just now"] {
+            s.app.say(words);
+            s.app.toast.as_mut().unwrap().since -= Duration::from_millis(500);
+            s.frame(Vec::new());
+            let own = s.texts.iter().find(|(t, _)| t == words).unwrap().1.expand2(vec2(15.0, 8.5));
+            let under: Vec<_> = s.texts.iter().filter(|(t, place)| t != words && place.intersects(own)).collect();
+            assert!(under.is_empty(), "{section:?}: {under:?}");
+        }
+    }
+}

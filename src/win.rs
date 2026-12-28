@@ -64,10 +64,13 @@ impl Drop for Com {
     fn drop(&mut self) { if self.0 { unsafe { CoUninitialize() } } }
 }
 
-fn open(what: &str, with: Option<&str>) -> bool {
-    let with = with.map(wide);
+fn open(what: &str, with: Option<&str>) -> bool { open_in(what, with, None) }
+
+/// A program or a script looks for what it needs in the folder it's started in.
+fn open_in(what: &str, with: Option<&str>, folder: Option<&Path>) -> bool {
+    let (with, folder) = (with.map(wide), folder.map(|folder| wide(&folder.to_string_lossy())));
     // More than 32 means that it worked.
-    unsafe { ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(what).as_ptr(), with.as_ref().map_or(null(), |w| w.as_ptr()), null(), SW_SHOWNORMAL) as usize > 32 }
+    unsafe { ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(what).as_ptr(), with.as_ref().map_or(null(), |w| w.as_ptr()), folder.as_ref().map_or(null(), |f| f.as_ptr()), SW_SHOWNORMAL) as usize > 32 }
 }
 
 fn steam_folder() -> Option<PathBuf> {
@@ -133,7 +136,7 @@ fn recycle_bin() -> u64 {
 
 /// Moves it to the Recycle Bin. If it doesn't fit there, Windows asks before deleting it for good.
 fn to_recycle_bin(path: &Path) -> Result<(), String> {
-    if !path.is_absolute() || path.parent().is_none() { return Err("That can’t be removed".into()) }
+    if !path.is_absolute() || path.parent().is_none() || !clean::is_meant(path) { return Err("That can’t be removed".into()) }
     let _com = Com::new();
     // Backslashes only, and two noughts at the end: it's a list.
     let from: Vec<u16> = path.as_os_str().encode_wide().map(|l| if l == u16::from(b'/') { u16::from(b'\\') } else { l }).chain([0, 0]).collect();
@@ -453,7 +456,7 @@ fn pick_folder() -> Option<PathBuf> {
 
 fn letter_of(path: &Path) -> Option<char> {
     let words = path.to_string_lossy();
-    let mut letters = words.chars();
+    let mut letters = words.trim_start_matches(r"\\?\").chars();
     let letter = letters.next().filter(char::is_ascii_alphabetic)?;
     (letters.next() == Some(':')).then(|| letter.to_ascii_uppercase())
 }
@@ -521,12 +524,19 @@ fn now() -> u64 {
 
 fn copy(pc: &Real, item: &Item, to: char, days: Option<u32>, sure: bool, progress: &Progress) -> Result<Done, Trouble> {
     let Some(space) = pc.drives(true).into_iter().find(|space| space.letter == to) else { return Err(Trouble::Away) };
-    if item.from.iter().any(|from| letter_of(from) == Some(to)) { return Err(Trouble::Same) }
+    // It may also only seem to be on another drive, by way of a link.
+    if item.from.iter().any(|from| letter_of(from) == Some(to) || from.canonicalize().is_ok_and(|real| letter_of(&real) == Some(to))) { return Err(Trouble::Same) }
     let home = pc.copies_folder(item, to);
     // Another drive may have got its letter. Someone who asks for it by hand knows which one is there.
     if !sure && item.copies > 0 && !home.parent().is_some_and(Path::is_dir) { return Err(Trouble::Away) }
     let now = now() / 10_000_000 - EPOCH;
-    backup::copy(&item.from, &home, now as i64 + pc.ahead(now), days, Some(space.free), progress)
+    let at = now as i64 + pc.ahead(now);
+    let end = backup::copy(&item.from, &home, at, days, Some(space.free), progress);
+    if end == Err(Trouble::Full) && days.is_some_and(|days| backup::make_room(&home, at, days)) {
+        let free = pc.drives(true).into_iter().find(|space| space.letter == to).map(|space| space.free);
+        return backup::copy(&item.from, &home, at, days, free, progress);
+    }
+    end
 }
 
 impl Machine for Real {
@@ -648,7 +658,9 @@ impl Machine for Real {
         let _com = Com::new();
         if target.path().is_some_and(|path| !path.exists()) { return Err("That’s not there any more".into()) }
         let done = match target {
-            Target::Shortcut(path) | Target::File(path) | Target::Folder(path) => open(&path.to_string_lossy(), None),
+            // The same as File Explorer does it.
+            Target::File(path) => open_in(&path.to_string_lossy(), None, path.parent()),
+            Target::Shortcut(path) | Target::Folder(path) => open(&path.to_string_lossy(), None),
             Target::Store(app) => open(app, None),
             Target::Game(app) => open(&format!("steam://rungameid/{app}"), None),
             Target::Page(page) => open(page, None),
@@ -687,6 +699,8 @@ impl Machine for Real {
 
     fn copies(&self, item: &Item, to: char) -> Vec<Copy> { backup::copies(&self.copies_folder(item, to)) }
 
+    fn has_anothers(&self, folder: &str, to: char, from: &[PathBuf]) -> bool { backup::is_anothers(&PathBuf::from(format!("{to}:/")).join(backup::PLACE).join(folder), from) }
+
     fn copy(&self, item: &Item, to: char, days: u32, sure: bool, progress: &Progress) -> Result<Done, Trouble> {
         let _quietly = Quietly::new();
         copy(self, item, to, Some(days), sure, progress)
@@ -724,10 +738,11 @@ impl Machine for Real {
                 Ok(before.saturating_sub(recycle_bin()))
             }
             junk if junk.safe() => Ok(heap.piles.iter().map(|pile| clean::clear(pile, SystemTime::now())).sum()),
-            _ => {
+            junk => {
+                let rules = heap.piles.first().map(|pile| pile.rules).unwrap_or_default();
                 let mut moved = 0;
-                for (path, size) in heap.piles.iter().flat_map(|pile| &pile.files) {
-                    if to_recycle_bin(path).is_ok() { moved += size }
+                for (path, size) in clean::still(&heap.piles, &self::heap(junk, rules).piles) {
+                    if to_recycle_bin(&path).is_ok() { moved += size }
                 }
                 Ok(moved)
             }
@@ -758,5 +773,26 @@ impl Machine for Real {
             5 => Err("Only an administrator can change that one".into()),
             _ => Err("Windows refused that".into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_with_a_dot_at_its_end_never_takes_the_one_without() {
+        let home = std::env::temp_dir().join(format!("tidy-dot-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("note"), "keep").unwrap();
+        assert!(to_recycle_bin(&home.join("note.")).is_err());
+        let there = home.join("note").exists();
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(there);
+    }
+
+    #[test]
+    fn drives_are_known_from_their_letter() {
+        for (path, letter) in [(r"d:\x", Some('D')), (r"\\?\D:\x", Some('D')), (r"\\server\share", None), ("", None)] { assert_eq!(letter_of(Path::new(path)), letter) }
     }
 }

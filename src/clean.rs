@@ -1,11 +1,12 @@
 //! What can go, and clearing it. A place is only ever emptied, never removed itself, and links are left alone.
 
-use std::{fs, path::{Path, PathBuf}, time::{Duration, SystemTime}};
+use crate::scan::elsewhere;
+use std::{collections::HashSet, fs, path::{Path, PathBuf}, time::{Duration, SystemTime}};
 
 const DAY: Duration = Duration::from_secs(24 * 3600);
 
 /// How long things are left alone.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rules { rest: Duration, forgotten: Duration }
 
 impl Rules {
@@ -33,7 +34,7 @@ pub fn pile(place: &Path, now: SystemTime, rules: Rules) -> Pile {
     while let Some(folder) = left.pop() {
         for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
             let Ok(about) = entry.metadata() else { continue };
-            if about.file_type().is_symlink() { continue }
+            if elsewhere(&about) { continue }
             if about.is_dir() { left.push(entry.path()); continue }
             if is_old(&about, now, rules) { found.files.push((entry.path(), about.len())) }
         }
@@ -63,13 +64,24 @@ pub fn clear(pile: &Pile, now: SystemTime) -> u64 {
     freed
 }
 
+/// What was agreed to and would be offered again right now, for what goes to the Recycle Bin. An old download may have been used since, and
+/// a game may be back in its folder.
+pub fn still(agreed: &[Pile], now: &[Pile]) -> Vec<(PathBuf, u64)> {
+    let now: HashSet<&(PathBuf, u64)> = now.iter().flat_map(|pile| &pile.files).collect();
+    agreed.iter().flat_map(|pile| &pile.files).filter(|file| now.contains(file)).cloned().collect()
+}
+
+/// Whether Windows' own functions mean this very file. They leave out dots and spaces at the end of a name, and would take the one without.
+pub fn is_meant(path: &Path) -> bool { !path.iter().any(|part| part.to_string_lossy().ends_with(['.', ' '])) }
+
 /// In the Downloads folder itself: files nobody touched for a long time, and zips that have been opened already.
 pub fn downloads(folder: &Path, now: SystemTime, rules: Rules) -> (Pile, Pile) {
     let empty = Pile { place: folder.to_owned(), files: vec![], rules };
     let (mut old, mut zips) = (empty.clone(), empty);
     for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
         let (Ok(about), path) = (entry.metadata(), entry.path()) else { continue };
-        if !about.is_file() || path.extension().is_some_and(|e| e == "ini") { continue }
+        // One that's only online takes no room here, and would go from everywhere.
+        if !about.is_file() || elsewhere(&about) || path.extension().is_some_and(|e| e == "ini") { continue }
         let packed = path.extension().is_some_and(|e| ["zip", "rar", "7z"].iter().any(|z| e.eq_ignore_ascii_case(z)));
         if packed && path.with_extension("").is_dir() {
             zips.files.push((path, about.len()));

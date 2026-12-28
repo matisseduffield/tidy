@@ -29,44 +29,58 @@ pub fn libraries(steam: &Path) -> Vec<PathBuf> {
     all
 }
 
-/// None if one of its lists can't be read: then nobody knows what's missing from it.
-fn listed(library: &Path) -> Option<Vec<Game>> {
-    let apps = library.join("steamapps");
+/// Every game a library has a list for, and None for a list that can't be read. None at all if nobody knows which lists there are.
+fn listed(library: &Path) -> Option<Vec<Option<Game>>> {
     let mut games = vec![];
-    for file in fs::read_dir(&apps).ok()? {
+    for file in fs::read_dir(library.join("steamapps")).ok()? {
         let file = file.ok()?;
         let name = file.file_name().to_string_lossy().to_lowercase();
-        if !(name.starts_with("appmanifest_") && name.ends_with(".acf")) { continue }
-        let text = fs::read_to_string(file.path()).ok()?;
-        let pairs = vdf::read(&text)?;
-        let value = |name| vdf::value(&text, &pairs, &["AppState", name]);
-        games.push(Game {
-            app: value("appid")?.parse().ok()?,
-            name: value("name")?,
-            folder: apps.join("common").join(value("installdir")?),
-            last: value("LastPlayed").and_then(|at| at.parse().ok()).filter(|at| *at > 86_400).unwrap_or(0),
-        });
+        if name.starts_with("appmanifest_") && name.ends_with(".acf") { games.push(game(&file.path())) }
     }
     Some(games)
 }
 
+fn game(list: &Path) -> Option<Game> {
+    let text = fs::read_to_string(list).ok()?;
+    let pairs = vdf::read(&text)?;
+    let value = |name| vdf::value(&text, &pairs, &["AppState", name]);
+    Some(Game {
+        app: value("appid")?.parse().ok()?,
+        name: value("name")?,
+        folder: list.parent()?.join("common").join(value("installdir").filter(|folder| !folder.trim().is_empty())?),
+        last: value("LastPlayed").and_then(|at| at.parse().ok()).filter(|at| *at > 86_400).unwrap_or(0),
+    })
+}
+
+/// One broken list takes away nothing from the others.
 pub fn games(library: &Path) -> Vec<Game> {
-    listed(library).unwrap_or_default()
+    listed(library).unwrap_or_default().into_iter().flatten().collect()
 }
 
 pub fn same(a: &Path, b: &Path) -> bool {
     a.to_string_lossy().replace('/', "\\").to_lowercase() == b.to_string_lossy().replace('/', "\\").to_lowercase()
 }
 
+/// Whether a game's folder is this one or somewhere in it, the way Windows sees it.
+fn holds(folder: &Path, game: &Path) -> bool {
+    let parts = |path: &Path| -> Vec<String> {
+        path.to_string_lossy().to_lowercase().split(['/', '\\']).map(|part| part.trim_end_matches(['.', ' ']).to_owned()).filter(|part| !part.is_empty()).collect()
+    };
+    parts(game).starts_with(&parts(folder))
+}
+
 /// Folders of games that Steam doesn't have any more.
 pub fn leftovers(library: &Path) -> Vec<PathBuf> {
-    // A library without any games may just as well be one Steam lost track of.
-    let Some(games) = listed(library).filter(|games| !games.is_empty()) else { return vec![] };
+    // What games share, and how someone set up their controllers. These have no list.
+    const STEAMS: [&str; 2] = ["steamworks shared", "steam controller configs"];
+    // With a list that can't be read, nobody knows what's missing. A library without any games may just as well be one Steam lost track of.
+    let Some(games) = listed(library).and_then(|all| all.into_iter().collect::<Option<Vec<Game>>>()).filter(|games| !games.is_empty()) else { return vec![] };
     let folders = fs::read_dir(library.join("steamapps").join("common")).into_iter().flatten().flatten();
     folders
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| !STEAMS.contains(&entry.file_name().to_string_lossy().to_lowercase().as_str()))
         .map(|entry| entry.path())
-        .filter(|path| !path.ends_with("Steamworks Shared") && !games.iter().any(|game| same(&game.folder, path)))
+        .filter(|path| !games.iter().any(|game| holds(path, &game.folder)))
         .collect()
 }
 

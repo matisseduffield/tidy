@@ -228,6 +228,11 @@ fn pictures() {
         s.spawn(|| {
             let mut screen = window(Section::Clean);
             save("e1 clean", &screen);
+            screen.app.say("Cleared 14.9 GB");
+            screen.app.toast.as_mut().unwrap().since -= Duration::from_millis(500);
+            screen.frame(Vec::new());
+            save("e4 cleared", &screen);
+            screen.app.toast = None;
             screen.press("Old downloads");
             screen.press("Clear");
             save("e2 sure", &screen);

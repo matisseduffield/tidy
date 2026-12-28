@@ -267,6 +267,10 @@ fn is_open() -> bool {
             if id != std::process::id() || IsWindowVisible(window) == 0 || GetWindowRect(window, &mut rect) == 0 {
                 return 1;
             }
+            // Winit keeps a window for itself that counts as visible. Nobody sees it, and clicks go through it.
+            if GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TRANSPARENT as isize != 0 {
+                return 1;
+            }
             DwmGetWindowAttribute(window, DWMWA_CLOAKED as u32, (&raw mut cloaked).cast(), 4);
             if cloaked == 0 && counts(&rect) {
                 *(open as *mut bool) = true;
@@ -429,6 +433,15 @@ mod tests {
         assert!(counts(&rect(2220, 1040, 360, 372)) && counts(&rect(-1800, 200, 860, 580)));
         assert!(!counts(&rect(-10_000, -10_000, 360, 372)) && !counts(&rect(0, 0, 0, 0)));
         assert!(!is_open());
+        // Made the way winit makes its own, and then like a popup. Both are beside the screen.
+        for (more, open) in [(WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED, false), (0, true)] {
+            unsafe {
+                let window = CreateWindowExW(WS_EX_TOOLWINDOW | more, wide("Static").as_ptr(), ptr::null(), WS_POPUP, -4_000, 0, 136, 39, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null());
+                ShowWindow(window, SW_SHOWNOACTIVATE);
+                assert_eq!((IsWindowVisible(window) != 0, is_open()), (true, open));
+                DestroyWindow(window);
+            }
+        }
     }
 
     /// `cargo test which_bar -- --ignored --nocapture` says what's in use here. Changes nothing.

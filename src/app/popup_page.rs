@@ -71,7 +71,10 @@ impl App {
             focused(painter, rect, 13.0, &answer);
             let middle = pos2(rect.center().x, rect.top() + 57.0);
             let part = space.used() as f32 / space.total.max(1) as f32;
-            // Fills up as the popup opens.
+            // Fills up each time the popup opens. There's no time to run back first.
+            if self.unseen {
+                motion::jump(&ctx, answer.id.with("full"), 0.0);
+            }
             let opening = motion::follow(&ctx, answer.id.with("full"), if self.unseen { 0.0 } else { part }, 0.5);
             gauge(painter, middle, 36.5, 9.0, opening, drive_colour(at, space));
             write_mid(painter, middle, &name, bold(18.0), 60.0, TEXT);

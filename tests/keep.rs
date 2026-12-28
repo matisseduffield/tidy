@@ -276,3 +276,130 @@ fn a_million_names_are_quick() {
     for _ in 0..25 { index.search("number 99", &ALL, &HashMap::new(), 0, (3, 6)); }
     eprintln!("100 000 names: {:?}", start.elapsed());
 }
+
+// ------------------------------------------------------------ when something's in the way
+
+#[test]
+fn a_name_in_other_letters_is_still_the_same_file() {
+    let made = Made::new("letters");
+    made.write("saves/slot1.sav", "old", 5000);
+    made.write("saves/deep/b.sav", "same", 5000);
+    let (from, home) = (vec![made.0.join("saves")], made.0.join("D/Game"));
+    copy(&from, &home, NOW).unwrap();
+    // The game writes them another way now.
+    fs::remove_dir_all(made.0.join("saves")).unwrap();
+    made.write("saves/SLOT1.sav", "newer", 10);
+    made.write("saves/Deep/b.sav", "same", 5000);
+    let mut gone = vec![];
+    backup::restore(&backup::copies(&home)[0].path, &from, Some(&mut |path: &Path| { gone.push(path.to_owned()); Ok(()) })).unwrap();
+    assert!(gone.is_empty(), "what just came back went to the Recycle Bin: {gone:?}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_folder_inside_what_is_copied_is_seen_whichever_way_it_is_written() {
+    let made = Made::new("inside");
+    made.write("saves/a", "a", 100);
+    assert_eq!(copy(&[made.0.join("SAVES")], &made.0.join("saves/D/Game"), NOW), Err(Trouble::Same));
+    assert!(!made.0.join("saves/D").exists());
+}
+
+/// Holds on to a file or a folder, so that nobody else gets at it.
+#[cfg(windows)]
+fn hold(path: &Path) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FOLDERS_TOO: u32 = 0x0200_0000;
+    fs::File::options().read(true).share_mode(0).custom_flags(FOLDERS_TOO).open(path).unwrap()
+}
+
+#[cfg(windows)]
+#[test]
+fn a_folder_that_cannot_be_looked_into_is_not_taken_for_empty() {
+    let made = Made::new("shut");
+    made.write("saves/a", "a", 5000);
+    made.write("saves/deep/b", "b", 5000);
+    let (from, home) = (vec![made.0.join("saves")], made.0.join("D/Game"));
+    copy(&from, &home, NOW).unwrap();
+    made.write("saves/a", "changed", 10);
+    let held = hold(&made.0.join("saves/deep"));
+    let done = copy(&from, &home, NOW + 9).unwrap();
+    assert!(done.new && done.missed > 0, "{done:?}");
+    let newest = backup::copies(&home).remove(0).path;
+    assert_eq!(fs::read_to_string(newest.join("saves/deep/b")).unwrap(), "b", "it's still there from before");
+    drop(held);
+    let held = hold(&made.0.join("saves"));
+    assert_eq!(copy(&from, &made.0.join("D/New"), NOW), Err(Trouble::Missed(1)), "that's not the same as gone");
+    drop(held);
+}
+
+#[cfg(windows)]
+#[test]
+fn an_old_copy_is_whole_or_gone() {
+    let made = Made::new("thin");
+    made.write("saves/a", "a", 5000);
+    made.write("saves/z", "z", 5000);
+    let (from, home) = (vec![made.0.join("saves")], made.0.join("D/Game"));
+    let day = 86_400;
+    for n in 0..4 {
+        made.write("saves/a", &"a".repeat(n + 1), 4000);
+        copy(&from, &home, NOW - 400 * day + n as i64 * day).unwrap();
+    }
+    // Someone looks at a file in the oldest one just as it has to go.
+    let held = hold(&backup::copies(&home)[3].path.join("saves/z"));
+    made.write("saves/a", "new", 10);
+    copy(&from, &home, NOW).unwrap();
+    for one in backup::copies(&home) { assert!(one.path.join("saves/a").exists() && one.path.join("saves/z").exists(), "{:?} is half gone", one.path) }
+    drop(held);
+}
+
+#[test]
+fn old_copies_can_make_room_without_a_new_one() {
+    let made = Made::new("room");
+    let (from, home) = (vec![made.0.join("saves")], made.0.join("D/Game"));
+    let day = 86_400;
+    for n in 0..6 {
+        made.write("saves/a", &"a".repeat(n + 1), 4000);
+        backup::copy(&from, &home, NOW - 400 * day + n as i64 * 8 * day, Some(0), None, &Progress::default()).unwrap();
+    }
+    assert_eq!(backup::copies(&home).len(), 6);
+    assert!(!backup::make_room(&home, NOW, 0) && backup::copies(&home).len() == 6);
+    assert!(backup::make_room(&home, NOW, 30));
+    assert_eq!(backup::copies(&home).len(), 3, "the newest three never go");
+}
+
+#[test]
+fn copies_of_something_else_keep_their_folder() {
+    let made = Made::new("other");
+    made.write("one/Projects/a", "a", 100);
+    made.write("two/Projects/b", "b", 100);
+    let home = made.0.join("D/Projects");
+    let (one, two) = (vec![made.0.join("one/Projects")], vec![made.0.join("two/Projects")]);
+    assert!(!backup::is_anothers(&home, &one), "nothing's there yet");
+    copy(&one, &home, NOW).unwrap();
+    assert!(!backup::is_anothers(&home, &one) && backup::is_anothers(&home, &two));
+    // The first isn't kept safe any more, and the second has the same name.
+    let mut kept = Kept::default();
+    kept.add_beside(&Offer { name: "Projects".into(), app: None, game: false, from: two.clone(), size: 1 }, |folder| backup::is_anothers(&made.0.join("D").join(folder), &two));
+    assert_eq!(kept.items[0].folder, "Projects 2");
+}
+
+#[test]
+fn after_setting_up_windows_anew_the_old_copies_are_still_ones_own() {
+    let made = Made::new("anew");
+    fs::write(made.0.join("about.json"), r#"{"from":[["Orbiter","C:\\Users\\sam\\Saved Games\\Orbiter"]],"sizes":{}}"#).unwrap();
+    for (path, others) in [(r"C:\Users\Sam2\Saved Games\Orbiter", false), (r"D:\Users\sam\saved games\orbiter", false), (r"C:\Users\sam\Orbiter", true)] { assert_eq!(backup::is_anothers(&made.0, &[path.into()]), others, "{path}") }
+}
+
+#[cfg(windows)]
+#[test]
+fn what_is_kept_safe_is_waited_for() {
+    let made = Made::new("busy-kept");
+    let at = made.0.join("backup.json");
+    let mut kept = Kept::default();
+    kept.add(&Offer { name: "Saves".into(), app: None, game: true, from: vec!["C:/x".into()], size: 1 });
+    kept.save(&at).unwrap();
+    let held = hold(&at);
+    let scanner = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(80)); drop(held) });
+    assert_eq!(Kept::load(&at), Some(kept));
+    scanner.join().unwrap();
+}

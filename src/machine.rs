@@ -75,6 +75,8 @@ pub trait Machine: Send + Sync {
     fn pick_folder(&self) -> Option<PathBuf>;
     fn copies(&self, item: &Item, to: char) -> Vec<Copy>;
     fn copies_folder(&self, item: &Item, to: char) -> PathBuf { Path::new(&format!("{to}:/")).join(backup::PLACE).join(&item.folder) }
+    /// Whether that folder on this drive has copies of something else in it.
+    fn has_anothers(&self, _folder: &str, _to: char, _from: &[PathBuf]) -> bool { false }
     /// This only adds to the folder with copies, and thins those out. `sure` if someone asked for it by hand just now.
     fn copy(&self, item: &Item, to: char, days: u32, sure: bool, progress: &Progress) -> Result<Done, Trouble>;
 
@@ -112,6 +114,7 @@ impl<M: Machine> Machine for OnlyLooking<M> {
     fn offers(&self) -> Vec<Offer> { self.0.offers() }
     fn pick_folder(&self) -> Option<PathBuf> { self.0.pick_folder() }
     fn copies(&self, item: &Item, to: char) -> Vec<Copy> { self.0.copies(item, to) }
+    fn has_anothers(&self, folder: &str, to: char, from: &[PathBuf]) -> bool { self.0.has_anothers(folder, to, from) }
     fn copy(&self, _: &Item, _: char, _: u32, _: bool, _: &Progress) -> Result<Done, Trouble> { Err(Trouble::Failed(LOOKING.into())) }
     fn go_back(&self, _: &Item, _: &Copy, _: char) -> Result<(), String> { Err(LOOKING.into()) }
     fn clear(&self, _: &Heap) -> Result<u64, String> { Err(LOOKING.into()) }

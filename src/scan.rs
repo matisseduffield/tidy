@@ -1,7 +1,8 @@
 //! Adds up what's on a drive. Only names and sizes are looked at, no file is opened.
 
-use crate::kinds::{self, Kind};
+use crate::{backup, kinds::{self, Kind}};
 use std::{
+    collections::HashSet,
     fs, io,
     path::{Path, PathBuf},
     sync::{Condvar, Mutex, atomic::{AtomicBool, AtomicU64, Ordering::Relaxed}},
@@ -87,7 +88,7 @@ impl Drive {
     }
 
     /// Some of what's used can't be seen, such as restore points, and some is seen twice, as Windows has files with two names. Both are
-    /// Windows' own.
+    /// Windows' own. (What Backup has under two names is only counted once, see `Twice`.)
     pub fn settle(&mut self, used: u64) {
         let Some(root) = self.folders.first_mut() else { return };
         let rest: u64 = root.sizes.iter().sum::<u64>() - root.sizes[Kind::Windows as usize];
@@ -138,7 +139,7 @@ struct Queue { todo: Vec<(usize, PathBuf, Vec<String>)>, busy: usize }
 pub fn drive(root: &Path, helpers: usize, progress: &Progress) -> Option<Drive> {
     let all = Mutex::new(vec![Folder::default()]);
     let queue = Mutex::new(Queue { todo: vec![(0, root.to_owned(), vec![])], busy: 0 });
-    let (more, shut) = (Condvar::new(), AtomicU64::new(0));
+    let (more, shut, twice) = (Condvar::new(), AtomicU64::new(0), Twice::default());
     std::thread::scope(|scope| {
         for _ in 0..helpers.max(1) {
             scope.spawn(|| loop {
@@ -151,7 +152,7 @@ pub fn drive(root: &Path, helpers: usize, progress: &Progress) -> Option<Drive> 
                 };
                 drop(waiting);
                 let (at, path, parts) = job;
-                let found = look(&path, &parts);
+                let found = look(&path, &parts, &twice);
                 if found.is_err() { shut.fetch_add(1, Relaxed); }
                 let (own, big, names) = found.unwrap_or_default();
                 progress.bytes.fetch_add(own.iter().sum(), Relaxed);
@@ -185,8 +186,36 @@ pub fn drive(root: &Path, helpers: usize, progress: &Progress) -> Option<Drive> 
 
 type Found = ([u64; 6], Vec<(String, u64)>, Vec<String>);
 
-fn look(path: &Path, parts: &[String]) -> io::Result<Found> {
+/// The files with more than one name that were counted already: older copies share what didn't change with newer ones. Finding out takes
+/// opening each file, so it's only done in the folder with copies.
+#[derive(Default)]
+struct Twice(Mutex<HashSet<(u64, u64)>>);
+
+impl Twice {
+    fn is_known(&self, path: &Path) -> bool { shared(path).is_some_and(|file| !self.0.lock().unwrap().insert(file)) }
+}
+
+/// Which file on which drive it is, if that has other names too.
+#[cfg(windows)]
+fn shared(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, FILE_FLAG_OPEN_REPARSE_POINT, GetFileInformationByHandle};
+    // Only asks about it, so it doesn't matter who else has it open.
+    let file = fs::File::options().access_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path).ok()?;
+    let mut about: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let known = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut about) } != 0;
+    (known && about.nNumberOfLinks > 1).then(|| (about.dwVolumeSerialNumber.into(), u64::from(about.nFileIndexHigh) << 32 | u64::from(about.nFileIndexLow)))
+}
+
+#[cfg(unix)]
+fn shared(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path).ok().filter(|about| about.nlink() > 1).map(|about| (about.dev(), about.ino()))
+}
+
+fn look(path: &Path, parts: &[String], twice: &Twice) -> io::Result<Found> {
     let place = kinds::of_folder(parts);
+    let copies = parts.first().is_some_and(|first| first.eq_ignore_ascii_case(backup::PLACE));
     let (mut own, mut big, mut names) = Found::default();
     for entry in fs::read_dir(path)?.flatten() {
         // On Windows this comes with the listing, so it costs nothing, and it's about a link itself, not where it leads.
@@ -194,6 +223,7 @@ fn look(path: &Path, parts: &[String]) -> io::Result<Found> {
         let name = entry.file_name().to_string_lossy().into_owned();
         if elsewhere(&about) { continue }
         if about.is_dir() { names.push(name); continue }
+        if copies && twice.is_known(&entry.path()) { continue }
         let kind: Kind = place.unwrap_or_else(|| kinds::of_file(&name));
         own[kind as usize] += about.len();
         if about.len() >= BIG { big.push((name, about.len())) }
