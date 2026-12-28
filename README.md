@@ -9,7 +9,7 @@
 - **Find** any app, file or setting with Win+Alt+Space.
 - **Back up** game saves and folders to another drive, with older versions kept.
 
-<p align="center"><img src="docs/drives.webp" width="100%" align="top" alt="What fills your drives: Bigger tile, bigger folder. Click to go in"><img src="docs/clean.webp" width="100%" align="top" alt="Clean up: Nothing goes until you say so"><img src="docs/startup.webp" width="100%" align="top" alt="Startup: What slows it, and a switch for each"><img src="docs/backup.webp" width="100%" align="top" alt="Backup: Game saves and folders, copied to another drive"></p>
+<p align="center"><img src="docs/moving.webp" width="100%" align="top" alt="Tidy moving: every drive, any file, and what can be cleared"><img src="docs/drives.webp" width="100%" align="top" alt="What fills your drives: Bigger tile, bigger folder. Click to go in"><img src="docs/clean.webp" width="100%" align="top" alt="Clean up: Nothing goes until you say so"><img src="docs/startup.webp" width="100%" align="top" alt="Startup: What slows it, and a switch for each"><img src="docs/backup.webp" width="100%" align="top" alt="Backup: Game saves and folders, copied to another drive"></p>
 
 Windows may warn the first time, because the program isn't signed: choose **More info**, then **Run anyway**.
 
