@@ -3,7 +3,7 @@ members = [".", "popup", "renew"]
 
 [package]
 name = "tidy"
-version = "0.7.5"
+version = "0.7.7"
 edition = "2024"
 description = "What fills the drives and what slows startup"
 license = "MIT"

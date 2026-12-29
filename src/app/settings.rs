@@ -292,8 +292,9 @@ impl App {
             if let Some(speed) = rows.choose(Icon::Apps, VIOLET, "Map drives", &[(Speed::Gentle, "Gently"), (Speed::Normal, "Normal"), (Speed::Fast, "Fast")], self.prefs.speed) {
                 self.prefs.speed = speed;
             }
-            if rows.switch(Icon::Photo, TEAL, "Keep maps when closed", self.prefs.keep_maps) {
+            if rows.switch(Icon::Photo, TEAL, "Drives always ready", self.prefs.keep_maps) {
                 self.prefs.keep_maps = !self.prefs.keep_maps;
+                self.get_ready();
             }
             if let Some(by_name) = rows.choose(Icon::Rocket, ORANGE, "Sort startup by", &[(false, "Weight"), (true, "Name")], self.prefs.by_name) {
                 self.prefs.by_name = by_name;

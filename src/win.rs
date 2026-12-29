@@ -135,12 +135,40 @@ fn recycle_bin() -> u64 {
     if unsafe { SHQueryRecycleBinW(null(), &mut about) } == 0 { about.i64Size.max(0) as u64 } else { 0 }
 }
 
+/// Whether it can go to the Recycle Bin at all.
+fn may_go(path: &Path) -> bool { path.is_absolute() && path.parent().is_some() && clean::is_meant(path) }
+
 /// Moves it to the Recycle Bin. If it doesn't fit there, Windows asks before deleting it for good.
 fn to_recycle_bin(path: &Path) -> Result<(), String> {
-    if !path.is_absolute() || path.parent().is_none() || !clean::is_meant(path) { return Err("That can’t be removed".into()) }
+    if !may_go(path) { return Err("That can’t be removed".into()) }
     let _com = Com::new();
-    // Backslashes only, and two noughts at the end: it's a list.
-    let from: Vec<u16> = path.as_os_str().encode_wide().map(|l| if l == u16::from(b'/') { u16::from(b'\\') } else { l }).chain([0, 0]).collect();
+    move_to_bin(&[path])
+}
+
+/// Several, and what came of each. Small files go many at a time, as most of the time is lost on beginning and ending. What stayed is
+/// tried once more by itself, so one that's in use doesn't hold up the others. Folders and big files, which Windows may ask about, always
+/// go by themselves.
+fn all_to_recycle_bin(paths: &[PathBuf]) -> Vec<Result<(), String>> {
+    const MANY: usize = 100;
+    const BIG: u64 = 256 << 20;
+    let _com = Com::new();
+    let small: Vec<&Path> = paths.iter().map(PathBuf::as_path).filter(|path| may_go(path) && std::fs::symlink_metadata(path).is_ok_and(|about| about.is_file() && about.len() < BIG)).collect();
+    let mut gone: std::collections::HashSet<&Path> = Default::default();
+    for some in small.chunks(MANY).filter(|some| some.len() > 1) {
+        let _ = move_to_bin(some);
+        gone.extend(some.iter().copied().filter(|path| std::fs::symlink_metadata(path).is_err_and(|why| why.kind() == std::io::ErrorKind::NotFound)));
+    }
+    let is_missing = |path: &Path| std::fs::symlink_metadata(path).is_err_and(|why| why.kind() == std::io::ErrorKind::NotFound);
+    paths.iter().map(|path| match path.as_path() {
+        path if gone.contains(path) => Ok(()),
+        path if is_missing(path) => Err("That’s not there any more".into()),
+        path => to_recycle_bin(path),
+    }).collect()
+}
+
+fn move_to_bin(paths: &[&Path]) -> Result<(), String> {
+    // Backslashes only, a nought after each and one more at the end: it's a list.
+    let from: Vec<u16> = paths.iter().flat_map(|path| path.as_os_str().encode_wide().map(|l| if l == u16::from(b'/') { u16::from(b'\\') } else { l }).chain([0])).chain([0]).collect();
     let mut order: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
     order.wFunc = FO_DELETE;
     order.pFrom = from.as_ptr();
@@ -617,7 +645,8 @@ impl Machine for Real {
     }
 
     fn heaps(&self, rules: Rules) -> Vec<Heap> {
-        Junk::ALL.map(|junk| heap(junk, rules)).into()
+        // All at once, as each waits for something else: the Recycle Bin, or a folder of its own.
+        std::thread::scope(|scope| Junk::ALL.map(|junk| scope.spawn(move || heap(junk, rules))).into_iter().map(|one| one.join().expect("only looks")).collect())
     }
 
     fn starts(&self, weights: &HashMap<String, Weight>) -> Vec<Start> {
@@ -798,18 +827,16 @@ impl Machine for Real {
         match heap.junk {
             Junk::Bin => {
                 let _com = Com::new();
-                let before = recycle_bin();
-                unsafe { SHEmptyRecycleBinW(null_mut(), null(), SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND) };
-                Ok(before.saturating_sub(recycle_bin()))
+                // How much there was is known already, and adding it up again takes long with a lot in there. It says no if it was empty.
+                let done = unsafe { SHEmptyRecycleBinW(null_mut(), null(), SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND) } >= 0;
+                let left = recycle_bin();
+                Ok(if done || left > 0 { heap.size.saturating_sub(left) } else { 0 })
             }
             junk if junk.safe() => Ok(heap.piles.iter().map(|pile| clean::clear(pile, SystemTime::now())).sum()),
             junk => {
                 let rules = heap.piles.first().map(|pile| pile.rules).unwrap_or_default();
-                let mut moved = 0;
-                for (path, size) in clean::still(&heap.piles, &self::heap(junk, rules).piles) {
-                    if to_recycle_bin(&path).is_ok() { moved += size }
-                }
-                Ok(moved)
+                let (paths, sizes): (Vec<_>, Vec<_>) = clean::still(&heap.piles, &self::heap(junk, rules).piles).into_iter().unzip();
+                Ok(all_to_recycle_bin(&paths).iter().zip(sizes).filter(|(end, _)| end.is_ok()).map(|(_, size)| size).sum())
             }
         }
     }
@@ -817,6 +844,8 @@ impl Machine for Real {
     fn recycle(&self, path: &Path) -> Result<(), String> {
         to_recycle_bin(path)
     }
+
+    fn recycle_all(&self, paths: &[PathBuf]) -> Vec<Result<(), String>> { all_to_recycle_bin(paths) }
 
     fn uninstall(&self, app: Option<u32>) {
         match app {
@@ -908,6 +937,28 @@ mod tests {
         let there = home.join("note").exists();
         let _ = std::fs::remove_dir_all(&home);
         assert!(there);
+    }
+
+    /// Puts made-up files in the real Recycle Bin, so it's only run when that's all right.
+    #[test]
+    #[ignore = "fills the Recycle Bin a little"]
+    fn one_in_use_holds_up_none_of_the_others() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let home = std::env::temp_dir().join(format!("tidy-many-{}", std::process::id()));
+        std::fs::create_dir_all(home.join("folder")).unwrap();
+        std::fs::write(home.join("folder").join("in.txt"), "in").unwrap();
+        let mut paths: Vec<PathBuf> = (0..230).map(|n| home.join(format!("old {n}.txt"))).collect();
+        for path in &paths { std::fs::write(path, "made up").unwrap() }
+        paths.extend([home.join("folder"), home.join("was never there.txt"), home.join("old 1.")]);
+        // Wine asks about one in use, and nobody's there to answer.
+        let held = std::env::var_os("WINEPREFIX").is_none().then(|| std::fs::File::options().read(true).share_mode(1).open(&paths[150]).unwrap());
+        let since = std::time::Instant::now();
+        let ends = all_to_recycle_bin(&paths);
+        println!("{} went in {:?}", ends.iter().filter(|end| end.is_ok()).count(), since.elapsed());
+        let there: Vec<bool> = paths.iter().map(|path| path.exists()).collect();
+        let in_use = held.map(|_| 150);
+        let _ = std::fs::remove_dir_all(&home);
+        for (at, end) in ends.iter().enumerate() { assert_eq!((end.is_ok(), there[at]), if Some(at) == in_use { (false, true) } else { (at < 231, false) }, "{:?}", paths[at]) }
     }
 
     #[test]

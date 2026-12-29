@@ -206,6 +206,10 @@ impl App {
                 }
                 Choice::Again => {
                     self.looks.clear();
+                    self.newer.clear();
+                    self.looked.clear();
+                    self.stop_readying();
+                    self.get_ready();
                     self.closer.twins.clear();
                     self.refresh(true);
                     self.page = Page::Main;

@@ -372,7 +372,7 @@ impl App {
         motion::begin(&self.ctx, arrived());
     }
 
-    /// Moves what's picked to the Recycle Bin, one after the other. Of the same files, only as long as another one of them stays.
+    /// Moves what's picked to the Recycle Bin. Of the same files, one after the other and only as long as another one of them stays.
     fn send(&mut self) {
         let Some(letter) = self.panel.as_ref().map(|panel| panel.letter) else { return };
         let twice = self.panel.as_ref().is_some_and(|panel| panel.close == View::Twins);
@@ -388,11 +388,12 @@ impl App {
         }
         self.closer.going = true;
         self.aside(move |machine| {
-            let ends = list.into_iter().map(|(path, size, stays)| {
-                let end = match stays { Some(stays) => machine.recycle_twin(&path, &stays), None => machine.recycle(&path) };
-                (path, size, end)
-            });
-            News::Gone(letter, ends.collect())
+            let ends = if twice {
+                list.iter().map(|(path, _, stays)| stays.as_ref().map_or_else(|| machine.recycle(path), |stays| machine.recycle_twin(path, stays))).collect()
+            } else {
+                machine.recycle_all(&list.iter().map(|(path, ..)| path.clone()).collect::<Vec<_>>())
+            };
+            News::Gone(letter, list.into_iter().zip(ends).map(|((path, size, _), end)| (path, size, end)).collect())
         });
     }
 
@@ -416,6 +417,7 @@ impl App {
         // The tiles are in another order now, and what was asked about would be another one.
         if let Some(panel) = self.panel.as_mut().filter(|panel| panel.section == window::Section::Drives) { (panel.selected, panel.sure) = (None, false) }
         self.add_up(letter);
+        if failed < many { self.look_later(letter) }
         match bad {
             Some(why) if failed == many => self.say_bad(why),
             Some(_) => self.say_bad(format!("{failed} of {many} stayed where they are")),

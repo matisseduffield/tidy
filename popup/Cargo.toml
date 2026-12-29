@@ -8,6 +8,8 @@ license = "MIT"
 [dependencies]
 renew = { path = "../renew" }
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "glow"] }
+# Not used by name: this gives emoji their colours.
+epaint = { version = "0.38", default-features = false, features = ["color_fonts"] }
 raw-window-handle = "0.6"
 zeroize = "1.9"
 

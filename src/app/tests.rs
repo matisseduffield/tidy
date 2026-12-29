@@ -49,7 +49,7 @@ impl Screen {
     pub fn settle(&mut self) {
         for _ in 0..400 {
             self.wait(0.1);
-            if self.app.asked == 0 && self.app.looking.is_none() && !self.app.clearing && self.app.busy.load(Ordering::Relaxed) == 0 {
+            if self.app.asked == 0 && self.app.looking.is_none() && self.app.readying.is_none() && !self.app.clearing && self.app.busy.load(Ordering::Relaxed) == 0 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -1134,6 +1134,7 @@ fn only_a_whole_hold_clears() {
     assert_eq!(screen.app.heap(Junk::Bin), all, "that wasn't what it was held for");
     screen.hold("Hold to clear");
     assert_eq!((screen.app.heap(Junk::Bin), screen.app.heap(Junk::Downloads)), (0, 0));
+    assert!(screen.app.picked.contains(&Junk::Bin) && !screen.app.picked.contains(&Junk::Downloads), "one's own files are only picked for once");
 }
 
 #[test]
@@ -1219,8 +1220,14 @@ fn a_first_try_that_fails_is_no_reason_to_tell() {
 #[test]
 fn a_drive_that_goes_while_it_is_looked_at_ends_the_look() {
     let mut screen = popup();
+    let kept = seen(&screen, 'C');
     screen.pc.went.store(true, Ordering::Relaxed);
+    screen.app.looked.clear();
+    screen.app.get_ready();
+    screen.settle();
+    assert!(kept.is_some() && seen(&screen, 'C') == kept, "a look that nobody asked for takes nothing away");
     screen.app.open_window(Section::Drives, None);
+    screen.app.look_at('C');
     screen.settle();
     assert!(screen.app.looking.is_none() && screen.has("Nothing here"), "{:?}", screen.words());
 }
@@ -1247,4 +1254,83 @@ fn on_a_low_screen_all_of_the_window_is_smaller() {
     screen.app.close();
     screen.open(false);
     assert_eq!(screen.ctx.pixels_per_point(), 2.0, "the popup is as big as ever");
+}
+
+/// Folders on the drive that's kept, which says whether it's another look.
+fn seen(screen: &Screen, letter: char) -> Option<u64> { screen.app.looks.get(&letter).map(|look| look.drive.folders[0].total()) }
+
+#[test]
+fn every_drive_is_ready_before_anyone_goes_there() {
+    let mut screen = popup();
+    assert!(seen(&screen, 'C').is_some() && seen(&screen, 'D').is_some(), "the popup was only opened");
+    // There at once, without a page that says it's looking.
+    screen.app.open_window(Section::Drives, Some('D'));
+    screen.frame(Vec::new());
+    assert!(screen.app.looking.is_none() && !screen.has("Looking"), "{:?}", screen.words());
+    // Nothing goes on by itself, and nothing's done over when it was done just now.
+    let done = screen.app.looked.clone();
+    screen.app.close();
+    screen.open(false);
+    assert!(screen.app.readying.is_none() && screen.app.looked == done);
+    // A stick may be another one each time.
+    screen.app.prefs.usb = true;
+    screen.app.see_drives();
+    screen.app.get_ready();
+    assert!(screen.app.readying.is_none());
+}
+
+#[test]
+fn they_are_not_kept_ready_when_that_is_off() {
+    let mut screen = Screen::new(1.0);
+    screen.app.prefs.keep_maps = false;
+    screen.open(false);
+    assert!(screen.app.looks.is_empty());
+    screen.app.open_window(Section::Drives, None);
+    screen.settle();
+    assert!(seen(&screen, 'C').is_some() && seen(&screen, 'D').is_none());
+    screen.app.close();
+    assert!(screen.app.looks.is_empty() && screen.app.readying.is_none());
+}
+
+#[test]
+fn a_newer_look_waits_until_nobody_is_in_the_middle_of_the_older_one() {
+    let mut screen = window(Section::Drives);
+    let before = seen(&screen, 'C').unwrap();
+    screen.press("Videos");
+    // Something went meanwhile, and it was long ago that anyone looked.
+    screen.pc.recycle(Path::new("C:/Users/sam/Videos/birthday.mov")).unwrap();
+    let long_ago = Instant::now().checked_sub(Duration::from_secs(601)).unwrap();
+    screen.app.looked.insert('C', (long_ago, 0));
+    screen.app.get_ready();
+    screen.settle();
+    assert_eq!((seen(&screen, 'C'), screen.app.newer.len()), (Some(before), 1), "it's being used");
+    assert!(screen.has("Downloads"), "{:?}", screen.words());
+    screen.key(Key::Escape);
+    screen.settle();
+    if screen.app.panel.is_none() { screen.open(false) }
+    assert_eq!((seen(&screen, 'C'), screen.app.newer.len()), (Some(before - (20 << 30)), 0));
+}
+
+#[test]
+fn what_is_found_out_from_before_something_went_does_not_count() {
+    let mut screen = window(Section::Drives);
+    let (old, stopped) = (screen.app.begin_look('C', Speed::Normal), Arc::new(Progress::default()));
+    screen.app.readying = Some(('C', stopped.clone(), false));
+    screen.pc.recycle(Path::new("C:/Users/sam/Videos/birthday.mov")).unwrap();
+    screen.app.went('C', vec![("C:/Users/sam/Videos/birthday.mov".into(), 20 << 30, Ok(()))]);
+    assert!(stopped.stop.load(Ordering::Relaxed));
+    drop(old);
+    let less = seen(&screen, 'C');
+    screen.settle();
+    assert_eq!(seen(&screen, 'C'), less);
+}
+
+#[test]
+fn a_look_goes_on_when_the_window_closes() {
+    let mut screen = window(Section::Drives);
+    screen.app.look_at('C');
+    screen.app.close();
+    assert!(screen.app.looking.is_none() && screen.app.readying.is_some() && seen(&screen, 'C').is_none());
+    screen.settle();
+    assert!(screen.app.readying.is_none() && seen(&screen, 'C').is_some());
 }

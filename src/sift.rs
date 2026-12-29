@@ -134,5 +134,14 @@ pub fn is_personal(drive: &Drive, (at, file): Spot) -> bool {
 
 /// Someone's own files that nobody changed since then, biggest first.
 pub fn untouched(drive: &Drive, since: u64) -> Vec<Spot> {
-    files(drive, &Wish { before: Some(since), ..Default::default() }, |_, _| true, Order::Size).into_iter().filter(|spot| is_personal(drive, *spot)).collect()
+    let dated = |(at, file): &Spot| !is_unset(drive.folders[*at].files[*file].changed);
+    files(drive, &Wish { before: Some(since), ..Default::default() }, |_, _| true, Order::Size).into_iter().filter(|spot| dated(spot) && is_personal(drive, *spot)).collect()
+}
+
+/// Whether a clock that was never set gave this date. A camera without one begins at 1980, 2000 or so with every battery, and its new
+/// photos would look like the oldest.
+fn is_unset(changed: u64) -> bool {
+    const WEEK: u64 = 7 * 86_400;
+    // 1970, 1980 and 2000. One in a place behind Greenwich is still in the year before.
+    [0, 315_532_800, 946_684_800].into_iter().any(|start: u64| (start.saturating_sub(86_400)..start + WEEK).contains(&changed))
 }

@@ -1,7 +1,7 @@
 //! What can go, and clearing it. A place is only ever emptied, never removed itself, and links are left alone.
 
-use crate::scan::elsewhere;
-use std::{collections::HashSet, fs, path::{Path, PathBuf}, time::{Duration, SystemTime}};
+use crate::{listing::{self, Entry}, scan::elsewhere};
+use std::{collections::HashSet, fs, path::{Path, PathBuf}, sync::{Condvar, Mutex, atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed}}, time::{Duration, SystemTime}};
 
 const DAY: Duration = Duration::from_secs(24 * 3600);
 
@@ -29,17 +29,50 @@ impl Pile {
 }
 
 pub fn pile(place: &Path, now: SystemTime, rules: Rules) -> Pile {
-    let mut found = Pile { place: place.to_owned(), files: vec![], rules };
-    let mut left = vec![place.to_owned()];
-    while let Some(folder) = left.pop() {
-        for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
-            let Ok(about) = entry.metadata() else { continue };
-            if elsewhere(&about) { continue }
-            if about.is_dir() { left.push(entry.path()); continue }
-            if is_old(&about, now, rules) { found.files.push((entry.path(), about.len())) }
+    let now = now.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
+    // Only whole seconds are known here, so it's a second later rather than one too early. A name that isn't quite letters can't be asked
+    // for again, and then it couldn't go either.
+    let files = through(place, |folder, entry| {
+        let old = now.checked_sub(entry.changed).is_some_and(|age| age > rules.rest.as_secs());
+        (old && !entry.name.contains(char::REPLACEMENT_CHARACTER)).then(|| (folder.join(&entry.name), entry.size))
+    });
+    Pile { place: place.to_owned(), files, rules }
+}
+
+/// How many go at it together. Most of the time goes into waiting for Windows, which can do several of these at once.
+fn helpers() -> usize { std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(2, 8) }
+
+/// Goes through a folder and all that's in it, several folders at a time, and gives back what `pick` made of the files. Links and files
+/// that are only online are left out.
+fn through<T: Send>(place: &Path, pick: impl Fn(&Path, &Entry) -> Option<T> + Sync) -> Vec<T> {
+    // What's still to be done, and how many are at it.
+    let (left, more, all) = (Mutex::new((vec![place.to_owned()], 0)), Condvar::new(), Mutex::new(vec![]));
+    std::thread::scope(|scope| {
+        for _ in 0..helpers() {
+            scope.spawn(|| {
+                let mut mine = vec![];
+                loop {
+                    let mut waiting = left.lock().unwrap();
+                    let folder = loop {
+                        if let Some(folder) = waiting.0.pop() { waiting.1 += 1; break Some(folder) }
+                        if waiting.1 == 0 { break None }
+                        waiting = more.wait(waiting).unwrap();
+                    };
+                    drop(waiting);
+                    let Some(folder) = folder else { break };
+                    let mut below = vec![];
+                    let _ = listing::each(&folder, |entry| if entry.folder { below.push(folder.join(entry.name)) } else { mine.extend(pick(&folder, &entry)) });
+                    let mut waiting = left.lock().unwrap();
+                    waiting.0.extend(below);
+                    waiting.1 -= 1;
+                    drop(waiting);
+                    more.notify_all();
+                }
+                all.lock().unwrap().extend(mine);
+            });
         }
-    }
-    found
+    });
+    all.into_inner().unwrap()
 }
 
 fn is_old(about: &fs::Metadata, now: SystemTime, rules: Rules) -> bool {
@@ -55,13 +88,53 @@ fn age(about: &fs::Metadata, now: SystemTime) -> Option<Duration> {
 /// Clears exactly what was agreed to, and returns what that freed. Files in use stay; so does anything touched since.
 pub fn clear(pile: &Pile, now: SystemTime) -> u64 {
     let Ok(place) = pile.place.canonicalize() else { return 0 };
-    let mut freed = 0;
-    for (file, size) in &pile.files {
-        let inside = file.parent().and_then(|p| p.canonicalize().ok()).is_some_and(|p| p.starts_with(&place));
-        let same = fs::symlink_metadata(file).is_ok_and(|about| about.is_file() && about.len() == *size && is_old(&about, now, pile.rules));
-        if inside && same && fs::remove_file(file).is_ok() { freed += size }
+    let (next, freed) = (AtomicUsize::new(0), AtomicU64::new(0));
+    std::thread::scope(|scope| {
+        for _ in 0..helpers().min(pile.files.len()) {
+            scope.spawn(|| while let Some((file, size)) = pile.files.get(next.fetch_add(1, Relaxed)) {
+                let agreed = |about: &fs::Metadata| about.is_file() && about.len() == *size && is_old(about, now, pile.rules);
+                if remove(&pile.place, &place, file, agreed) { freed.fetch_add(*size, Relaxed); }
+            });
+        }
+    });
+    freed.into_inner()
+}
+
+/// Removes one file, if it's really inside the place and still what was agreed to. It's opened once, and that very file is looked at and
+/// goes: nothing can take its place in between. `real` is where the place really is, without any links.
+#[cfg(windows)]
+fn remove(place: &Path, real: &Path, file: &Path, agreed: impl Fn(&fs::Metadata) -> bool) -> bool {
+    use std::{os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle}, path::Component};
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let Ok(below) = file.strip_prefix(place) else { return false };
+    if below.as_os_str().is_empty() || !below.components().all(|part| matches!(part, Component::Normal(_))) { return false }
+    // Written this way Windows takes every name as it is, also with a dot at its end.
+    let whole = real.join(below);
+    let opened = fs::File::options().access_mode(DELETE | FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&whole);
+    let Ok(opened) = opened else { return false };
+    if !opened.metadata().is_ok_and(|about| agreed(&about)) { return false }
+    let handle = opened.as_raw_handle();
+    // Where it really is. With a link on the way that's another place than the one that was asked for.
+    let mut room = vec![0u16; 1024];
+    let mut long = unsafe { GetFinalPathNameByHandleW(handle, room.as_mut_ptr(), room.len() as u32, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS) } as usize;
+    if long >= room.len() {
+        room.resize(long + 1, 0);
+        long = unsafe { GetFinalPathNameByHandleW(handle, room.as_mut_ptr(), room.len() as u32, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS) } as usize;
     }
-    freed
+    if long == 0 || long >= room.len() || !Path::new(&std::ffi::OsString::from_wide(&room[..long])).starts_with(real) { return false }
+    // Gone at once, also if it can only be read. Drives that don't know this way have an older one.
+    let at_once = FILE_DISPOSITION_INFO_EX { Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE };
+    let older = FILE_DISPOSITION_INFO { DeleteFile: true };
+    unsafe {
+        SetFileInformationByHandle(handle, FileDispositionInfoEx, (&raw const at_once).cast(), size_of_val(&at_once) as u32) != 0
+            || SetFileInformationByHandle(handle, FileDispositionInfo, (&raw const older).cast(), size_of_val(&older) as u32) != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn remove(_: &Path, real: &Path, file: &Path, agreed: impl Fn(&fs::Metadata) -> bool) -> bool {
+    let inside = file.parent().and_then(|p| p.canonicalize().ok()).is_some_and(|p| p.starts_with(real));
+    inside && fs::symlink_metadata(file).is_ok_and(|about| agreed(&about)) && fs::remove_file(file).is_ok()
 }
 
 /// What was agreed to and would be offered again right now, for what goes to the Recycle Bin. An old download may have been used since, and
@@ -93,17 +166,4 @@ pub fn downloads(folder: &Path, now: SystemTime, rules: Rules) -> (Pile, Pile) {
 }
 
 /// Everything in a folder, for one that goes as a whole.
-pub fn size(folder: &Path) -> u64 {
-    let mut left = vec![folder.to_owned()];
-    let mut sum = 0;
-    while let Some(at) = left.pop() {
-        for entry in fs::read_dir(at).into_iter().flatten().flatten() {
-            match entry.metadata() {
-                Ok(about) if about.is_dir() => left.push(entry.path()),
-                Ok(about) if about.is_file() => sum += about.len(),
-                _ => {}
-            }
-        }
-    }
-    sum
-}
+pub fn size(folder: &Path) -> u64 { through(folder, |_, entry| Some(entry.size)).iter().sum() }

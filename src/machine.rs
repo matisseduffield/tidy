@@ -100,6 +100,8 @@ pub trait Machine: Send + Sync {
     /// How much that freed.
     fn clear(&self, heap: &Heap) -> Result<u64, String>;
     fn recycle(&self, path: &Path) -> Result<(), String>;
+    /// Several, and what came of each. Windows does many together a lot faster than one by one.
+    fn recycle_all(&self, paths: &[PathBuf]) -> Vec<Result<(), String>> { paths.iter().map(|path| self.recycle(path)).collect() }
     /// The same, but only if that other file is there and the same, looked at again right now.
     fn recycle_twin(&self, path: &Path, stays: &Path) -> Result<(), String> {
         if twins::still_there(path, stays) { self.recycle(path) } else { Err("They aren’t the same any more".into()) }
