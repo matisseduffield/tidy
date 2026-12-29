@@ -178,6 +178,93 @@ pub fn button(ui: &egui::Ui, rect: Rect, id: Id, words: &str, icon: Option<Icon>
     answer.clicked()
 }
 
+/// How long a button is held before it takes something away.
+pub const HOLD: f32 = 0.9;
+
+#[derive(Clone, Copy)]
+struct Hold {
+    /// How far it is, from 0 to 1.
+    at: f32,
+    /// What it was held for.
+    what: u64,
+    /// Whether this press can still do it. Not once it has, was let go, or slipped off.
+    live: bool,
+    seen: f64,
+}
+
+/// What holding is for, so that it starts over if that turns into something else on the way.
+pub fn held_for(what: impl std::hash::Hash) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut sum = DefaultHasher::new();
+    what.hash(&mut sum);
+    sum.finish()
+}
+
+/// A button that has to be held, with the mouse or with Space or Enter, and fills up from the middle meanwhile. Letting go or slipping
+/// off takes it back. The first is true once, when it's full, and the second while it's pointed at or held.
+pub fn hold(ui: &egui::Ui, rect: Rect, id: Id, words: &str, kind: Kind, what: u64, can: bool) -> (bool, bool) {
+    // Without the drag, the window behind it would take a long press for being moved.
+    let answer = ui.interact(rect, id, if can { Sense::click_and_drag() } else { Sense::hover() });
+    answer.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can, words));
+    let (ctx, painter) = (ui.ctx(), ui.painter());
+    let (now, mouse, pressed, key, began) = ctx.input(|i| {
+        let ours = |key: &Key| matches!(key, Key::Space | Key::Enter);
+        let began = i.events.iter().any(|event| matches!(event, egui::Event::Key { key, pressed: true, repeat: false, .. } if ours(key)));
+        (i.time, i.pointer.primary_down(), i.pointer.primary_pressed(), i.focused && i.keys_down.iter().any(|key| ours(key)), began)
+    });
+    let by_mouse = mouse && answer.is_pointer_button_down_on() && answer.contains_pointer();
+    let by_key = key && answer.has_focus();
+    let down = can && (by_mouse || by_key);
+    let fresh = Hold { at: 0.0, what, live: false, seen: now };
+    // One that wasn't drawn for a moment starts over.
+    let mut hold = ctx.data(|d| d.get_temp::<Hold>(id)).filter(|hold| hold.what == what && now - hold.seen < 0.5).unwrap_or(fresh);
+    // However long a frame takes, it only counts for a little.
+    let gone = ((now - hold.seen) as f32).clamp(0.0, 0.05);
+    hold.seen = now;
+    if !down {
+        hold.live = false;
+    } else if by_mouse && pressed || by_key && began {
+        (hold.live, hold.at) = (true, 0.0);
+    } else if hold.live {
+        hold.at += gone / HOLD;
+    }
+    let done = hold.live && hold.at >= 1.0;
+    hold.live &= !done;
+    if !hold.live && !done {
+        hold.at = if motion::calm() { 0.0 } else { (hold.at.min(1.0) - gone / 0.2).max(0.0) };
+    }
+    if hold.live || hold.at > 0.0 {
+        ctx.request_repaint();
+    }
+    ctx.data_mut(|d| d.insert_temp(id, hold));
+
+    let lit = if can { near(ctx, &answer) } else { 0.0 };
+    let pushed = motion::turn(ctx, id.with("down"), hold.live, 0.08);
+    let rect = rect.shrink(pushed);
+    let at = hold.at.clamp(0.0, 1.0);
+    let (ground, fill, ink) = match kind {
+        Kind::Main if can => (TEXT.lerp_to_gamma(Color32::from_rgb(0xD8, 0xDB, 0xDE), lit), GREEN, look::PANEL),
+        Kind::Danger if can => (RED.gamma_multiply(0.16 + 0.1 * lit), RED, WARM),
+        _ => (white(22), GREEN, white(90)),
+    };
+    let radius = rect.height() / 2.0;
+    painter.rect_filled(rect, round(radius), ground);
+    // A dot first, that gets as wide as the button.
+    let wide = rect.width() * at;
+    let full = Rect::from_center_size(rect.center(), vec2(wide, wide.min(rect.height())));
+    painter.rect_filled(full, round(full.height() / 2.0), fill);
+    focused(painter, rect.expand(2.0), radius + 2.0, &answer);
+    let galley = layout(painter, words, bold(13.5), rect.width() - 16.0, ink);
+    let corner = pos2(motion::near(ctx, rect.center().x - galley.size().x / 2.0), motion::near(ctx, rect.center().y - galley.size().y / 2.0));
+    painter.galley(corner, galley, ink);
+    if at > 0.0 && can {
+        // Dark where it's full.
+        let galley = layout(painter, words, bold(13.5), rect.width() - 16.0, look::PANEL);
+        painter.with_clip_rect(full.intersect(painter.clip_rect())).galley(corner, galley, look::PANEL);
+    }
+    (done, can && (answer.hovered() || answer.has_focus() || hold.live))
+}
+
 /// How wide a button has to be for these words.
 pub fn button_width(ui: &egui::Ui, words: &str, icon: bool) -> f32 {
     layout(ui.painter(), words, bold(13.5), f32::INFINITY, TEXT).size().x + if icon { 22.0 + 28.0 } else { 34.0 }

@@ -90,7 +90,7 @@ enum News {
 }
 
 /// What went to the Recycle Bin.
-#[derive(Clone)]
+#[derive(Clone, Hash)]
 struct Taken {
     letter: char,
     at: usize,
@@ -238,6 +238,7 @@ impl App {
             app.to_weigh = true;
             platform::wake_in(STARTED);
         } else {
+            app.machine.is_up();
             app.see_along();
             app.watch();
             motion::settle(app.prefs.still);
@@ -511,6 +512,7 @@ impl App {
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Event::Opened { .. } | Event::Keys => {
+                    self.machine.is_up();
                     motion::settle(self.prefs.still);
                     self.page = if event == (Event::Opened { menu: true }) { Page::Menu } else { Page::Main };
                     if event == Event::Keys {
@@ -543,6 +545,7 @@ impl App {
                 Event::Beside => self.close(),
                 Event::Closed => self.put_away(),
                 Event::Due => {
+                    self.machine.is_up();
                     // It's awake now anyway, so a lost icon never stays away for long.
                     platform::check_icon();
                     if std::mem::take(&mut self.to_weigh) {
@@ -636,7 +639,12 @@ impl App {
         Junk::ALL.into_iter().filter(|junk| self.is_picked(*junk)).map(|junk| self.heap(junk)).sum()
     }
 
-    /// Only after a yes. The Recycle Bin comes first, so what's moved there now stays there.
+    /// What's picked right now, for the button that's held to clear it.
+    fn held_heaps(&self) -> u64 {
+        held_for(self.heaps.iter().filter(|heap| self.is_picked(heap.junk)).map(|heap| (heap.junk, heap.size)).collect::<Vec<_>>())
+    }
+
+    /// Only after the button was held. The Recycle Bin comes first, so what's moved there now stays there.
     fn clear(&mut self) {
         let heaps: Vec<Heap> = self.heaps.iter().filter(|heap| self.is_picked(heap.junk)).cloned().collect();
         if self.clearing || heaps.is_empty() {

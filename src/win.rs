@@ -17,7 +17,7 @@ use std::{
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
-    sync::{Arc, atomic::AtomicBool},
+    sync::{Arc, OnceLock, atomic::AtomicBool},
     time::SystemTime,
 };
 use windows_sys::Win32::{
@@ -31,7 +31,7 @@ use windows_sys::Win32::{
         Memory::{GetProcessHeap, HeapOptimizeResources, HeapSetInformation},
         ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
         Registry::*,
-        Threading::{GetCurrentThread, GetProcessTimes, OpenProcess, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
+        Threading::{GetCurrentProcess, GetCurrentThread, GetProcessTimes, OpenProcess, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
     },
     UI::{Controls::{ILD_NORMAL, ImageList_GetIcon}, Shell::*, WindowsAndMessaging::{DestroyIcon, GetForegroundWindow, GetIconInfo, ICONINFO, SW_SHOWNORMAL}},
 };
@@ -510,6 +510,23 @@ fn running() -> Vec<(String, Used)> {
     all
 }
 
+/// How long this program kept the processor busy until it was up. After that it looks through the drives, and that's no weight at startup.
+static OWN_START: OnceLock<u64> = OnceLock::new();
+
+fn busy() -> u64 {
+    let none = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut made, mut ended, mut kernel, mut user) = (none, none, none, none);
+    unsafe { GetProcessTimes(GetCurrentProcess(), &mut made, &mut ended, &mut kernel, &mut user) };
+    [kernel, user].map(|t| (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) / 10_000).iter().sum()
+}
+
+/// For this program itself, which is known better than what can be seen from outside.
+fn own_weight(program: &Path) -> Option<Weight> {
+    let this = std::env::current_exe().ok()?;
+    let same = |path: &Path| path.to_string_lossy().to_lowercase().replace('/', "\\");
+    (same(program) == same(&this)).then(|| startup::weight(*OWN_START.get_or_init(busy)))
+}
+
 /// Adds up what an app's processes use. They're often in folders beside or below the one that's started.
 fn used(program: &Path, running: &[(String, Used)]) -> Option<Used> {
     let whole = program.to_string_lossy().to_lowercase().replace('/', "\\");
@@ -613,7 +630,7 @@ impl Machine for Real {
                 None => startup::name(own_name(&face).as_deref(), &key),
             };
             let mut start = Start { on: is_on(place, &key), place, key, name, weight: None, picture: picture(&face).map(Arc::new) };
-            start.weight = weights.get(&start.id()).copied().or_else(|| used(&program, &running).map(|used| startup::guess(used.memory)));
+            start.weight = own_weight(&program).or_else(|| weights.get(&start.id()).copied()).or_else(|| used(&program, &running).map(|used| startup::guess(used.memory)));
             start
         }).collect();
         all.extend(tasks().into_iter().map(|Task { key, on, home, app }| {
@@ -632,9 +649,13 @@ impl Machine for Real {
         let running = running();
         let all = entries().into_iter().map(|entry| (entry.place, entry.key, entry.program));
         all.chain(tasks().into_iter().map(|task| (Place::Store, task.key, task.home.join("app")))).filter_map(|(place, key, program)| {
-            let used = used(&program, &running)?;
-            Some((format!("{place:?}/{key}"), startup::measured(used.time, used.since)?))
+            let weight = own_weight(&program).or_else(|| used(&program, &running).and_then(|used| startup::measured(used.time, used.since)))?;
+            Some((format!("{place:?}/{key}"), weight))
         }).collect()
+    }
+
+    fn is_up(&self) {
+        OWN_START.get_or_init(busy);
     }
 
     fn show(&self, path: &Path) {
@@ -823,6 +844,20 @@ impl Machine for Real {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_this_app_does_later_is_no_weight_at_startup() {
+        let this = std::env::current_exe().unwrap();
+        OWN_START.get_or_init(|| 120);
+        let since = std::time::Instant::now();
+        // By what it did, as other tests or programs may be busy too.
+        while busy() <= 1000 {
+            assert!(since.elapsed().as_secs() < 60, "it can't be told how busy it is");
+        }
+        assert_eq!(own_weight(&this), Some(Weight::Light));
+        assert_eq!(own_weight(Path::new(&this.to_string_lossy().to_uppercase())), Some(Weight::Light), "however it's written down");
+        assert_eq!(own_weight(Path::new("C:\\Apps\\Other\\other.exe")), None);
+    }
 
     #[test]
     fn what_runs_is_measured_with_how_long_it_has() {

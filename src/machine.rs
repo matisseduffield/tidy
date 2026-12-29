@@ -55,6 +55,8 @@ pub trait Machine: Send + Sync {
     fn starts(&self, weights: &HashMap<String, Weight>) -> Vec<Start>;
     /// How heavy starting was for each, just after signing in.
     fn weigh(&self) -> HashMap<String, Weight>;
+    /// This app is up. What it does from here on, such as looking through the drives, isn't part of starting. Only the first time counts.
+    fn is_up(&self) {}
     fn show(&self, path: &Path);
     /// One of Windows' own pages, such as `ms-settings:storagesense`.
     fn windows_page(&self, _address: &str) {}
@@ -123,6 +125,7 @@ impl<M: Machine> Machine for OnlyLooking<M> {
     fn heaps(&self, rules: Rules) -> Vec<Heap> { self.0.heaps(rules) }
     fn starts(&self, weights: &HashMap<String, Weight>) -> Vec<Start> { self.0.starts(weights) }
     fn weigh(&self) -> HashMap<String, Weight> { self.0.weigh() }
+    fn is_up(&self) { self.0.is_up() }
     fn show(&self, path: &Path) { self.0.show(path) }
     fn rest(&self) { self.0.rest() }
     fn windows_page(&self, address: &str) { self.0.windows_page(address) }

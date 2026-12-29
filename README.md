@@ -5,7 +5,7 @@
 
 - **See what's big** on a map of each drive, by folder or by kind.
 - **Make room**: the biggest files, files saved twice, things you haven't touched in a year, and what grew this week.
-- **Clean up** what can go. It always asks first, and personal files go to the Recycle Bin.
+- **Clean up** what can go. You pick, then hold the button, so nothing goes by accident. Personal files go to the Recycle Bin.
 - **Speed up startup** by switching off what you don't need.
 - **Find** any app, file or setting with Win+Alt+Space.
 - **Back up** game saves and folders to another drive, with older versions kept.

@@ -161,7 +161,7 @@ impl App {
         if button(ui, place(0), Id::unique("no"), "Cancel", None, Kind::Quiet, true) {
             self.page = Page::Main;
         }
-        if button(ui, place(1), Id::unique("yes"), "Clear", None, Kind::Main, size > 0) {
+        if hold(ui, place(1), Id::unique("yes"), window::CLEAR, Kind::Main, self.held_heaps(), size > 0).0 {
             self.clear();
             self.page = Page::Main;
         }

@@ -17,6 +17,8 @@ pub struct Screen {
     pub texts: Vec<(String, Rect)>,
     pub paper: Paper,
     delay: Duration,
+    /// Whether the window was told to go along with the mouse.
+    moved: bool,
     folder: PathBuf,
 }
 
@@ -33,7 +35,7 @@ impl Screen {
         let pc = Arc::new(MadeUp::default());
         let mut app = App::with(ctx.clone(), window, folder.clone(), pc.clone(), events);
         app.frozen = Some(pc.now);
-        Self { ctx, app, pc, tell, time: 0.0, texts: Vec::new(), paper: Paper::default(), delay: Duration::MAX, folder }
+        Self { ctx, app, pc, tell, time: 0.0, texts: Vec::new(), paper: Paper::default(), delay: Duration::MAX, moved: false, folder }
     }
 
     pub fn open(&mut self, menu: bool) {
@@ -78,6 +80,7 @@ impl Screen {
         self.app.take_events();
         let out = self.ctx.clone().run_ui(input, |ui| self.app.draw(ui));
         self.delay = out.viewport_output.values().map(|v| v.repaint_delay).min().unwrap_or(Duration::MAX);
+        self.moved |= out.viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::StartDrag)));
         self.texts.clear();
         fn read(shape: &Shape, clip: Rect, texts: &mut Vec<(String, Rect)>) {
             match shape {
@@ -113,6 +116,24 @@ impl Screen {
 
     pub fn press(&mut self, words: &str) {
         self.click(self.place(words));
+    }
+
+    pub fn button(&mut self, at: Pos2, pressed: bool) {
+        self.frame(vec![E::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() }]);
+    }
+
+    /// Presses, waits that long, and lets go.
+    pub fn hold_for(&mut self, words: &str, seconds: f32) {
+        let at = self.place(words);
+        self.point(at);
+        self.button(at, true);
+        self.wait(seconds);
+        self.button(at, false);
+        self.settle();
+    }
+
+    pub fn hold(&mut self, words: &str) {
+        self.hold_for(words, HOLD + 0.1);
     }
 
     pub fn key(&mut self, key: Key) {
@@ -180,7 +201,7 @@ fn nothing_moves_once_it_has_settled() {
 }
 
 #[test]
-fn clearing_is_asked_about_and_no_means_no() {
+fn clearing_is_held_and_cancel_means_no() {
     let mut screen = popup();
     screen.press("Clean up");
     assert!(screen.has("Clear 14.9 GB?") && screen.has("Recycle Bin") && !screen.has("Old downloads"));
@@ -189,7 +210,9 @@ fn clearing_is_asked_about_and_no_means_no() {
     screen.press("Clean up");
     screen.press("Temporary files");
     assert!(screen.has("Clear 10.1 GB?"));
-    screen.press("Clear");
+    for _ in 0..3 { screen.press("Hold to clear") }
+    assert_eq!(screen.app.heap(Junk::Bin), 92 * (1 << 30) / 10, "a press isn't enough");
+    screen.hold("Hold to clear");
     assert_eq!((screen.app.heap(Junk::Bin), screen.app.heap(Junk::Reports)), (0, 0));
     assert!(screen.app.heap(Junk::Temporary) > 0 && screen.app.heap(Junk::Downloads) > 0);
 }
@@ -200,23 +223,18 @@ fn personal_files_are_never_picked_for_anyone() {
     assert!(screen.has("14.9 GB picked"));
     assert!([Junk::Leftovers, Junk::Downloads, Junk::Zips].iter().all(|junk| !screen.app.is_picked(*junk)));
     screen.press("Old downloads");
-    screen.press("Clear");
-    assert!(screen.has("Your own files go to the Recycle Bin") && screen.app.heap(Junk::Bin) > 0);
-    screen.key(Key::Escape);
-    assert!(screen.has("19.3 GB picked") && screen.app.panel.is_some());
+    assert!(screen.has("Your own files go to the Recycle Bin") && screen.has("19.3 GB picked"));
 }
 
 #[test]
-fn a_game_is_removed_by_steam_and_only_after_a_yes() {
+fn a_game_is_removed_by_steam_and_only_when_held() {
     let mut screen = window(Section::Drives);
     screen.press("Bladewake");
     assert!(screen.has("Not played since June"), "{:?}", screen.words());
-    screen.press("Remove");
-    assert!(screen.has("Remove Bladewake?") && screen.has("Steam asks once more"));
-    screen.press("Cancel");
+    for _ in 0..2 { screen.press("Hold to remove") }
+    assert!(screen.has("Bladewake") && screen.has("Steam asks once more"));
     assert!(screen.pc.removed.lock().unwrap().is_empty());
-    screen.press("Remove");
-    screen.press("Remove");
+    screen.hold("Hold to remove");
     assert_eq!(screen.pc.removed.lock().unwrap().len(), 1);
 }
 
@@ -229,9 +247,9 @@ fn looking_inside_and_putting_a_video_in_the_bin() {
     screen.press("Look inside");
     assert!(screen.has("Holidays") && screen.has("birthday.mov"), "{:?}", screen.words());
     screen.press("birthday.mov");
-    screen.press("Remove");
-    assert!(screen.pc.removed.lock().unwrap().is_empty());
-    screen.press("Remove");
+    screen.press("Hold to remove");
+    assert!(screen.has("Goes to the Recycle Bin") && screen.pc.removed.lock().unwrap().is_empty());
+    screen.hold("Hold to remove");
     assert_eq!(*screen.pc.removed.lock().unwrap(), [PathBuf::from("C:/Users/sam/Videos/birthday.mov")]);
     assert!(!screen.has("birthday.mov") && screen.has("Holidays"));
     screen.press("Holidays");
@@ -248,7 +266,7 @@ fn windows_and_apps_cannot_be_put_in_the_bin() {
     for (kind, inside) in [("Windows", "all.dll"), ("Apps", "Studio")] {
         screen.press(kind);
         if screen.has(inside) { screen.press(inside) }
-        assert!(!screen.has("Remove"), "{kind}: {:?}", screen.words());
+        assert!(!screen.has("Hold to remove"), "{kind}: {:?}", screen.words());
         // Lets go of it first.
         for _ in 0..2 { screen.key(Key::Escape) }
     }
@@ -368,8 +386,7 @@ fn sounds_are_off_until_they_are_wanted() {
     assert!(screen.app.heard.borrow().is_empty());
     screen.app.prefs.sounds = 35;
     screen.press("Old downloads");
-    screen.press("Clear");
-    screen.press("Clear");
+    screen.hold("Hold to clear");
     screen.press("Startup");
     assert_eq!(*screen.app.heard.borrow(), [Sound::Tick, Sound::Done, Sound::Page]);
 }
@@ -721,19 +738,17 @@ fn a_drive_can_be_seen_in_every_way() {
 }
 
 #[test]
-fn a_file_goes_to_the_bin_from_the_list_after_a_yes() {
+fn a_file_goes_to_the_bin_from_the_list_when_held() {
     let mut screen = seeing(closer_page::View::Biggest);
     // It can be typed right away.
     screen.write("lisbon");
     assert!(screen.has("lisbon.mkv") && !screen.has("world.pak"), "{:?}", screen.words());
     screen.press("lisbon.mkv");
     assert!(screen.has("14 GB picked"));
-    screen.press("To Recycle Bin");
-    assert!(screen.has("Move 1 file?"));
-    screen.press("Cancel");
+    assert!(screen.has("1 file, to the Recycle Bin"));
+    screen.press("Hold to remove");
     assert!(screen.pc.removed.lock().unwrap().is_empty());
-    screen.press("To Recycle Bin");
-    screen.press("Move");
+    screen.hold("Hold to remove");
     assert_eq!(*screen.pc.removed.lock().unwrap(), [PathBuf::from("C:/Users/sam/Videos/Holidays/lisbon.mkv")]);
     assert!(!screen.has("lisbon.mkv") && screen.has("14 GB in the Recycle Bin"), "{:?}", screen.words());
     screen.key(Key::Escape);
@@ -762,8 +777,7 @@ fn one_of_the_same_files_always_stays() {
     assert!(screen.has("One of them has to stay") && screen.app.closer.picked.len() == 2);
     screen.press("Desktop / Old");
     assert_eq!(screen.app.closer.picked.len(), 2);
-    screen.press("To Recycle Bin");
-    screen.press("Move");
+    screen.hold("Hold to remove");
     assert_eq!(screen.pc.removed.lock().unwrap().len(), 2);
     assert!(!screen.has("mods.zip") && screen.has("alps.mkv") && screen.has("24 GB is there twice"));
 }
@@ -785,23 +799,21 @@ fn folders_open_down_to_their_files() {
     screen.press("Clips");
     assert!(screen.has("best of.mp4"), "{:?}", screen.words());
     screen.press("best of.mp4");
-    screen.press("Remove");
-    screen.press("Remove");
+    screen.hold("Hold to remove");
     assert!(!screen.has("best of.mp4") && screen.has("finals.mp4"), "{:?}", screen.words());
     assert_eq!(screen.pc.removed.lock().unwrap().len(), 1);
     // A game goes by Steam, and what's Windows' stays.
     screen.press("Games");
     screen.press("Ridgeline");
-    screen.press("Remove");
-    assert!(screen.has("Steam asks once more"));
-    screen.press("Cancel");
+    screen.press("Hold to remove");
+    assert!(screen.has("Steam asks once more") && screen.pc.removed.lock().unwrap().len() == 1);
     screen.press("Games");
     screen.press("Windows");
     screen.app.panel.as_mut().unwrap().scroll = 9999.0;
     screen.settle();
     let inner = screen.texts.iter().filter(|(words, _)| words == "Windows").map(|(_, rect)| rect.center()).max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
     screen.click(inner);
-    assert!(screen.has("Show") && !screen.has("Remove"), "{:?}", screen.words());
+    assert!(screen.has("Show") && !screen.has("Hold to remove"), "{:?}", screen.words());
 }
 
 #[test]
@@ -1056,19 +1068,109 @@ fn a_cover_fits_a_tile_of_any_width() {
 }
 
 #[test]
-fn what_is_asked_about_never_turns_into_something_else() {
+fn what_is_held_never_turns_into_something_else() {
     let mut screen = window(Section::Drives);
     screen.press("Videos");
     screen.press("100 GB");
     screen.press("Look inside");
     screen.press("Clips");
-    screen.press("Remove");
-    assert!(screen.has("Remove Clips?"));
+    let at = screen.place("Hold to remove");
+    screen.point(at);
+    screen.button(at, true);
+    screen.wait(HOLD - 0.3);
     // Something that was sent off from another page before arrives now, and the tiles are in another order.
     let gone = ["alps.mkv", "lisbon.mkv", "beach.mp4"].map(|name| (Path::new("C:/Users/sam/Videos/Holidays").join(name), 15 << 30, Ok(())));
     screen.app.went('C', gone.into());
+    screen.wait(HOLD + 0.3);
+    screen.button(at, false);
     screen.settle();
-    assert!(!screen.words().iter().any(|words| words.starts_with("Remove")), "{:?}", screen.words());
+    assert!(!screen.has("Hold to remove") && screen.pc.removed.lock().unwrap().is_empty(), "{:?}", screen.words());
+}
+
+/// Letting go early, slipping off and coming back, the other button, a frame that takes long, and what's picked changing meanwhile.
+#[test]
+fn only_a_whole_hold_clears() {
+    let mut screen = window(Section::Clean);
+    let all = screen.app.heap(Junk::Bin);
+    for seconds in [0.0, 0.3, HOLD - 0.1] {
+        screen.hold_for("Hold to clear", seconds);
+        assert_eq!(screen.app.heap(Junk::Bin), all, "{seconds} s");
+    }
+    let at = screen.place("Hold to clear");
+    screen.point(at);
+    screen.button(at, true);
+    screen.wait(HOLD - 0.2);
+    screen.point(at + vec2(0.0, 60.0));
+    screen.point(at);
+    screen.wait(HOLD + 0.5);
+    screen.button(at, false);
+    screen.settle();
+    assert_eq!(screen.app.heap(Junk::Bin), all, "slipped off");
+    // Pressed beside it, and slid on.
+    screen.point(at + vec2(0.0, 60.0));
+    screen.button(at + vec2(0.0, 60.0), true);
+    screen.point(at);
+    screen.wait(HOLD + 0.5);
+    screen.button(at, false);
+    screen.settle();
+    assert_eq!(screen.app.heap(Junk::Bin), all, "slid on");
+    let other = |pressed| vec![E::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Default::default() }];
+    screen.frame(other(true));
+    screen.wait(HOLD + 0.5);
+    screen.frame(other(false));
+    assert_eq!(screen.app.heap(Junk::Bin), all, "the right button");
+    screen.button(at, true);
+    screen.time += 10.0;
+    screen.wait(0.1);
+    screen.button(at, false);
+    screen.settle();
+    assert_eq!(screen.app.heap(Junk::Bin), all, "a long frame");
+    screen.button(at, true);
+    screen.wait(HOLD - 0.2);
+    screen.app.picked.insert(Junk::Downloads);
+    screen.wait(HOLD + 0.5);
+    screen.button(at, false);
+    screen.settle();
+    assert_eq!(screen.app.heap(Junk::Bin), all, "that wasn't what it was held for");
+    screen.hold("Hold to clear");
+    assert_eq!((screen.app.heap(Junk::Bin), screen.app.heap(Junk::Downloads)), (0, 0));
+}
+
+#[test]
+fn a_held_key_clears_and_a_short_one_does_not() {
+    for key in [Key::Space, Key::Enter] {
+        let mut screen = window(Section::Clean);
+        let all = screen.app.heap(Junk::Bin);
+        screen.ctx.memory_mut(|m| m.request_focus(Id::unique("clear")));
+        let tell = |pressed, repeat| vec![E::Key { key, physical_key: None, pressed, repeat, modifiers: Default::default() }];
+        for _ in 0..3 { screen.key(key) }
+        assert_eq!(screen.app.heap(Junk::Bin), all);
+        // Windows sends a held key again and again.
+        screen.frame(tell(true, false));
+        for _ in 0..12 { screen.wait(0.1); screen.frame(tell(true, true)) }
+        screen.frame(tell(false, false));
+        screen.settle();
+        assert_eq!(screen.app.heap(Junk::Bin), 0);
+    }
+}
+
+/// One hold does one thing, however long it goes on.
+#[test]
+fn holding_on_does_it_once() {
+    let mut screen = popup();
+    screen.press("Clean up");
+    screen.hold_for("Hold to clear", 4.0);
+    assert!(screen.app.page == Page::Main && screen.app.panel.is_none() && screen.app.heap(Junk::Bin) == 0);
+    let mut screen = window(Section::Drives);
+    screen.press("Bladewake");
+    screen.moved = false;
+    screen.hold_for("Hold to remove", 4.0);
+    assert_eq!(screen.pc.removed.lock().unwrap().len(), 1);
+    assert!(!screen.moved, "a long press is no reason to move the window");
+    let at = pos2(500.0, 20.0);
+    screen.button(at, true);
+    screen.point(at + vec2(20.0, 0.0));
+    assert!(screen.moved, "that is one");
 }
 
 #[test]
@@ -1088,7 +1190,8 @@ fn what_the_map_removed_is_not_there_twice() {
     let known = |screen: &Screen, name: &str| screen.app.closer.twins[&'C'].iter().any(|group| group.paths.iter().any(|path| path.ends_with(name)));
     assert!(known(&screen, "alps.mkv") && known(&screen, "Old/mods.zip"));
     screen.key(Key::Escape);
-    for words in ["Videos", "Downloads", "Look inside", "alps (1).mkv", "Remove", "Remove"] { screen.press(words) }
+    for words in ["Videos", "Downloads", "Look inside", "alps (1).mkv"] { screen.press(words) }
+    screen.hold("Hold to remove");
     assert_eq!(screen.pc.removed.lock().unwrap().len(), 1);
     assert!(!known(&screen, "alps.mkv"), "it's the only one now");
     // A folder takes what's in it along.

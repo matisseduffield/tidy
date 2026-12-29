@@ -250,6 +250,10 @@ fn pictures() {
             save("a1 popup", &screen);
             screen.press("Clean up");
             save("a2 ask", &screen);
+            screen.point(screen.place("Hold to clear"));
+            screen.button(screen.place("Hold to clear"), true);
+            screen.wait(0.5);
+            save("a4 held", &screen);
             let mut screen = popup(true);
             screen.point(screen.place("Open Tidy"));
             save("a3 menu", &screen);
@@ -259,8 +263,10 @@ fn pictures() {
             save("b1 map", &screen);
             screen.press("Bladewake");
             save("b2 game", &screen);
-            screen.press("Remove");
-            save("b3 sure", &screen);
+            screen.point(screen.place("Hold to remove"));
+            screen.button(screen.place("Hold to remove"), true);
+            screen.wait(0.5);
+            save("b3 held", &screen);
         });
         s.spawn(|| {
             let mut screen = window(Section::Drives);
@@ -291,8 +297,11 @@ fn pictures() {
             save("e4 cleared", &screen);
             screen.app.toast = None;
             screen.press("Old downloads");
-            screen.press("Clear");
-            save("e2 sure", &screen);
+            screen.point(screen.place("Hold to clear"));
+            screen.button(screen.place("Hold to clear"), true);
+            screen.wait(0.5);
+            save("e2 held", &screen);
+            screen.button(Pos2::ZERO, false);
             screen.press("About");
             save("e3 about", &screen);
         });
@@ -332,8 +341,10 @@ fn pictures() {
                         screen.app.closer.typed = "sam over 5 gb".into();
                         screen.settle();
                         save("m3b typed", &screen);
-                        screen.press("To Recycle Bin");
-                        save("m3c sure", &screen);
+                        screen.point(screen.place("Hold to remove"));
+                        screen.button(screen.place("Hold to remove"), true);
+                        screen.wait(0.5);
+                        save("m3c held", &screen);
                         screen.app.closer.typed = "zzz".into();
                         screen.settle();
                         save("m3d none", &screen);
@@ -405,8 +416,10 @@ fn only_the_map() {
             save("b1 map", &screen);
             screen.press("Bladewake");
             save("b2 game", &screen);
-            screen.press("Remove");
-            save("b3 sure", &screen);
+            screen.point(screen.place("Hold to remove"));
+            screen.button(screen.place("Hold to remove"), true);
+            screen.wait(0.5);
+            save("b3 held", &screen);
         });
         s.spawn(|| {
             let mut screen = window(Section::Drives);

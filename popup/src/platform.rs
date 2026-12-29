@@ -213,6 +213,23 @@ unsafe extern "system" fn all_of_it(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
     }
 }
 
+/// The popup is on its way: since when, and since when it has the size of what's on it now. The app gives it that as soon as it draws,
+/// which can take longer than usual on a busy PC. Seen before that, its lower end would be cut off.
+#[derive(Clone, Copy)]
+struct Coming { asked: u64, sized: Option<(u64, (i32, i32))> }
+
+static COMING: Mutex<Option<Coming>> = Mutex::new(None);
+
+impl Coming {
+    /// Not yet to be seen. The picture comes a moment after the size, and an app that never says a size isn't waited for any longer.
+    fn waits(self, now: u64) -> bool {
+        match self.sized {
+            Some((at, _)) => now.saturating_sub(at) < 20,
+            None => now.saturating_sub(self.asked) < 1500,
+        }
+    }
+}
+
 /// The popup. The handle may cross threads.
 #[derive(Clone, Copy)]
 pub struct Window(isize);
@@ -259,6 +276,7 @@ impl Window {
     }
 
     pub fn hide(self) {
+        *COMING.lock().unwrap() = None;
         if self.visible() {
             HIDDEN_AT.store(unsafe { GetTickCount64() }, Relaxed);
         }
@@ -353,6 +371,7 @@ impl Window {
     pub fn spread(self) {
         unsafe {
             SPREAD.store(true, Relaxed);
+            *COMING.lock().unwrap() = None;
             CENTRED.store(false, Relaxed);
             self.cloak(true);
             // The taskbar only looks at what kind of window it is when it appears.
@@ -431,6 +450,7 @@ impl Window {
         self.unminimise();
         unsafe { ShowWindow(self.hwnd(), SW_SHOW) };
         self.place(None);
+        *COMING.lock().unwrap() = Some(Coming { asked: unsafe { GetTickCount64() }, sized: None });
         self.front();
         if !later(UNCLOAK, 90) {
             self.cloak(false);
@@ -450,7 +470,28 @@ impl Window {
             if size.is_none() || (now.left, now.top, now.right - now.left, now.bottom - now.top) != (x, y, w, h) {
                 SetWindowPos(self.hwnd(), HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
             }
+            if size.is_some()
+                && let Some(coming) = COMING.lock().unwrap().as_mut()
+            {
+                let since = coming.sized.map_or_else(|| GetTickCount64(), |(since, _)| since);
+                coming.sized = Some((since, (w, h)));
+            }
         }
+    }
+
+    /// Whether the popup can be seen from now on. If its old size came back in between, as both threads place it, it gets its own again.
+    fn is_sized(self) -> bool {
+        let Some(coming) = *COMING.lock().unwrap() else { return true };
+        if coming.waits(unsafe { GetTickCount64() }) {
+            return false;
+        }
+        *COMING.lock().unwrap() = None;
+        if let Some((_, size)) = coming.sized
+            && !SPREAD.load(Relaxed)
+        {
+            self.place(Some(size));
+        }
+        true
     }
 }
 
@@ -871,6 +912,9 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
             SetTimer(hwnd, w, l as u32, None);
         },
         WM_TIMER if w == WATCH => look(hwnd, shell),
+        WM_TIMER if w == UNCLOAK && !shell.window.is_sized() => unsafe {
+            SetTimer(hwnd, UNCLOAK, 15, None);
+        },
         WM_TIMER if w == UNCLOAK => {
             unsafe { KillTimer(hwnd, UNCLOAK) };
             shell.window.cloak(false);
@@ -1331,5 +1375,75 @@ mod tests {
         assert!(!SPREAD.load(Relaxed) && window.visible() && !minimised());
         has_focus();
         window.hide();
+    }
+
+    #[test]
+    fn a_popup_that_is_slow_to_draw_is_only_seen_once_it_has_its_size() {
+        let start = Coming { asked: 1000, sized: None };
+        assert!(start.waits(1090) && start.waits(2400) && !start.waits(2500), "for a while, but not for ever");
+        let sized = Coming { sized: Some((1500, (360, 386))), ..start };
+        assert!(sized.waits(1510) && !sized.waits(1520));
+
+        const WHAT: &str = "POPUP_TEST_OF_COMING";
+        if std::env::var_os(WHAT).is_none() {
+            // It has an icon and timers of its own, so it's a program of its own.
+            let _turn = TURN.lock();
+            let this = "platform::tests::a_popup_that_is_slow_to_draw_is_only_seen_once_it_has_its_size";
+            let done = std::process::Command::new(std::env::current_exe().unwrap()).args([this, "--exact"]).env(WHAT, "1").output().unwrap();
+            assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stdout));
+            return;
+        }
+        unsafe extern "system" fn app(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            unsafe { DefWindowProcW(hwnd, message, w, l) }
+        }
+        /// Lets the window's thread answer for so long, or until this has been said.
+        fn go_on(heard: &std::sync::mpsc::Receiver<Event>, until: Event, most: u64) -> bool {
+            let since = std::time::Instant::now();
+            while since.elapsed() < Duration::from_millis(most) {
+                let mut message: MSG = unsafe { std::mem::zeroed() };
+                while unsafe { PeekMessageW(&mut message, ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                    unsafe { DispatchMessageW(&message) };
+                }
+                if heard.try_iter().any(|event| event == until) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            false
+        }
+        call_it("PopupTestOfComing");
+        unsafe {
+            let class = wide("Popup test of coming");
+            let mut kind: WNDCLASSW = std::mem::zeroed();
+            kind.lpfnWndProc = Some(app);
+            kind.lpszClassName = class.as_ptr();
+            RegisterClassW(&kind);
+            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, class.as_ptr(), ptr::null(), WS_POPUP, -10_000, -10_000, 360, 292, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null());
+            let popup = Window(hwnd as isize);
+            let high = || {
+                let mut rect: RECT = std::mem::zeroed();
+                GetWindowRect(hwnd, &mut rect);
+                rect.bottom - rect.top
+            };
+            let (tell, heard) = std::sync::mpsc::channel();
+            let tell = Mutex::new(tell);
+            start_shell(popup, move |event| {
+                let _ = tell.lock().unwrap().send(event);
+            });
+            PostMessageW(tray_window(), OPEN, 0, 0);
+            assert!(!go_on(&heard, Event::Shown, 500), "the app hasn't drawn it yet");
+            assert_eq!(high(), 292);
+            popup.place(Some((360, 386)));
+            // The other thread was still busy with the old size.
+            SetWindowPos(hwnd, ptr::null_mut(), 0, 0, 360, 292, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            assert!(go_on(&heard, Event::Shown, 1000), "now it can be seen");
+            assert_eq!(high(), 386, "all of it");
+
+            // An app that never gives it a size isn't left out of sight.
+            popup.hide();
+            HIDDEN_AT.store(0, Relaxed);
+            PostMessageW(tray_window(), OPEN, 0, 0);
+            assert!(go_on(&heard, Event::Shown, 4000));
+        }
     }
 }

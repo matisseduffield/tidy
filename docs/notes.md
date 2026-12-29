@@ -3,7 +3,7 @@
 What fills the drives, what can go, and what slows startup. Windows, Rust, eframe/egui 0.38.
 
 - `src/*.rs` is everything that can be tested without a window: going through a drive (`scan`), what counts as what (`kinds`, `tiles`), the map (`map`), what can go (`clean`), what starts along (`startup`), Steam's lists (`steam`).
-- How heavy an app is at startup is measured a minute and a half after signing in, from the processor time of apps that were started in the last five minutes. Older ones aren't measured, as they've been busy with other things. Until there's a measurement it's a guess from their memory.
+- How heavy an app is at startup is measured a minute and a half after signing in, from the processor time of apps that were started in the last five minutes. Older ones aren't measured, as they've been busy with other things. Until there's a measurement it's a guess from their memory. Tidy itself is counted only until it's up: looking through the drives comes after that.
 - A file that OneDrive took off the PC to make room stays in the newest copy, as long as it's the same one. Nothing is fetched from the cloud for a copy.
 - `machine.rs` is the PC as the app sees it. `win.rs` is the real one, and the only file that changes anything.
 - `src/app` is what's seen: `popup_page.rs`, `window.rs`, `find_page.rs`, `backup_page.rs`, `settings.rs`. `popup` is the crate shared in spirit with Swap, Mixer and Charge.

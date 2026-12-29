@@ -12,9 +12,12 @@ use std::{
     time::Duration,
 };
 use windows_sys::Win32::{
-    Foundation::{FILETIME, GlobalFree},
+    Foundation::{FILETIME, GlobalFree, HWND},
     System::{DataExchange::*, Diagnostics::Debug::*, ErrorReporting::*, LibraryLoader::*, Memory::*, Ole::CF_UNICODETEXT, SystemInformation::GetTickCount64, Threading::*, Time::*},
-    UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+    UI::{
+        Shell::ShellExecuteW,
+        WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE, SW_SHOWNORMAL},
+    },
 };
 use zeroize::Zeroizing;
 
@@ -53,17 +56,23 @@ static COPIED: Mutex<Option<(Zeroizing<Vec<u16>>, u64)>> = Mutex::new(None);
 /// Windows counts every change of the clipboard; this is the count after ours.
 static COPY_NUMBER: AtomicU32 = AtomicU32::new(0);
 
-struct OpenClip;
+/// Opened by a window of its own, for as long as it's open, so that nothing else has it meanwhile.
+struct OpenClip(HWND);
 
 impl OpenClip {
     /// Another program may be using it for a moment.
     fn new() -> Option<Self> {
-        (0..10).find_map(|attempt| {
+        let window = unsafe { CreateWindowExW(0, wide("STATIC").as_ptr(), ptr::null(), 0, 0, 0, 0, 0, HWND_MESSAGE, ptr::null_mut(), ptr::null_mut(), ptr::null()) };
+        let open = (0..10).any(|attempt| {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            (unsafe { OpenClipboard(ptr::null_mut()) } != 0).then_some(Self)
-        })
+            unsafe { OpenClipboard(window) != 0 }
+        });
+        if !open {
+            unsafe { DestroyWindow(window) };
+        }
+        open.then_some(Self(window))
     }
 
     fn put(&self, format: u32, data: &[u8]) -> bool {
@@ -100,7 +109,10 @@ impl OpenClip {
 
 impl Drop for OpenClip {
     fn drop(&mut self) {
-        unsafe { CloseClipboard() };
+        unsafe {
+            CloseClipboard();
+            DestroyWindow(self.0);
+        }
     }
 }
 
@@ -139,8 +151,8 @@ pub fn forget_copied() -> bool {
     let mut copied = COPIED.lock().unwrap();
     let Some((text, _)) = &*copied else { return true };
     let Some(clip) = OpenClip::new() else { return false };
-    if clip.holds(text) {
-        unsafe { EmptyClipboard() };
+    if clip.holds(text) && unsafe { EmptyClipboard() } == 0 {
+        return false;
     }
     *copied = None;
     COPY_NUMBER.store(0, Relaxed);

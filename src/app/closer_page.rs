@@ -3,7 +3,7 @@
 use super::*;
 use kinds::Kind as Sort;
 use tidy::{grew::{self, Grown}, listing::Entry, scan::Held, sift::{self, Order, Spot, Wish}, tiles, twins};
-use window::{Removal, TOP, rolled, sort_look, two};
+use window::{Removal, TOP, rolled, sort_look};
 
 const DAY: u64 = 86_400;
 const STRIP: f32 = 62.0;
@@ -429,12 +429,10 @@ impl App {
         let rect = Rect::from_min_size(pos2(room.left(), WINDOW.y - window::EDGE - STRIP), vec2(room.width(), STRIP));
         card(ui.painter(), rect);
         let (many, size) = (self.closer.picked.len() as u64, self.closer.picked.values().sum::<u64>());
-        let sure = self.panel.as_ref().is_some_and(|panel| panel.sure) && many > 0;
         let going = self.closer.going;
         let (first, second) = match () {
             () if going => ("Moving".to_owned(), "This can take a moment".to_owned()),
-            () if sure => (format!("Move {}?", plural(many, "file")), "You can still get them back from the bin".into()),
-            () if many > 0 => (format!("{} picked", kinds::size(counting(ui.ctx(), "to go", size))), plural(many, "file")),
+            () if many > 0 => (format!("{} picked", kinds::size(counting(ui.ctx(), "to go", size))), format!("{}, to the Recycle Bin", plural(many, "file"))),
             () => (words.0.into(), words.1.into()),
         };
         let left = rect.left_center() + vec2(18.0, 0.0);
@@ -443,13 +441,10 @@ impl App {
         let end = rect.right_center() - vec2(14.0, 0.0);
         if going {
             spinner(ui, end - vec2(14.0, 0.0), 22.0, TEXT);
-        } else if sure {
-            let (no, yes) = two(ui, end, "Cancel", "Move", Kind::Main);
-            if (no || yes) && let Some(panel) = &mut self.panel { panel.sure = false }
-            if yes { self.send() }
         } else if many > 0 {
-            let wide = button_width(ui, "To Recycle Bin", false);
-            if button(ui, Rect::from_min_size(end - vec2(wide, 17.0), vec2(wide, 34.0)), Id::unique("to bin"), "To Recycle Bin", None, Kind::Main, true) && let Some(panel) = &mut self.panel { panel.sure = true }
+            let wide = button_width(ui, window::REMOVE, false);
+            let what = held_for(self.closer.picked.iter().fold(0u64, |sum, one| sum.wrapping_add(held_for(one))));
+            if hold(ui, Rect::from_min_size(end - vec2(wide, 17.0), vec2(wide, 34.0)), Id::unique("to bin"), window::REMOVE, Kind::Danger, what, true).0 { self.send() }
         } else if let Some(more) = more {
             let wide = button_width(ui, more, false);
             return button(ui, Rect::from_min_size(end - vec2(wide, 17.0), vec2(wide, 34.0)), Id::unique("pick more"), more, None, Kind::Quiet, true);
@@ -909,7 +904,6 @@ impl App {
     fn line_strip(&mut self, ui: &egui::Ui, room: Rect, letter: char, line: &Line, path: PathBuf) {
         let rect = Rect::from_min_size(pos2(room.left(), WINDOW.y - window::EDGE - STRIP), vec2(room.width(), STRIP));
         card(ui.painter(), rect);
-        let sure = self.panel.as_ref().is_some_and(|panel| panel.sure);
         let removal = self.line_removal(letter, line, &path);
         let root = self.looks.get(&letter).map(|look| look.drive.root.clone()).unwrap_or_default();
         let mut parts = parts_of(&path, &root);
@@ -924,27 +918,25 @@ impl App {
             words("Moving", "This can take a moment");
             return spinner(ui, end - vec2(14.0, 0.0), 22.0, TEXT);
         }
-        if sure && let Some(removal) = removal {
-            words(&format!("Remove {}?", line.name), match removal { Removal::Bin(..) => "It goes to the Recycle Bin", Removal::Uninstall(Some(_)) => "Steam asks once more", Removal::Uninstall(None) => "Opens the list of apps in Windows" });
-            let (no, yes) = two(ui, end, "Cancel", "Remove", Kind::Danger);
-            if (no || yes) && let Some(panel) = &mut self.panel { panel.sure = false }
-            if yes {
-                match removal {
-                    Removal::Uninstall(app) => self.machine.uninstall(app),
-                    Removal::Bin(path, _) => {
-                        self.closer.going = true;
-                        let size = line.size;
-                        self.aside(move |machine| { let end = machine.recycle(&path); News::Gone(letter, vec![(path, size, end)]) });
-                    }
-                }
-            }
-            return;
-        }
-        words(&line.name, &format!("{}, {}", kinds::size(line.size), place(&parts)));
         let mut x = end.x;
         let mut spot = |words: &str| { let wide = button_width(ui, words, false); x -= wide; let rect = Rect::from_min_size(pos2(x, end.y - 17.0), vec2(wide, 34.0)); x -= 8.0; rect };
-        if removal.is_some() && button(ui, spot("Remove"), Id::unique("remove"), "Remove", None, Kind::Danger, true) && let Some(panel) = &mut self.panel { panel.sure = true }
+        let (mut done, mut says) = (false, None);
+        if let Some(removal) = &removal {
+            let near;
+            (done, near) = hold(ui, spot(window::REMOVE), Id::unique("remove"), window::REMOVE, Kind::Danger, held_for(removal), true);
+            says = near.then(|| removal.says().to_owned());
+        }
         if button(ui, spot("Show"), Id::unique("show"), "Show", None, Kind::Quiet, true) { self.machine.show(&path) }
+        words(&line.name, &says.unwrap_or_else(|| format!("{}, {}", kinds::size(line.size), place(&parts))));
+        match removal.filter(|_| done) {
+            Some(Removal::Uninstall(app)) => self.machine.uninstall(app),
+            Some(Removal::Bin(path, _)) => {
+                self.closer.going = true;
+                let size = line.size;
+                self.aside(move |machine| { let end = machine.recycle(&path); News::Gone(letter, vec![(path, size, end)]) });
+            }
+            None => {}
+        }
     }
 
     // ------------------------------------------------------------ kinds of files

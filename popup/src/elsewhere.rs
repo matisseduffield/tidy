@@ -46,6 +46,7 @@ pub fn leave() -> ! {
 }
 pub fn starts_with_windows() -> bool { false }
 pub fn set_starts_with_windows(_: bool) -> Result<(), String> { Ok(()) }
+pub fn left_menu() {}
 pub fn follow_move() {}
 pub fn is_open() -> bool { false }
 pub fn set_dot(_: bool) {}

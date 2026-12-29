@@ -27,7 +27,7 @@ pub struct Panel {
     /// Which kind is being looked into, and the folders that were gone through. Empty for the whole drive.
     path: Vec<(Sort, usize)>,
     pub(super) selected: Option<usize>,
-    /// Whether removing what's selected, or clearing what's picked, has been asked about.
+    /// Whether going back to a copy, or resetting the settings, has been asked about.
     pub(super) sure: bool,
     /// What's asked about switching on or off.
     pub(super) switching: Option<String>,
@@ -71,12 +71,27 @@ impl Panel {
     }
 }
 
-/// What pressing Remove does.
+/// Taking something away has to be held.
+pub(super) const REMOVE: &str = "Hold to remove";
+pub(super) const CLEAR: &str = "Hold to clear";
+
+/// What holding Remove does.
+#[derive(Hash)]
 pub(super) enum Removal {
     /// To the Recycle Bin.
     Bin(PathBuf, Taken),
     /// By Steam, or in Windows' own list of apps.
     Uninstall(Option<u32>),
+}
+
+impl Removal {
+    pub(super) fn says(&self) -> &'static str {
+        match self {
+            Self::Bin(..) => "Goes to the Recycle Bin",
+            Self::Uninstall(Some(_)) => "Steam asks once more",
+            Self::Uninstall(None) => "Opens the list in Windows",
+        }
+    }
 }
 
 pub(super) fn sort_look(kind: Sort) -> (Icon, Color32) {
@@ -360,12 +375,11 @@ impl App {
         let changed = select != panel.selected;
         let mut wanted = None;
         let mut find = false;
-        let sure = panel.sure && !changed;
         match chosen {
             None => find = true,
             Some(tile) => {
                 card(ui.painter(), strip);
-                wanted = self.strip(ui, strip, tile, look, sure);
+                wanted = self.strip(ui, strip, tile, look);
             }
         }
         if find && let Some(view) = self.finds(ui, room, letter) {
@@ -376,7 +390,7 @@ impl App {
         }
         let Some(panel) = &mut self.panel else { return };
         if changed {
-            (panel.selected, panel.sure) = (select, false);
+            panel.selected = select;
         }
         match go {
             Some(None) => {
@@ -404,14 +418,8 @@ impl App {
                 self.sound(Sound::Page);
             }
             Some(Wish::Show(path)) => self.machine.show(&path),
-            Some(Wish::Ask) => panel.sure = true,
-            Some(Wish::Not) => panel.sure = false,
-            Some(Wish::Remove(Removal::Uninstall(app))) => {
-                panel.sure = false;
-                self.machine.uninstall(app);
-            }
+            Some(Wish::Remove(Removal::Uninstall(app))) => self.machine.uninstall(app),
             Some(Wish::Remove(Removal::Bin(path, taken))) => {
-                panel.sure = false;
                 self.aside(move |machine| {
                     let end = machine.recycle(&path);
                     News::Removed(path, taken, end)
@@ -492,7 +500,7 @@ impl App {
     }
 
     /// What's known about the tile that's selected, and what can be done with it.
-    fn strip(&self, ui: &egui::Ui, rect: Rect, tile: &Tile, look: &Look, sure: bool) -> Option<Wish> {
+    fn strip(&self, ui: &egui::Ui, rect: Rect, tile: &Tile, look: &Look) -> Option<Wish> {
         let game = match tile.what {
             What::Game(folder) => look.games.iter().find(|game| game.at == folder),
             _ => None,
@@ -512,26 +520,6 @@ impl App {
         }
         let end = rect.right_center() - vec2(14.0, 0.0);
         let left = rect.left_center() + vec2(62.0, 0.0);
-        let name = |words: &str| write(painter, left - vec2(0.0, 9.5), words, bold(14.5), 280.0, TEXT);
-        let below = |words: &str| write(painter, left + vec2(0.0, 10.0), words, medium(12.5), 260.0, QUIET);
-        if sure && let Some(removal) = removal {
-            name(&format!("Remove {}?", tile.name));
-            below(match removal {
-                Removal::Bin(..) => "It goes to the Recycle Bin",
-                Removal::Uninstall(Some(_)) => "Steam asks once more",
-                Removal::Uninstall(None) => "Opens the list of apps in Windows",
-            });
-            return match two(ui, end, "Cancel", "Remove", Kind::Danger) {
-                (true, _) => Some(Wish::Not),
-                (_, true) => Some(Wish::Remove(removal)),
-                _ => None,
-            };
-        }
-        name(&tile.name);
-        below(&match game.and_then(|game| game.game.as_ref()) {
-            Some(game) => played(game.last, self.now()),
-            None => kinds::size(tile.size),
-        });
         let mut wish = None;
         let mut x = end.x;
         let mut place = |words: &str| {
@@ -541,8 +529,14 @@ impl App {
             x -= 8.0;
             rect
         };
-        if removal.is_some() && button(ui, place("Remove"), Id::unique("remove"), "Remove", None, Kind::Danger, true) {
-            wish = Some(Wish::Ask);
+        // What it does is said before it's done.
+        let mut says = None;
+        if let Some(removal) = removal {
+            let (done, near) = hold(ui, place(REMOVE), Id::unique("remove"), REMOVE, Kind::Danger, held_for(&removal), true);
+            says = near.then(|| removal.says());
+            if done {
+                wish = Some(Wish::Remove(removal));
+            }
         }
         if button(ui, place("Show"), Id::unique("show"), "Show", None, Kind::Quiet, true) {
             wish = Some(Wish::Show(path));
@@ -552,6 +546,14 @@ impl App {
         {
             wish = Some(Wish::Inside(tile.kind, at));
         }
+        let wide = (x - left.x - 4.0).min(280.0);
+        write(painter, left - vec2(0.0, 9.5), &tile.name, bold(14.5), wide, TEXT);
+        let below = match game.and_then(|game| game.game.as_ref()) {
+            _ if says.is_some() => says.unwrap_or_default().into(),
+            Some(game) => played(game.last, self.now()),
+            None => kinds::size(tile.size),
+        };
+        write(painter, left + vec2(0.0, 10.0), &below, medium(12.5), wide, QUIET);
         wish
     }
 
@@ -583,12 +585,10 @@ impl App {
         title(ui, room, "Clean up");
         let size = self.picked_size();
         let own = Junk::ALL.into_iter().any(|junk| !junk.safe() && self.is_picked(junk));
-        let sure = self.panel.as_ref().is_some_and(|panel| panel.sure) && size > 0;
         let (words, below) = match () {
             () if self.clearing => ("Clearing".to_owned(), "This can take a moment"),
             () if !self.known.0 => ("Looking".into(), "This can take a moment"),
-            () if sure => (format!("Clear {}?", kinds::size(size)), if own { "Your own files go to the Recycle Bin" } else { "This can’t be undone" }),
-            () if size > 0 => (format!("{} picked", kinds::size(counting(&ctx, "picked", size))), "Nothing goes until you say so"),
+            () if size > 0 => (format!("{} picked", kinds::size(counting(&ctx, "picked", size))), if own { "Your own files go to the Recycle Bin" } else { "This can’t be undone" }),
             () if self.heaps.iter().all(|heap| heap.size == 0) => ("All clean".into(), "Nothing to clear"),
             () => ("Nothing picked".into(), "Press what can go"),
         };
@@ -599,25 +599,15 @@ impl App {
         let end = card.right_center() - vec2(18.0, 0.0);
         if self.clearing || !self.known.0 {
             spinner(ui, end - vec2(12.0, 0.0), 24.0, TEXT);
-        } else if sure {
-            let (no, yes) = two(ui, end, "Cancel", "Clear", Kind::Main);
-            if no || yes {
-                if let Some(panel) = &mut self.panel {
-                    panel.sure = false;
-                }
-                if yes {
-                    self.clear();
-                }
+        } else if size > 0 {
+            let wide = button_width(ui, CLEAR, false);
+            if hold(ui, Rect::from_min_size(end - vec2(wide, 17.0), vec2(wide, 34.0)), Id::unique("clear"), CLEAR, Kind::Main, self.held_heaps(), true).0 {
+                self.clear();
             }
         } else {
-            let (words, icon) = if size > 0 { ("Clear", None) } else { ("Look again", Some(Icon::Again)) };
-            let wide = button_width(ui, words, icon.is_some()).max(78.0);
-            if button(ui, Rect::from_min_size(end - vec2(wide, 17.0), vec2(wide, 34.0)), Id::unique("clear"), words, icon, Kind::Main, true) {
-                if size > 0 {
-                    self.panel.as_mut().expect("only drawn while it's open").sure = true;
-                } else {
-                    self.refresh(true);
-                }
+            let wide = button_width(ui, "Look again", true);
+            if button(ui, Rect::from_min_size(end - vec2(wide, 17.0), vec2(wide, 34.0)), Id::unique("look again"), "Look again", Some(Icon::Again), Kind::Main, true) {
+                self.refresh(true);
             }
         }
         const GAP: f32 = 12.0;
@@ -662,9 +652,6 @@ impl App {
                     self.picked.insert(junk);
                 }
                 self.sound(Sound::Tick);
-                if let Some(panel) = &mut self.panel {
-                    panel.sure = false;
-                }
             }
         }
     }
@@ -832,8 +819,6 @@ fn place_of(sizes: &[u64], area: Rect, at: usize) -> Option<Rect> {
 enum Wish {
     Inside(Sort, usize),
     Show(PathBuf),
-    Ask,
-    Not,
     Remove(Removal),
 }
 
