@@ -24,6 +24,7 @@ pub struct Raw {
     pub written: u64,
     /// A part of something else, or one that Windows doesn't show either.
     pub hidden: bool,
+    pub version: String,
     /// Every folder that the line talks about, once it's been looked at.
     pub about: Option<Vec<PathBuf>>,
 }
@@ -52,6 +53,10 @@ pub struct App {
     pub home: Option<PathBuf>,
     /// The app that it's a part of, which has its size too.
     pub within: Option<String>,
+    /// What starts it along with Windows, by the names of the startup page.
+    pub boots: Vec<String>,
+    /// Whether that would be known: its folder is, and nothing in there could be another app's.
+    pub boots_known: bool,
     pub picture: Option<Arc<image::RgbaImage>>,
 }
 
@@ -75,9 +80,80 @@ pub fn app(place: Place, key: &str, raw: &Raw) -> Option<App> {
         part: key.to_lowercase().ends_with(".sdb") || is_part(name, &raw.maker),
         home: None,
         within: None,
+        boots: vec![],
+        boots_known: false,
         picture: None,
         raw: raw.clone(),
     })
+}
+
+/// Whether something that starts along with Windows is this app. `key` is what Windows calls it there.
+pub fn starts_along(app: &App, key: &str, program: &Path) -> bool {
+    if app.part { return false }
+    if let Some(home) = &app.home && is_in(program, home) { return true }
+    let name = letters(&plain(&app.raw.name));
+    let stem = |path: &Path| path.file_stem().map(|name| letters(&name.to_string_lossy())).unwrap_or_default();
+    says_something(&name) && (stem(Path::new(key)) == name || letters(key) == name || stem(program) == name)
+}
+
+/// Something that starts along with Windows: its name on the startup page, what Windows calls it, and what it starts.
+pub struct Along { pub id: String, pub key: String, pub programs: Vec<PathBuf> }
+
+/// Finds out which apps start along with Windows, and for which ones nobody can tell.
+pub fn find_boots(apps: &mut [App], all: &[Along], places: &Places) {
+    let roots: Vec<Vec<PathBuf>> = apps.iter().map(|app| if app.part { vec![] } else { roots(app, places) }).collect();
+    for (app, roots) in apps.iter_mut().zip(&roots) { (app.boots, app.boots_known) = (vec![], !roots.is_empty()) }
+    for one in all {
+        let sure: Vec<usize> = (0..apps.len()).filter(|&at| one.programs.iter().any(|program| starts_along(&apps[at], &one.key, program))).collect();
+        if !sure.is_empty() {
+            for at in sure { apps[at].boots.push(one.id.clone()); apps[at].boots_known = true }
+            continue;
+        }
+        // The app whose folder is closest around it.
+        let deep = |at: usize| roots[at].iter().filter(|root| one.programs.iter().any(|program| is_in(program, root))).map(|root| root.components().count()).max();
+        let Some(most) = (0..apps.len()).filter_map(deep).max() else { continue };
+        let mut near: Vec<usize> = (0..apps.len()).filter(|&at| deep(at) == Some(most)).collect();
+        if near.len() > 1 {
+            // Apps that share a folder: then its name has to be in there.
+            let said = |at: usize| { let name = letters(&plain(&apps[at].raw.name)); (says_something(&name) && (letters(&one.key).starts_with(&name) || one.programs.iter().any(|program| letters(&program.to_string_lossy()).contains(&name)))).then(|| name.len()) };
+            let best = near.iter().filter_map(|&at| said(at)).max();
+            let named: Vec<usize> = near.iter().copied().filter(|&at| best.is_some() && said(at) == best).collect();
+            if named.len() == 1 { near = named }
+        }
+        match near[..] {
+            [at] => { apps[at].boots.push(one.id.clone()); apps[at].boots_known = true }
+            _ => near.into_iter().for_each(|at| apps[at].boots_known = !apps[at].boots.is_empty()),
+        }
+    }
+}
+
+/// The folders that what an app consists of is surely in, also if nobody may clear them: other apps can be in there too.
+fn roots(app: &App, places: &Places) -> Vec<PathBuf> {
+    // Installers keep a copy of themselves in these, away from the app.
+    const AWAY: [&str; 7] = ["packagecache", "installshieldinstallationinformation", "commonfiles", "temp", "downloads", "installercache", "windowsapps"];
+    let own = |path: &Path| -> bool {
+        let usual = places.programs.iter().chain(&places.own).chain(&places.all).chain(&places.profile);
+        if !is_whole(path) || path.parent().is_none_or(|above| above.as_os_str().is_empty()) || usual.clone().any(|folder| is_in(folder, path)) { return false }
+        if places.never.iter().chain(&places.shortcuts).any(|folder| is_in(path, folder) || is_in(folder, path)) || places.all.as_ref().is_some_and(|all| is_in(path, all)) { return false }
+        let above = usual.filter(|folder| is_in(path, folder)).map(|folder| folder.components().count()).max().unwrap_or(0);
+        if path.components().skip(above).any(|part| AWAY.contains(&letters(&part.as_os_str().to_string_lossy()).as_str())) { return false }
+        // Its maker's folder has all that maker's apps in it.
+        let name = letters(&name_of(path));
+        !name.is_empty() && !EVERYONES.contains(&name.as_str()) && (name != maker(&app.raw.maker) || name == letters(&plain(&app.raw.name)))
+    };
+    let mut found: Vec<PathBuf> = app.home.iter().cloned().chain(talks_of(&app.raw)).map(|mut path| {
+        while path.file_name().is_some_and(|name| is_step(&name.to_string_lossy())) { path.pop(); }
+        path
+    }).filter(|path| own(path)).collect();
+    found.dedup_by(|a, b| same(a, b));
+    found
+}
+
+/// A folder inside an app's own that changes with its version, or only says what kind of files are in it.
+fn is_step(name: &str) -> bool {
+    let number = name.strip_prefix("app-").unwrap_or(name);
+    number.contains('.') && number.starts_with(|c: char| c.is_ascii_digit()) && number.chars().all(|c| c.is_ascii_digit() || c == '.')
+        || matches!(letters(name).as_str(), "bin" | "uninstall" | "uninst" | "x64" | "x86" | "win64")
 }
 
 /// Some apps write down their parts as apps too, each with the size of the whole. Only the whole one keeps it, and the
@@ -299,12 +375,12 @@ fn is_alike(own: &str, name: &str) -> bool {
 // ------------------------------------------------------------ what's left
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-pub enum Kind { Program, Updater, Shortcuts, Data }
+pub enum Kind { Program, Updater, Shortcuts, Startup, Data }
 
 impl Kind {
-    pub const ALL: [Self; 4] = [Self::Program, Self::Updater, Self::Shortcuts, Self::Data];
+    pub const ALL: [Self; 5] = [Self::Program, Self::Updater, Self::Shortcuts, Self::Startup, Self::Data];
 
-    pub fn name(self) -> &'static str { ["Program files", "Updater", "Shortcuts", "Settings and data"][self as usize] }
+    pub fn name(self) -> &'static str { ["Program files", "Updater", "Shortcuts", "Startup entry", "Settings and data"][self as usize] }
 
     /// Someone's own work may be among its data, so that's never picked for them.
     pub fn safe(self) -> bool { self != Self::Data }
@@ -345,12 +421,17 @@ impl Trace {
     }
 
     /// What's still there of it. `others` are the apps that are installed now.
-    pub fn left(&self, others: &[Raw], places: &Places) -> Vec<Left> {
+    pub fn left(&self, others: &[Raw], places: &Places) -> Vec<Left> { self.find(others, places, false) }
+
+    /// What there is of an app that's still installed: its folder, and its data elsewhere.
+    pub fn whole(&self, others: &[Raw], places: &Places) -> Vec<Left> { self.find(others, places, true) }
+
+    fn find(&self, others: &[Raw], places: &Places, installed: bool) -> Vec<Left> {
         let raw = &self.app.raw;
         let is_there = |path: &Path| fs::symlink_metadata(path).is_ok_and(|about| about.is_dir() && !is_link(&about));
         let in_use = shortcuts(places);
         // Something that still has a shortcut that works isn't gone.
-        let free = |path: &Path| !in_use.iter().any(|(_, target)| is_in(target, path) && target.exists());
+        let free = |path: &Path| installed || !in_use.iter().any(|(_, target)| is_in(target, path) && target.exists());
         // Its folder is there, and something in it can still be started from the Start menu: it works as before.
         if self.home.as_ref().is_some_and(|home| !free(home)) { return vec![] }
         let (mut program, mut updater, mut data) = (vec![], vec![], vec![]);

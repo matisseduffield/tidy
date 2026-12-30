@@ -34,7 +34,54 @@ fn walk(root: &Path, helpers: usize, plain: bool) -> (u64, u64) {
     sum.into_inner().unwrap()
 }
 
+/// How much memory this program has to itself, now and at its most, and its processor time so far, in MB and seconds.
+#[cfg(windows)]
+fn costs() -> (u64, u64, f64) {
+    use windows_sys::Win32::System::{ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX}, Threading::{GetCurrentProcess, GetProcessTimes}};
+    unsafe {
+        let mut about: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+        GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut about).cast(), size_of_val(&about) as u32);
+        let (mut a, mut b, mut kernel, mut user) = std::mem::zeroed();
+        GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut kernel, &mut user);
+        let seconds = |time: windows_sys::Win32::Foundation::FILETIME| (u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime)) as f64 / 1e7;
+        (about.PrivateUsage as u64 >> 20, about.PeakPagefileUsage as u64 >> 20, seconds(kernel) + seconds(user))
+    }
+}
+
+#[cfg(not(windows))]
+fn costs() -> (u64, u64, f64) { (0, 0, 0.0) }
+
+/// `-- whole C:\` for one whole look, `-- names C:\Users\sam`, `-- index .`, `-- heaps .` and `-- starts .` for the other things that are found out, and what each costs.
+fn one(what: &str, root: PathBuf) {
+    let (before, begin) = (costs(), Instant::now());
+    let kept: Box<dyn std::any::Any> = if what == "names" {
+        let files = tidy::find::files(&[root], 2_000_000, &Default::default());
+        println!("{} names", files.len());
+        Box::new(files)
+    } else if what == "heaps" {
+        let heaps = tidy::machine::find().heaps(Default::default());
+        println!("{} files that can go", heaps.iter().flat_map(|heap| &heap.piles).map(|pile| pile.files.len()).sum::<usize>());
+        Box::new(heaps)
+    } else if what == "index" {
+        let index = tidy::machine::find().index(false, &Default::default());
+        println!("{} names, {} things", index.files.len(), index.things.len());
+        Box::new(index)
+    } else if what == "starts" {
+        Box::new(tidy::machine::find().starts(&Default::default()))
+    } else {
+        let drive = scan::drive(&root, tidy::prefs::Speed::Normal.helpers(std::thread::available_parallelism().map_or(4, |n| n.get())), &Progress::default()).unwrap();
+        println!("{} files, {} folders kept, sums {:?}", drive.folders[0].many, drive.folders.len(), drive.folders[0].sizes);
+        Box::new(drive)
+    };
+    let (after, long) = (costs(), begin.elapsed().as_secs_f32());
+    println!("{long:.2} s, processor {:.2} s, memory {} MB, with it {} MB, at its most {} MB", after.2 - before.2, before.0, after.0, after.1);
+    drop(kept);
+    println!("without it {} MB", costs().0);
+}
+
 fn main() {
+    let asked: Vec<String> = std::env::args().skip(1).collect();
+    if let [what, root] = &asked[..] && ["whole", "names", "heaps", "index", "starts"].contains(&what.as_str()) { return one(what, root.into()) }
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     for root in std::env::args().skip(1).map(PathBuf::from) {
         println!("{}", root.display());
@@ -45,7 +92,7 @@ fn main() {
                 println!("  {} with {helpers:2} helpers: {:6.2} s, {many} files, {} GB", if plain { "plain" } else { "quick" }, begin.elapsed().as_secs_f32(), size >> 30);
             }
         }
-        for helpers in [(cores / 2).clamp(2, 12), cores.clamp(4, 24)] {
+        for helpers in [tidy::prefs::Speed::Normal, tidy::prefs::Speed::Fast].map(|speed| speed.helpers(cores)) {
             let begin = Instant::now();
             let drive = scan::drive(&root, helpers, &Progress::default()).unwrap();
             let listed: usize = drive.folders.iter().map(|folder| folder.files.len()).sum();

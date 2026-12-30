@@ -37,7 +37,8 @@ impl Speed {
     pub fn helpers(self, cores: usize) -> usize {
         match self {
             Self::Gentle => 2,
-            Self::Normal => (cores / 2).clamp(2, 12),
+            // Measured with 400,000 folders: 12 are a third of a second faster and take a quarter more of the processor, as they wait for each other inside Windows.
+            Self::Normal => (cores / 2).clamp(2, 8),
             Self::Fast => cores.clamp(4, 24),
         }
     }

@@ -7,7 +7,7 @@
 //! once it has its list, which comes last.
 
 use crate::{
-    backup::{self, About, Copy, Done, FRESH, Found, Part, SPARE, Trouble, about, believed, copy_file, failed, is_full, is_same, labels, read_stamp, redate, stamp, too_many, walk_all},
+    backup::{self, About, Copy, Done, Found, Part, SPARE, Trouble, about, believed, beside, copy_file, failed, is_full, is_same, labels, read_stamp, really, redate, stamp, too_many, walk_all},
     disk,
     scan::Progress,
 };
@@ -95,16 +95,18 @@ fn leave(from: &Path, root: &Path) {
     for folder in from.ancestors().skip(1).take_while(|folder| *folder != root) { if fs::remove_dir(folder).is_err() { break } }
 }
 
-/// Every file below a folder, also those that are only online by now.
-fn every(root: &Path) -> Vec<PathBuf> {
+/// Every file below a folder, also those that are only online by now. All of them or none: what's not in here may be thrown away with the
+/// folder, and a cloud can fail to answer for a moment.
+fn every(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     let (mut all, mut left) = (vec![], vec![PathBuf::new()]);
     while let Some(below) = left.pop() {
-        for entry in fs::read_dir(root.join(&below)).into_iter().flatten().flatten() {
+        for entry in fs::read_dir(root.join(&below))? {
+            let entry = entry?;
             let below = below.join(entry.file_name());
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) { left.push(below) } else { all.push(below) }
+            if entry.file_type()?.is_dir() { left.push(below) } else { all.push(below) }
         }
     }
-    all
+    Ok(all)
 }
 
 /// A folder may have come where a file was, or the other way round. What's in the way isn't in any copy by then.
@@ -121,11 +123,11 @@ fn undo(home: &Path, last: Option<i64>, known: &HashMap<String, Entry>) -> std::
     let put: Option<Vec<Entry>> = fs::read(home.join(UNFINISHED)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
     for entry in put.iter().flatten().filter(|entry| entry.is_fine() && !known.contains_key(&entry.key())) {
         let at = newest.join(entry.at());
-        for file in [PathBuf::from(format!("{}{FRESH}", at.to_string_lossy())), at] { if file.is_file() { fs::remove_file(&file)?; leave(&file, &newest) } }
+        for file in [beside(&at), at] { if file.is_file() { fs::remove_file(&file)?; leave(&file, &newest) } }
     }
     let aside = last.map(|last| home.join(OLDER).join(stamp(last))).filter(|aside| aside.is_dir());
     if let Some(aside) = aside {
-        for below in every(&aside) {
+        for below in every(&aside)? {
             let to = newest.join(&below);
             make_way(&to, &newest)?;
             shift(&aside.join(&below), &to, &aside)?;
@@ -177,7 +179,8 @@ fn thin(home: &Path, now: i64, days: u32) -> Vec<String> {
             let Some(needs) = list(home, *older) else { continue };
             let needs: HashSet<String> = needs.iter().map(Entry::key).collect();
             let to = home.join(OLDER).join(stamp(*older));
-            let whole = every(&folder).into_iter().all(|below| {
+            let Ok(all) = every(&folder) else { continue };
+            let whole = all.into_iter().all(|below| {
                 let key = below.iter().map(|part| part.to_string_lossy()).collect::<Vec<_>>().join("/").to_lowercase();
                 !needs.contains(&key) || to.join(&below).exists() || shift(&folder.join(&below), &to.join(&below), &folder).is_ok()
             });
@@ -202,6 +205,7 @@ fn give(home: &Path, old: i64, new: i64) -> std::io::Result<()> {
 /// Brings the copies of something up to date, as `backup::copy` does.
 pub fn copy(from: &[PathBuf], home: &Path, now: i64, days: Option<u32>, free: Option<u64>, progress: &Progress) -> Result<Done, Trouble> {
     if is_same(from, home) { return Err(Trouble::Same) }
+    let home = &really(home);
     let unread = || Trouble::Failed("The older copies can’t be read".into());
     if is_half_there(home) { return Err(unread()) }
     // Not when someone's about to go back to one of them.
@@ -220,6 +224,7 @@ pub fn copy(from: &[PathBuf], home: &Path, now: i64, days: Option<u32>, free: Op
     let mut all: HashMap<String, (Entry, Option<PathBuf>)> = HashMap::new();
     let mut any = false;
     for (label, path) in labels(from) {
+        let path = really(&path);
         let (mut shut, mut online) = (vec![], vec![]);
         let files = if path.is_dir() { walk_all(&path, &mut shut, &mut online, progress) } else { vec![] };
         missed += shut.len() as u32;
@@ -270,13 +275,13 @@ pub fn copy(from: &[PathBuf], home: &Path, now: i64, days: Option<u32>, free: Op
     for (key, entry, source) in new {
         if progress.stop.load(Relaxed) { return Err(Trouble::Failed("Stopped".into())) }
         let to = newest.join(entry.at());
-        let half = PathBuf::from(format!("{}{FRESH}", to.to_string_lossy()));
+        let half = beside(&to);
         make_way(&to, &newest).map_err(failed)?;
         if let Some(folder) = to.parent() { fs::create_dir_all(folder).map_err(failed)? }
         // If it changes after this then it's copied again next time.
         let changed = fs::metadata(&source).and_then(|about| about.modified()).map_or(entry.changed, |at| at.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis() as u64);
         // A game may be saving right now.
-        let copied = copy_file(&source, &half).or_else(|why| if is_full(&why) { Err(why) } else { std::thread::sleep(Duration::from_millis(150)); copy_file(&source, &half) });
+        let copied = copy_file(&source, &half).or_else(|why| if is_full(&why) || fs::symlink_metadata(&source).is_err() { Err(why) } else { std::thread::sleep(Duration::from_millis(150)); copy_file(&source, &half) });
         progress.bytes.fetch_add(entry.size, Relaxed);
         match copied {
             Ok(size) => {
@@ -318,6 +323,7 @@ pub fn copy(from: &[PathBuf], home: &Path, now: i64, days: Option<u32>, free: Op
 
 /// Puts everything back the way it was in the copy of that time, as `backup::restore` does. If any of it is missing nothing changes.
 pub fn restore(home: &Path, at: i64, from: &[PathBuf], away: Option<&mut dyn FnMut(&Path) -> Result<(), String>>) -> Result<u32, String> {
+    let home = &really(home);
     let list = list(home, at).ok_or("That copy can’t be read")?;
     let mut later: Vec<PathBuf> = times(&home.join(OLDER), "").into_iter().filter(|other| *other >= at).map(|at| home.join(OLDER).join(stamp(at))).collect();
     later.reverse();

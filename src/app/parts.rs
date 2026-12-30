@@ -318,13 +318,57 @@ pub fn fitting(face: image::RgbaImage, wide: u32) -> image::RgbaImage {
     image::imageops::resize(&face, most, high, image::imageops::FilterType::Triangle)
 }
 
+fn soft(face: &image::RgbaImage) -> Option<egui::ColorImage> {
+    let (wide, high) = face.dimensions();
+    // The logo of an app is a square, and is never cut either.
+    (wide * 2 > high * 3 && !is_plain(wide, high)).then(|| dots(&image::imageops::resize(face, 5, 3, image::imageops::FilterType::Triangle)))
+}
+
+fn columns(face: &image::RgbaImage, app: Option<u32>) -> Option<std::sync::Arc<Columns>> {
+    is_plain(face.width(), face.height()).then(|| Columns::of(face).around(app.and_then(tidy::steam::middle)).into())
+}
+
+fn dots(face: &image::RgbaImage) -> egui::ColorImage { egui::ColorImage::from_rgba_unmultiplied([face.width() as usize, face.height() as usize], face.as_raw()) }
+
+fn load(ctx: &egui::Context, dots: egui::ColorImage) -> TextureHandle { ctx.load_texture("face", dots, egui::TextureOptions::LINEAR) }
+
 impl Face {
     pub fn new(ctx: &egui::Context, face: &image::RgbaImage, app: Option<u32>) -> Self {
-        let load = |face: &image::RgbaImage| ctx.load_texture("face", egui::ColorImage::from_rgba_unmultiplied([face.width() as usize, face.height() as usize], face.as_raw()), egui::TextureOptions::LINEAR);
-        let (wide, high) = face.dimensions();
-        // The logo of an app is a square, and is never cut either.
-        let titled = wide * 2 > high * 3 && !is_plain(wide, high);
-        Self { picture: load(face), soft: titled.then(|| load(&image::imageops::resize(face, 5, 3, image::imageops::FilterType::Triangle))), columns: is_plain(wide, high).then(|| Columns::of(face).around(app.and_then(tidy::steam::middle)).into()) }
+        Self { picture: load(ctx, dots(face)), soft: soft(face).map(|soft| load(ctx, soft)), columns: columns(face, app) }
+    }
+
+    /// How much memory it takes.
+    pub fn takes(&self) -> usize { self.picture.byte_size() }
+}
+
+/// The picture of a game while nobody sees it. As it's shown it takes a megabyte, and there are dozens.
+pub struct Packed { bytes: Vec<u8>, soft: Option<egui::ColorImage>, columns: Option<std::sync::Arc<Columns>> }
+
+impl Packed {
+    pub fn of(face: &image::RgbaImage, app: Option<u32>) -> Option<Self> {
+        let mut bytes = Vec::new();
+        // At this quality nobody can tell it from what it was.
+        let plain: Vec<u8> = face.pixels().flat_map(|dot| [dot.0[0], dot.0[1], dot.0[2]]).collect();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 95).encode(&plain, face.width(), face.height(), image::ExtendedColorType::Rgb8).ok()?;
+        bytes.shrink_to_fit();
+        Some(Self { bytes, soft: soft(face), columns: columns(face, app) })
+    }
+
+    pub(super) fn open(&self) -> Option<egui::ColorImage> {
+        Some(dots(&image::load_from_memory(&self.bytes).ok()?.into_rgba8()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn weight(&self) -> usize { self.bytes.len() }
+
+    /// Several at once: this is done in the blink before a window appears.
+    pub fn show(ctx: &egui::Context, all: &[&Self]) -> Vec<Option<Face>> {
+        let part = all.len().div_ceil(std::thread::available_parallelism().map_or(1, |n| n.get().min(8))).max(1);
+        let opened: Vec<_> = std::thread::scope(|scope| {
+            let going: Vec<_> = all.chunks(part).map(|some| scope.spawn(move || some.iter().map(|one| one.open()).collect::<Vec<_>>())).collect();
+            going.into_iter().zip(all.chunks(part)).flat_map(|(one, some)| one.join().unwrap_or_else(|_| vec![None; some.len()])).collect()
+        });
+        opened.into_iter().zip(all).map(|(picture, one)| Some(Face { picture: load(ctx, picture?), soft: one.soft.clone().map(|soft| load(ctx, soft)), columns: one.columns.clone() })).collect()
     }
 }
 

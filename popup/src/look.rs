@@ -6,9 +6,13 @@ use eframe::egui::{
 };
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+#[cfg(windows)]
+use std::{os::windows::io::AsRawHandle, ptr};
+#[cfg(windows)]
+use windows_sys::Win32::{Foundation::CloseHandle, System::Memory::*};
 
 pub const WIDTH: f32 = 304.0;
 pub const CORNER: u8 = 14;
@@ -57,7 +61,7 @@ fn has(letter: char) -> &'static [&'static str] {
     }
 }
 
-/// Names in other scripts, which would be a row of boxes. The fonts are big, so each is only read once there's a letter for it.
+/// Names in other scripts, which would be a row of boxes. The fonts are big, so each is only opened once there's a letter for it.
 fn lend(ctx: &egui::Context, folder: PathBuf) {
     let read = Arc::new(Mutex::new(HashMap::<&str, Option<egui::FontData>>::new()));
     // Each is asked in turn, until one's font really has the letter.
@@ -65,9 +69,71 @@ fn lend(ctx: &egui::Context, folder: PathBuf) {
         let (folder, read) = (folder.clone(), read.clone());
         ctx.add_font_provider(Arc::new(move |asked: &egui::FallbackRequest<'_>| {
             let name = *has(asked.cluster.chars().next()?).get(turn)?;
-            let data = read.lock().unwrap().entry(name).or_insert_with(|| std::fs::read(folder.join(name)).ok().map(egui::FontData::from_owned)).clone()?;
+            let data = read.lock().unwrap().entry(name).or_insert_with(|| Mapped::open(&folder.join(name)).map(|font| egui::FontData::from_blob(Arc::new(font), 0))).clone()?;
             Some(egui::FontInsert::new(name, data, vec![InsertFontFamily { family: asked.family.clone(), priority: FontPriority::Lowest }]))
         }));
+    }
+}
+
+/// A file as if it were in memory. Only the parts that are looked at really are, and Windows shares those with everyone who uses the same
+/// font. The one with emoji alone would take 12 MB otherwise, for as long as the program runs.
+#[cfg(windows)]
+struct Mapped {
+    start: MEMORY_MAPPED_VIEW_ADDRESS,
+    long: usize,
+}
+
+// It's only ever read, and Windows lets nobody make the file shorter meanwhile.
+#[cfg(windows)]
+unsafe impl Send for Mapped {}
+#[cfg(windows)]
+unsafe impl Sync for Mapped {}
+
+#[cfg(windows)]
+impl Mapped {
+    fn open(path: &Path) -> Option<Self> {
+        let file = std::fs::File::open(path).ok()?;
+        let long = usize::try_from(file.metadata().ok()?.len()).ok().filter(|long| *long > 0)?;
+        unsafe {
+            let map = CreateFileMappingW(file.as_raw_handle(), ptr::null(), PAGE_READONLY, 0, 0, ptr::null());
+            if map.is_null() {
+                return None;
+            }
+            let start = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
+            // What's seen of it stays without this.
+            CloseHandle(map);
+            (!start.Value.is_null()).then_some(Self { start, long })
+        }
+    }
+}
+
+#[cfg(windows)]
+impl AsRef<[u8]> for Mapped {
+    fn as_ref(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.start.Value.cast(), self.long) }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        unsafe { UnmapViewOfFile(self.start) };
+    }
+}
+
+/// Only for the tests, where there's no Windows.
+#[cfg(not(windows))]
+struct Mapped(Vec<u8>);
+#[cfg(not(windows))]
+impl Mapped {
+    fn open(path: &Path) -> Option<Self> {
+        std::fs::read(path).ok().map(Self)
+    }
+}
+#[cfg(not(windows))]
+impl AsRef<[u8]> for Mapped {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
     }
 }
 
@@ -118,6 +184,8 @@ mod tests {
         assert_eq!(wide('\u{65E5}'), [100.0; 2]);
         assert_ne!(boxed, [100.0; 2]);
         assert_eq!((wide('\u{65E6}'), wide('a')), (boxed, plain), "nobody has the first, and Inter has the other");
+        // Until then the font is in use.
+        drop(ctx);
         std::fs::remove_dir_all(folder).unwrap();
     }
 
@@ -141,6 +209,7 @@ mod tests {
             all
         };
         assert_eq!(coloured("a\u{1F600}b\u{2B50}"), [false, true, false, true]);
+        drop(ctx);
         std::fs::remove_dir_all(folder).unwrap();
     }
 }

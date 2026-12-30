@@ -245,7 +245,7 @@ fn pretend_uninstaller() {
     fs::remove_file(home.join("boat.exe")).unwrap();
 }
 
-/// Writes one line in this person's list of apps, puts a few tiny files in AppData and one folder in the Recycle Bin.
+/// Writes one line in this person's list of apps and two in the startup list, puts a few tiny files in AppData and one folder in the Recycle Bin.
 #[test]
 #[ignore = "changes the list of apps for a moment and uses the Recycle Bin"]
 fn an_app_goes_and_then_what_it_left() {
@@ -265,10 +265,16 @@ fn an_app_goes_and_then_what_it_left() {
     say("Publisher", "Made Up Ltd");
     say("InstallLocation", &home.to_string_lossy());
     say("UninstallString", &format!("\"{}\" pretend_uninstaller --exact --ignored", uninstaller.display()));
+    const RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    let start = |name: &str, line: String| { let line = wide(&line); assert_eq!(unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, wide(RUN).as_ptr(), wide(name).as_ptr(), REG_SZ, line.as_ptr().cast(), line.len() as u32 * 2) }, 0) };
+    start("TidyMadeUpBoat", format!("\"{}\" /tray", uninstaller.display()));
+    start("TidyMadeUpShed", format!("\"{}\"", near.join("shed.exe").display()));
     let pc = tidy::win::Real;
     let find = || pc.apps().into_iter().find(|app| app.key == "TidyMadeUpBoat");
     let app = find().expect("it's in the list");
     assert_eq!(app.name, "Tidy Made Up Boat");
+    assert_eq!((app.boots.clone(), app.boots_known), (vec!["Mine/TidyMadeUpBoat".to_owned()], true));
+    let starts = || pc.starts(&Default::default()).into_iter().map(|start| start.key).filter(|key| key.starts_with("TidyMadeUp")).collect::<Vec<_>>();
     // Someone thinks better of it.
     unsafe { std::env::set_var("TIDY_PRETEND_HOME", &home); std::env::set_var("TIDY_PRETEND_NO", "1") };
     assert!(matches!(pc.remove_app(&app), Ended::Still(_)));
@@ -276,15 +282,16 @@ fn an_app_goes_and_then_what_it_left() {
     unsafe { std::env::remove_var("TIDY_PRETEND_NO") };
     let Ended::Gone(trace, left) = pc.remove_app(&app) else { panic!("it went") };
     assert!(find().is_none() && !uninstaller.exists(), "it waited until its files were gone");
-    assert_eq!(left.iter().map(|left| (left.kind, left.places.clone())).collect::<Vec<_>>(), [(Kind::Program, vec![home.clone()]), (Kind::Shortcuts, vec![shortcut.clone()]), (Kind::Data, vec![data.clone()])]);
+    assert_eq!(left.iter().map(|left| (left.kind, left.places.clone())).collect::<Vec<_>>(), [(Kind::Program, vec![home.clone()]), (Kind::Shortcuts, vec![shortcut.clone()]), (Kind::Startup, vec!["TidyMadeUpBoat".into()]), (Kind::Data, vec![data.clone()])]);
     // Only what was picked goes.
-    let ends = pc.clear_left(&trace, &left[..2]);
+    let ends = pc.clear_left(&trace, &left[..3]);
     assert!(ends.iter().all(|(.., end)| end.is_ok()), "{ends:?}");
     assert!(!home.exists() && !shortcut.exists() && data.exists() && near.exists());
+    assert_eq!(starts(), ["TidyMadeUpShed"], "a line that starts something else stays, even if that's gone");
     // It's back, so nothing of it goes any more.
     say("DisplayName", "Tidy Made Up Boat 1.0");
-    assert!(pc.clear_left(&trace, &left[2..]).iter().all(|(.., end)| end.is_err()) && data.exists());
-    unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(KEY).as_ptr()) };
+    assert!(pc.clear_left(&trace, &left[3..]).iter().all(|(.., end)| end.is_err()) && data.exists());
+    unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(KEY).as_ptr()); RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(RUN).as_ptr(), wide("TidyMadeUpShed").as_ptr()) };
     for folder in [&data, &near] { fs::remove_dir_all(folder).unwrap() }
     let _ = fs::remove_file(std::env::temp_dir().join("tidy-made-up-uninstaller.exe"));
 }
@@ -314,4 +321,67 @@ fn photos_is_a_part_of_onedrive() {
     tidy::apps::share_sizes(&mut all);
     assert_eq!((all[0].part, all[0].size), (false, 615_633 * 1024));
     assert_eq!((all[1].part, all[1].size, all[1].within.as_deref()), (true, 0, Some("Microsoft OneDrive")));
+}
+
+#[test]
+fn what_starts_an_app_along_with_windows_is_known() {
+    let pc = Pc::new();
+    let mut chat = app(Place::Mine, "chat", &pc.raw("Harbour Chat 2.1", "Harbour Ltd", "Program Files\\Harbour Chat")).unwrap();
+    let elsewhere = pc.at("Program Files\\Else\\else.exe");
+    assert!(!tidy::apps::starts_along(&chat, "update", &pc.at("Program Files\\Harbour Chat\\Update.exe")), "its home isn't known yet");
+    chat.home = Some(pc.at("Program Files\\Harbour Chat"));
+    assert!(tidy::apps::starts_along(&chat, "update", &pc.at("Program Files\\Harbour Chat\\Update.exe")));
+    assert!(tidy::apps::starts_along(&chat, "Harbour Chat.lnk", &elsewhere) && tidy::apps::starts_along(&chat, "x", &pc.at("harbour-chat.exe")));
+    assert!(!tidy::apps::starts_along(&chat, "Harbour Chat Beta", &elsewhere) && !tidy::apps::starts_along(&chat, "Harbour", &elsewhere));
+}
+
+#[test]
+fn an_app_that_is_still_there_says_what_it_takes_up() {
+    let pc = Pc::new();
+    pc.file("Program Files\\Harbour Chat\\chat.exe", 3000);
+    pc.file("sam\\AppData\\Roaming\\Harbour Chat\\a", 500);
+    pc.shortcut("sam\\Desktop\\Harbour Chat.lnk", "Program Files\\Harbour Chat\\chat.exe");
+    let raw = pc.raw("Harbour Chat", "Harbour Ltd", "Program Files\\Harbour Chat");
+    let trace = pc.trace(&raw, &[]);
+    assert!(trace.left(&[], &pc.places).is_empty(), "nothing's offered while it works");
+    let whole = trace.whole(&[], &pc.places);
+    assert_eq!(whole.iter().map(|left| (left.kind, left.size)).collect::<Vec<_>>(), [(Kind::Program, 3000), (Kind::Data, 500)]);
+}
+
+/// Which apps start along, and for which ones that isn't known.
+fn boots(pc: &Pc, raws: &[(&str, Raw)], along: &[(&str, &str)]) -> Vec<(String, Vec<String>, bool)> {
+    let mut all: Vec<_> = raws.iter().map(|(key, raw)| app(Place::Everyone, key, raw).unwrap()).collect();
+    let along: Vec<_> = along.iter().map(|(key, program)| tidy::apps::Along { id: format!("Mine/{key}"), key: (*key).into(), programs: vec![pc.at(program)] }).collect();
+    tidy::apps::find_boots(&mut all, &along, &pc.places);
+    all.into_iter().map(|app| (app.name, app.boots, app.boots_known)).collect()
+}
+
+#[test]
+fn an_app_starts_along_if_its_uninstaller_is_beside_what_starts() {
+    let pc = Pc::new();
+    let raw = |name: &str, maker: &str, icon: &str, command: &str| Raw { icon: if icon.is_empty() { String::new() } else { pc.at(icon).display().to_string() }, command: format!("\"{}\" /uninstall", pc.at(command).display()), ..pc.raw(name, maker, "") };
+    let found = boots(&pc, &[
+        ("OneDriveSetup.exe", raw("Microsoft OneDrive", "Microsoft Corporation", "Program Files\\Microsoft OneDrive\\26.218.1\\OneDriveSetup.exe", "Program Files\\Microsoft OneDrive\\26.218.1\\OneDriveSetup.exe")),
+        ("{6BBAE539}", raw("Google Drive", "Google LLC", "Program Files\\Google\\Drive File Stream\\135.0.1.0\\GoogleDriveFS.exe", "Program Files\\Google\\Drive File Stream\\135.0.1.0\\uninstall.exe")),
+        ("Google Chrome", raw("Google Chrome", "Google LLC", "Program Files\\Google\\Chrome\\Application\\chrome.exe", "Program Files\\Google\\Chrome\\Application\\140.0.1\\Installer\\setup.exe")),
+        // A website kept as an app: the browser removes it.
+        ("abcdef", raw("Boat Radio", "Google\\Chrome", "", "Program Files\\Google\\Chrome\\Application\\chrome.exe")),
+        ("Editor", raw("Editor", "Harbour Ltd", "", "Program Files\\Editor\\bin\\uninst.exe")),
+        // Its installer is kept somewhere else, so nobody knows where the app is.
+        ("{99}", raw("Studio", "Northlight", "", "ProgramData\\Package Cache\\{99}\\setup.exe")),
+    ], &[("OneDrive", "Program Files\\Microsoft OneDrive\\OneDrive.exe"), ("GoogleDriveFS", "Program Files\\Google\\Drive File Stream\\135.0.1.0\\GoogleDriveFS.exe"),
+        ("GoogleChromeAutoLaunch_0A1B2C", "Program Files\\Google\\Chrome\\Application\\chrome.exe"), ("Else", "Program Files\\Else\\else.exe")]);
+    let found: Vec<(&str, Vec<&str>, bool)> = found.iter().map(|(name, boots, known)| (name.as_str(), boots.iter().map(String::as_str).collect(), *known)).collect();
+    assert_eq!(found, [("Microsoft OneDrive", vec!["Mine/OneDrive"], true), ("Google Drive", vec!["Mine/GoogleDriveFS"], true), ("Google Chrome", vec!["Mine/GoogleChromeAutoLaunch_0A1B2C"], true),
+        ("Boat Radio", vec![], true), ("Editor", vec![], true), ("Studio", vec![], false)]);
+}
+
+#[test]
+fn nobody_is_blamed_for_what_two_apps_share() {
+    let pc = Pc::new();
+    let raw = |name: &str, command: &str| Raw { command: format!("\"{}\"", pc.at(command).display()), ..pc.raw(name, "Quay Games", "") };
+    // Both are removed by the same client, and it's that one that starts along.
+    let found = boots(&pc, &[("a", raw("Lighthouse", "Program Files\\Quay Games\\Quay Client\\services.exe")), ("b", raw("Breakwater", "Program Files\\Quay Games\\Quay Client\\services.exe")), ("c", raw("Pier", "Program Files\\Quay Games\\uninstall.exe"))],
+        &[("QuayClient", "Program Files\\Quay Games\\Quay Client\\services.exe")]);
+    assert_eq!(found.iter().map(|(_, boots, known)| (boots.len(), *known)).collect::<Vec<_>>(), [(0, false), (0, false), (0, false)]);
 }

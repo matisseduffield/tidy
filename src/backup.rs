@@ -144,6 +144,9 @@ pub fn folder_name(name: &str) -> String {
     if clean.is_empty() { "Copies".into() } else if taken { format!("{clean} copies") } else { clean.into() }
 }
 
+/// Whether Windows takes two names for the same one: big letters or small ones, of any alphabet.
+fn same_letters(a: &str, b: &str) -> bool { a.to_lowercase() == b.to_lowercase() }
+
 /// The year, month and day, the last two from 1, of a day counted from 1970.
 pub fn date(day: i64) -> (i64, u32, u32) {
     // Counted from March in the year 0, so that the day too many comes at the end.
@@ -193,11 +196,14 @@ fn plain(source: &Path) -> Vec<String> {
 /// Whether a folder has copies of something else in it. New ones there would push those out.
 pub fn is_anothers(home: &Path, from: &[PathBuf]) -> bool {
     let known = about(home).from;
-    !known.is_empty() && !known.iter().any(|(_, old)| from.iter().any(|new| plain(old) == plain(new)))
+    // A name that was given to another place back then would bring that one's files here.
+    let mixed = labels(from).iter().any(|(label, new)| known.iter().any(|(own, old)| same_letters(own, label) && plain(old) != plain(new)));
+    !known.is_empty() && (mixed || !known.iter().any(|(_, old)| from.iter().any(|new| plain(old) == plain(new))))
 }
 
-/// Where something really is, also if a link leads there or a part of it isn't there yet.
-fn really(path: &Path) -> PathBuf {
+/// Where something really is, also if a link leads there or a part of it isn't there yet. Written this way Windows takes every name below
+/// it as it is, also with a dot at its end.
+pub(crate) fn really(path: &Path) -> PathBuf {
     path.ancestors().find_map(|up| Some(up.canonicalize().ok()?.join(path.strip_prefix(up).ok()?))).unwrap_or_else(|| path.to_owned())
 }
 
@@ -322,7 +328,8 @@ pub(crate) fn walk_all(root: &Path, shut: &mut Vec<PathBuf>, online: &mut Vec<Fo
                 continue;
             }
             if about.is_dir() { if entry.file_name() != "node_modules" { left.push(below) } }
-            else if entry.file_name() != "desktop.ini" { all.push(Found { below, size: about.len(), changed: about.modified().unwrap_or(SystemTime::UNIX_EPOCH) }) }
+            // Half a file that a crash left while something went back isn't anyone's.
+            else if entry.file_name() != "desktop.ini" && !entry.file_name().to_string_lossy().ends_with(FRESH) { all.push(Found { below, size: about.len(), changed: about.modified().unwrap_or(SystemTime::UNIX_EPOCH) }) }
         }
     }
     all.sort_by(|a, b| a.below.cmp(&b.below));
@@ -349,6 +356,21 @@ pub fn same_time(a: SystemTime, b: SystemTime) -> bool {
 
 fn is_copy_of(copy: &Path, file: &Found) -> bool {
     fs::symlink_metadata(copy).is_ok_and(|about| about.is_file() && about.len() == file.size && about.modified().is_ok_and(|at| same_time(at, file.changed)))
+}
+
+/// Where a file is until it's whole: beside where it goes. A name can't be longer than Windows allows because of that.
+pub(crate) fn beside(path: &Path) -> PathBuf {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    if name.len() + FRESH.len() <= 255 {
+        let mut whole = path.file_name().unwrap_or_default().to_owned();
+        whole.push(FRESH);
+        return path.with_file_name(whole);
+    }
+    // What's cut off counts in a number, so that two long names that begin the same don't meet.
+    let mut sum = std::hash::DefaultHasher::new();
+    std::hash::Hash::hash(&name, &mut sum);
+    let short: String = name.chars().take(50).collect();
+    path.with_file_name(format!("{short}{:016x}{FRESH}", std::hash::Hasher::finish(&sum)))
 }
 
 /// Copies one file, and makes sure that all of it arrived and that it didn't change on the way.
@@ -385,7 +407,7 @@ pub(crate) fn labels(from: &[PathBuf]) -> Vec<(String, PathBuf)> {
     let mut all: Vec<(String, PathBuf)> = vec![];
     for path in from {
         let name = folder_name(&path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default());
-        let own = (1..).map(|n| if n == 1 { name.clone() } else { format!("{name} {n}") }).find(|own| !all.iter().any(|(other, _)| other.eq_ignore_ascii_case(own))).expect("there's always another number");
+        let own = (1..).map(|n| if n == 1 { name.clone() } else { format!("{name} {n}") }).find(|own| !all.iter().any(|(other, _)| same_letters(other, own))).expect("there's always another number");
         all.push((own, path.clone()));
     }
     all
@@ -407,6 +429,7 @@ pub(crate) fn failed(why: io::Error) -> Trouble { if is_full(&why) { Trouble::Fu
 /// copies are thinned out, see `too_many`.
 pub fn copy(from: &[PathBuf], home: &Path, now: i64, days: Option<u32>, free: Option<u64>, progress: &Progress) -> Result<Done, Trouble> {
     if is_same(from, home) { return Err(Trouble::Same) }
+    let home = &really(home);
     // Not when someone's about to go back to one of them.
     if days.is_some() { redate(home, &copies(home), now, |old, new| fs::rename(home.join(stamp(old)), home.join(stamp(new)))) }
     let before = copies(home);
@@ -415,6 +438,7 @@ pub fn copy(from: &[PathBuf], home: &Path, now: i64, days: Option<u32>, free: Op
     let mut sources = vec![];
     let mut any = false;
     for (label, path) in labels(from) {
+        let path = really(&path);
         let (mut shut, mut online) = (vec![], vec![]);
         let mut files = if path.is_dir() { walk_all(&path, &mut shut, &mut online, progress) } else { vec![] };
         missed += shut.len() as u32;
@@ -477,7 +501,7 @@ pub fn copy(from: &[PathBuf], home: &Path, now: i64, days: Option<u32>, free: Op
                 };
                 if room.is_some_and(|room| room < file.size) { return Err(Trouble::Full) }
                 // A game may be saving right now.
-                let copied = copy_file(&from, &to).or_else(|why| if is_full(&why) { Err(why) } else { std::thread::sleep(Duration::from_millis(150)); copy_file(&from, &to) });
+                let copied = copy_file(&from, &to).or_else(|why| if is_full(&why) || fs::symlink_metadata(&from).is_err() { Err(why) } else { std::thread::sleep(Duration::from_millis(150)); copy_file(&from, &to) });
                 match copied {
                     Ok(size) => {
                         room = room.map(|room| room.saturating_sub(size));
@@ -520,7 +544,7 @@ pub fn restore(copy: &Path, from: &[PathBuf], away: Option<&mut dyn FnMut(&Path)
     if !copy.is_dir() { return Err("That copy can’t be read".into()) }
     let mut parts = vec![];
     for (label, target) in labels(from) {
-        let root = copy.join(&label);
+        let root = really(copy).join(&label);
         if !root.is_dir() { continue }
         let mut shut = vec![];
         let files = walk(&root, &mut shut, &Progress::default());
@@ -532,36 +556,37 @@ pub fn restore(copy: &Path, from: &[PathBuf], away: Option<&mut dyn FnMut(&Path)
 
 pub(crate) fn put_back(parts: &[Part], mut away: Option<&mut dyn FnMut(&Path) -> Result<(), String>>) -> Result<u32, String> {
     let mut back = 0;
+    let real: Vec<PathBuf> = parts.iter().map(|part| really(&part.target)).collect();
     // How it is now was only copied as far as it's on this PC. So nothing's written over what's only online, and that's known before
     // anything changes.
-    for (file, to) in parts.iter().flat_map(|part| part.files.iter().map(|(file, _)| (file, part.target.join(&file.below)))) {
+    for (file, to) in parts.iter().zip(&real).flat_map(|(part, real)| part.files.iter().map(|(file, _)| (file, real.join(&file.below)))) {
         let online = fs::symlink_metadata(&to).is_ok_and(|about| !about.file_type().is_symlink() && crate::scan::elsewhere(&about));
         if online && !is_copy_of(&to, file) { return Err(format!("{} is only online", file.below.file_name().unwrap_or_default().to_string_lossy())) }
     }
     // Neither is a folder put back over a file, or a file over a folder. For a game what's in the way goes first, as it wasn't there then.
+    // A folder that's a link by now is in the way too: what's behind it isn't in any copy.
     let mut blocks: Vec<PathBuf> = vec![];
-    for (to, target) in parts.iter().flat_map(|part| part.files.iter().map(|(file, _)| (part.target.join(&file.below), &part.target))) {
-        let file = to.ancestors().skip(1).take_while(|up| up != target).find(|up| up.exists() && !up.is_dir());
-        if let Some(block) = file.map(Path::to_owned).or_else(|| to.is_dir().then_some(to)).filter(|block| !blocks.contains(block)) { blocks.push(block) }
+    for (below, target, real) in parts.iter().zip(&real).flat_map(|(part, real)| part.files.iter().map(move |(file, _)| (&file.below, &part.target, real))) {
+        let file = below.ancestors().skip(1).filter(|up| !up.as_os_str().is_empty()).find(|up| fs::symlink_metadata(real.join(up)).is_ok_and(|about| !about.is_dir()));
+        if let Some(block) = file.or_else(|| real.join(below).is_dir().then_some(below)).map(|block| target.join(block)).filter(|block| !blocks.contains(block)) { blocks.push(block) }
     }
     for block in &blocks {
         let way = || format!("{} is in the way", block.file_name().unwrap_or_default().to_string_lossy());
-        if away.is_none() || has_elsewhere(block) { return Err(way()) }
+        let is_link = fs::symlink_metadata(block).is_ok_and(|about| about.file_type().is_symlink());
+        if away.is_none() || is_link || has_elsewhere(block) { return Err(way()) }
     }
     for block in &blocks { if let Some(away) = &mut away { away(block)?; back += 1 } }
     // Windows doesn't tell big letters in a name from small ones, and a game may write them another way now.
     let same_name = |path: &Path| path.to_string_lossy().to_lowercase();
-    for Part { target, files } in parts {
+    for (Part { target, files }, real) in parts.iter().zip(&real) {
         if files.is_empty() { continue }
         for (file, kept) in files {
-            let to = target.join(&file.below);
+            let to = real.join(&file.below);
             if is_copy_of(&to, file) { continue }
             let wrong = |why: io::Error| if is_full(&why) { "There isn’t enough room".to_owned() } else { format!("{} is in use", file.below.file_name().unwrap_or_default().to_string_lossy()) };
             if let Some(folder) = to.parent() { fs::create_dir_all(folder).map_err(wrong)? }
             // Beside it first, so there's never half a file.
-            let mut name = to.file_name().unwrap_or_default().to_owned();
-            name.push(FRESH);
-            let fresh = to.with_file_name(name);
+            let fresh = beside(&to);
             copy_file(kept, &fresh).map_err(wrong)?;
             // The place it comes from may not have kept its time.
             let _ = fs::File::options().write(true).open(&fresh).and_then(|made| made.set_modified(file.changed));
@@ -577,7 +602,7 @@ pub(crate) fn put_back(parts: &[Part], mut away: Option<&mut dyn FnMut(&Path) ->
         }
         if let Some(away) = &mut away {
             let then: HashSet<String> = files.iter().map(|(file, _)| same_name(&file.below)).collect();
-            for file in walk(target, &mut vec![], &Progress::default()) {
+            for file in walk(real, &mut vec![], &Progress::default()) {
                 if !then.contains(&same_name(&file.below)) { away(&target.join(&file.below))?; back += 1 }
             }
         }
@@ -600,7 +625,7 @@ impl Kept {
     pub fn add_beside(&mut self, offer: &Offer, taken: impl Fn(&str) -> bool) {
         if self.has(offer) { return }
         let name = folder_name(&offer.name);
-        let folder = (1..).map(|n| if n == 1 { name.clone() } else { format!("{name} {n}") }).find(|own| !self.items.iter().any(|item| item.folder.eq_ignore_ascii_case(own)) && !taken(own)).expect("there's always another number");
+        let folder = (1..).map(|n| if n == 1 { name.clone() } else { format!("{name} {n}") }).find(|own| !self.items.iter().any(|item| same_letters(&item.folder, own)) && !taken(own)).expect("there's always another number");
         self.items.push(Item { name: offer.name.clone(), app: offer.app, game: offer.game, from: offer.from.clone(), folder, sure: 0, waits: 0, trouble: None, copies: 0, size: offer.size });
     }
 

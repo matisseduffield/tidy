@@ -662,7 +662,6 @@ dependencies = [
  "egui-wgpu",
  "egui-winit",
  "egui_glow",
- "glow",
  "glutin",
  "glutin-winit",
  "image",
@@ -2037,9 +2036,11 @@ name = "popup"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "egui-winit",
  "epaint",
  "raw-window-handle",
  "renew",
+ "windows",
  "windows-sys 0.61.2",
  "zeroize",
 ]
@@ -2532,7 +2533,7 @@ dependencies = [
 
 [[package]]
 name = "tidy"
-version = "0.8.0"
+version = "0.9.4"
 dependencies = [
  "eframe",
  "image",

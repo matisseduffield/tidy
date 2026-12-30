@@ -13,13 +13,34 @@ pub struct Entry {
     pub changed: u64,
 }
 
-/// Links (they'd be counted twice, or lead in circles) and OneDrive files that are only online are left out.
-pub fn each(path: &Path, tell: impl FnMut(Entry)) -> io::Result<()> {
-    #[cfg(windows)]
-    return quick::each(path, tell);
-    #[cfg(not(windows))]
-    plainly(path, tell)
+/// The same while it's only looked at, with a name that isn't kept. A drive has a million of these.
+#[derive(Clone, Copy, Debug)]
+pub struct Seen<'a> {
+    pub name: &'a str,
+    pub folder: bool,
+    pub size: u64,
+    pub room: u64,
+    pub changed: u64,
+    /// When what's in it was last changed, also if it got here later.
+    pub written: u64,
+    /// Windows doesn't show it by itself.
+    pub hidden: bool,
+    /// It's in the cloud, and only its name is here.
+    pub online: bool,
 }
+
+/// Links (they'd be counted twice, or lead in circles) and OneDrive files that are only online are left out.
+pub fn each(path: &Path, mut tell: impl FnMut(Entry)) -> io::Result<()> { seen(path, |entry| if !entry.online { tell(kept(entry)) }) }
+
+/// Everything but links, with a name that's gone again once `tell` is done.
+pub fn seen(path: &Path, tell: impl FnMut(Seen)) -> io::Result<()> {
+    #[cfg(windows)]
+    return quick::seen(path, tell);
+    #[cfg(not(windows))]
+    slowly(path, tell)
+}
+
+fn kept(entry: Seen) -> Entry { Entry { name: entry.name.to_owned(), folder: entry.folder, size: entry.size, room: entry.room, changed: entry.changed } }
 
 /// What's in a folder, biggest first where that's known. Those in `known` are only named, the sizes of other folders are added up.
 pub fn list(path: &Path, known: &std::collections::HashSet<String>) -> Vec<Entry> {
@@ -36,23 +57,39 @@ pub fn list(path: &Path, known: &std::collections::HashSet<String>) -> Vec<Entry
 }
 
 /// The way that works everywhere.
-pub fn plainly(path: &Path, mut tell: impl FnMut(Entry)) -> io::Result<()> {
+pub fn plainly(path: &Path, mut tell: impl FnMut(Entry)) -> io::Result<()> { slowly(path, |entry| if !entry.online { tell(kept(entry)) }) }
+
+fn slowly(path: &Path, mut tell: impl FnMut(Seen)) -> io::Result<()> {
     for entry in fs::read_dir(path)?.flatten() {
         // On Windows this comes with the listing, so it costs nothing, and it's about a link itself, not where it leads.
         let Ok(about) = entry.metadata() else { continue };
-        if crate::scan::elsewhere(&about) { continue }
+        if about.file_type().is_symlink() { continue }
         let since = |at: io::Result<std::time::SystemTime>| at.ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |at| at.as_secs());
         let size = if about.is_dir() { 0 } else { about.len() };
-        tell(Entry { name: entry.file_name().to_string_lossy().into_owned(), folder: about.is_dir(), size, room: size, changed: since(about.modified()).max(since(about.created())) });
+        let written = since(about.modified());
+        tell(Seen { name: &entry.file_name().to_string_lossy(), folder: about.is_dir(), size, room: size, changed: written.max(since(about.created())), written, hidden: is_hidden(&about), online: crate::scan::elsewhere(&about) });
     }
     Ok(())
+}
+
+fn is_hidden(about: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        return about.file_attributes() & 0x6 != 0;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = about;
+        false
+    }
 }
 
 /// Many names at a time, where the usual way asks for them a few at a time.
 #[cfg(windows)]
 mod quick {
     use super::*;
-    use std::{cell::RefCell, mem::offset_of, os::windows::{fs::OpenOptionsExt, io::AsRawHandle}};
+    use std::{borrow::Cow, cell::RefCell, ffi::OsString, mem::offset_of, path::{Component, PathBuf}, os::windows::{fs::OpenOptionsExt, io::AsRawHandle}};
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY, FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetFileInformationByHandleEx,
     };
@@ -64,12 +101,15 @@ mod quick {
     const OFFLINE: u32 = 0x1000;
     const ONLINE_ONLY: u32 = 0x40_0000;
 
-    thread_local!(static BUFFER: RefCell<Vec<u64>> = RefCell::new(vec![0; ROOM]));
+    const HIDDEN: u32 = 0x6;
 
-    pub fn each(path: &Path, mut tell: impl FnMut(Entry)) -> io::Result<()> {
-        let folder = fs::File::options().access_mode(FILE_LIST_DIRECTORY).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path);
-        let Ok(folder) = folder else { return plainly(path, tell) };
-        BUFFER.with_borrow_mut(|buffer| {
+    // Where Windows puts what it tells, and the letters of one name.
+    thread_local!(static BUFFER: RefCell<(Vec<u64>, String)> = RefCell::new((vec![0; ROOM], String::new())));
+
+    pub fn seen(path: &Path, mut tell: impl FnMut(Seen)) -> io::Result<()> {
+        let folder = fs::File::options().access_mode(FILE_LIST_DIRECTORY).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(exactly(path));
+        let Ok(folder) = folder else { return slowly(path, tell) };
+        BUFFER.with_borrow_mut(|(buffer, name)| {
             let mut first = true;
             loop {
                 let which = if first { FileFullDirectoryRestartInfo } else { FileFullDirectoryInfo };
@@ -79,17 +119,27 @@ mod quick {
                     return match why.raw_os_error() {
                         Some(NO_MORE) => Ok(()),
                         // Not every kind of drive knows this way.
-                        Some(code) if first && code != DENIED => plainly(path, tell),
+                        Some(code) if first && code != DENIED => slowly(path, tell),
                         _ => Err(why),
                     };
                 }
                 first = false;
-                read(buffer, &mut tell);
+                read(buffer, name, &mut tell);
             }
         })
     }
 
-    fn read(buffer: &[u64], tell: &mut impl FnMut(Entry)) {
+    /// Windows leaves out a dot or a space at the end of a name, and that would be another folder. Written like this it takes them as they are.
+    fn exactly(path: &Path) -> Cow<'_, Path> {
+        let letters = path.as_os_str().as_encoded_bytes();
+        let is_odd = letters.split(|letter| matches!(letter, b'\\' | b'/')).any(|name| matches!(name, [.., b'.' | b' ']));
+        if !is_odd || !matches!(letters, [_, b':', b'\\' | b'/', ..]) || path.components().any(|part| part == Component::ParentDir) { return path.into() }
+        let mut whole = OsString::from(r"\\?\");
+        whole.push(path.components().collect::<PathBuf>());
+        Cow::Owned(whole.into())
+    }
+
+    fn read(buffer: &[u64], plain: &mut String, tell: &mut impl FnMut(Seen)) {
         let (start, long) = (buffer.as_ptr().cast::<u8>(), buffer.len() * 8);
         let mut at = 0;
         loop {
@@ -106,13 +156,15 @@ mod quick {
             let link = marks & FILE_ATTRIBUTE_REPARSE_POINT != 0 && about.EaSize & 0x2000_0000 != 0;
             let online = !folder && marks & (OFFLINE | ONLINE_ONLY) != 0;
             let dots = matches!(name, [46] | [46, 46]);
-            if !link && !online && !dots {
+            if !link && !dots {
                 let size = if folder { 0 } else { about.EndOfFile.max(0) as u64 };
                 let given = about.AllocationSize.max(0) as u64;
                 // The smallest ones are kept with their names, and what Windows itself made smaller is kept elsewhere. It then says they
                 // take nothing, which isn't so.
                 let room = if size > 4096 && given > 0 { size.min(given) } else { size };
-                tell(Entry { name: String::from_utf16_lossy(name), folder, size, room, changed: seconds(about.LastWriteTime.max(about.CreationTime)) });
+                plain.clear();
+                plain.extend(char::decode_utf16(name.iter().copied()).map(|letter| letter.unwrap_or(char::REPLACEMENT_CHARACTER)));
+                tell(Seen { name: plain, folder, size, room, changed: seconds(about.LastWriteTime.max(about.CreationTime)), written: seconds(about.LastWriteTime), hidden: marks & HIDDEN != 0, online });
             }
             if next == 0 { return }
             at += next;

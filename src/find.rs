@@ -1,8 +1,8 @@
 //! Finding an app, a file or a setting by a part of its name. Only names are kept, nothing is ever read, and nothing leaves the PC.
 
+use crate::listing;
 use std::{
     collections::{HashMap, VecDeque},
-    fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
@@ -81,26 +81,65 @@ pub fn plain(c: char) -> char {
     }
 }
 
+/// One of many files.
+#[derive(Clone, Copy, Debug)]
+struct One {
+    /// Where its name starts.
+    from: u32,
+    /// The folder it's in, or one of the roots, and whether it's a folder itself.
+    inside: u32,
+    /// Seconds since 1970.
+    changed: u32,
+}
+
 /// The names of many files, close together. Folders come before what's in them.
 #[derive(Debug, Default)]
 pub struct Files {
-    names: String,
+    /// The names as they're looked for: in small letters, without their accents.
     low: String,
-    /// Where the name starts in both, the folder it's in, when it was changed (seconds since 1970), and whether it's a folder.
-    all: Vec<(u32, u32, u32, u32, bool)>,
+    /// Which letters of those are big ones. With that a plain name needn't be kept twice.
+    big: Vec<u64>,
+    /// The names that say more than that, and whose they are.
+    odd: Vec<(u32, Box<str>)>,
+    all: Vec<One>,
     roots: Vec<PathBuf>,
     /// Whether there were more than fit.
     pub cut: bool,
 }
 
 const ROOT: u32 = 1 << 31;
+const FOLDER: u32 = 1 << 30;
+
+impl One {
+    fn is_folder(self) -> bool { self.inside & FOLDER != 0 }
+    /// The folder it's in. None if it's right in one of the roots.
+    fn above(self) -> Option<usize> { (self.inside & ROOT == 0).then_some((self.inside & !FOLDER) as usize) }
+}
 
 impl Files {
     fn add(&mut self, name: &str, inside: u32, changed: u32, folder: bool) -> u32 {
-        self.all.push((self.names.len() as u32, self.low.len() as u32, inside, changed, folder));
-        self.names.push_str(name);
-        self.low.extend(name.chars().map(plain));
-        self.all.len() as u32 - 1
+        let (from, at) = (self.low.len(), self.all.len() as u32);
+        self.all.push(One { from: from as u32, inside: inside | if folder { FOLDER } else { 0 }, changed });
+        if name.is_ascii() {
+            self.low.push_str(name);
+            self.low[from..].make_ascii_lowercase();
+            for spot in name.bytes().enumerate().filter(|(_, letter)| letter.is_ascii_uppercase()).map(|(n, _)| from + n) {
+                if self.big.len() <= spot / 64 { self.big.resize(spot / 64 + 1, 0) }
+                self.big[spot / 64] |= 1 << (spot % 64);
+            }
+        } else {
+            self.low.extend(name.chars().map(plain));
+            self.odd.push((at, name.into()));
+        }
+        at
+    }
+
+    /// Lets go of the room that was only there for more to come.
+    fn settle(&mut self) {
+        self.low.shrink_to_fit();
+        self.big.shrink_to_fit();
+        self.odd.shrink_to_fit();
+        self.all.shrink_to_fit();
     }
 
     /// Some that are made up, from their places and when they were changed.
@@ -125,24 +164,26 @@ impl Files {
     pub fn len(&self) -> usize { self.all.len() }
     pub fn is_empty(&self) -> bool { self.all.is_empty() }
 
-    fn name(&self, at: usize) -> &str {
-        &self.names[self.all[at].0 as usize..self.all.get(at + 1).map_or(self.names.len(), |next| next.0 as usize)]
-    }
+    fn part(&self, at: usize) -> std::ops::Range<usize> { self.all[at].from as usize..self.all.get(at + 1).map_or(self.low.len(), |next| next.from as usize) }
 
-    fn low(&self, at: usize) -> &str {
-        &self.low[self.all[at].1 as usize..self.all.get(at + 1).map_or(self.low.len(), |next| next.1 as usize)]
+    fn low(&self, at: usize) -> &str { &self.low[self.part(at)] }
+
+    fn name(&self, at: usize) -> String {
+        if let Ok(odd) = self.odd.binary_search_by_key(&(at as u32), |(whose, _)| *whose) { return self.odd[odd].1.to_string() }
+        let is_big = |spot: usize| self.big.get(spot / 64).is_some_and(|big| big >> (spot % 64) & 1 == 1);
+        self.part(at).zip(self.low(at).chars()).map(|(spot, letter)| if is_big(spot) { letter.to_ascii_uppercase() } else { letter }).collect()
     }
 
     pub fn path(&self, at: usize) -> PathBuf {
-        let inside = self.all[at].2;
-        let above = if inside & ROOT != 0 { self.roots[(inside ^ ROOT) as usize].clone() } else { self.path(inside as usize) };
+        let one = self.all[at];
+        let above = match one.above() { Some(above) => self.path(above), None => self.roots[(one.inside & !(ROOT | FOLDER)) as usize].clone() };
         above.join(self.name(at))
     }
 
     /// How many folders deep it is.
     fn deep(&self, mut at: usize) -> u32 {
         let mut deep = 0;
-        while self.all[at].2 & ROOT == 0 { (at, deep) = (self.all[at].2 as usize, deep + 1) }
+        while let Some(above) = self.all[at].above() { (at, deep) = (above, deep + 1) }
         deep
     }
 
@@ -156,15 +197,15 @@ impl Files {
             (Some(one), _) => one,
             _ => one.map(|path| path.to_string_lossy().trim_end_matches(['\\', '/']).to_owned()).unwrap_or_default(),
         };
-        Hit { name: self.name(at).to_owned(), below, target: if self.all[at].4 { Target::Folder(path) } else { Target::File(path) } }
+        Hit { name: self.name(at), below, target: if self.all[at].is_folder() { Target::Folder(path) } else { Target::File(path) } }
     }
 
     /// Those that were changed last.
     pub fn newest(&self, many: usize) -> Vec<Hit> {
         let mut best: Vec<usize> = vec![];
-        for (at, (.., changed, folder)) in self.all.iter().enumerate() {
-            if *folder || best.len() == many && *changed <= self.all[best[many - 1]].3 { continue }
-            let place = best.partition_point(|&other| self.all[other].3 >= *changed);
+        for (at, one) in self.all.iter().enumerate() {
+            if one.is_folder() || best.len() == many && one.changed <= self.all[best[many - 1]].changed { continue }
+            let place = best.partition_point(|&other| self.all[other].changed >= one.changed);
             best.insert(place, at);
             best.truncate(many);
         }
@@ -176,50 +217,45 @@ impl Files {
 fn is_inner(name: &str, on_top: bool) -> bool {
     const INNER: [&str; 6] = ["appdata", "node_modules", "__pycache__", "steamapps", "windowsapps", "tidy backup"];
     const ON_TOP: [&str; 8] = ["windows", "windows.old", "program files", "program files (x86)", "programdata", "system volume information", "recovery", "perflogs"];
-    let low = name.to_lowercase();
-    INNER.contains(&low.as_str()) || on_top && ON_TOP.contains(&low.as_str())
+    let is_one = |of: &[&str]| of.iter().any(|one| name.eq_ignore_ascii_case(one));
+    is_one(&INNER) || on_top && is_one(&ON_TOP)
 }
 
-fn is_hidden(about: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        return about.file_attributes() & 0x6 != 0;
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = about;
-        false
-    }
-}
-
-pub(crate) fn seconds(about: &fs::Metadata) -> u64 {
-    about.modified().ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |since| since.as_secs())
-}
+/// Whether they're the same folder. Someone may have written it down in other letters than it has.
+fn same(a: &Path, b: &Path) -> bool { if cfg!(windows) { a.as_os_str().len() == b.as_os_str().len() && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase() } else { a == b } }
 
 /// The names of everything in these folders, those closest to them first, and at most this many.
 pub fn files(roots: &[PathBuf], most: usize, stop: &AtomicBool) -> Files {
     let mut found = Files { roots: roots.to_vec(), ..Files::default() };
     let mut left: VecDeque<(u32, PathBuf)> = roots.iter().enumerate().map(|(at, root)| (at as u32 | ROOT, root.clone())).collect();
+    // What's in one folder: the names after each other, and of each where it starts, when it was changed and whether it's a folder.
+    let (mut names, mut inside) = (String::new(), Vec::<(usize, u32, bool)>::new());
     while let Some((at, folder)) = left.pop_front() {
         if stop.load(Relaxed) { break }
-        let inside: Vec<_> = fs::read_dir(&folder).into_iter().flatten().flatten().filter_map(|entry| Some((entry.file_name().to_string_lossy().into_owned(), entry.metadata().ok()?))).collect();
+        names.clear();
+        inside.clear();
         // What a compiler makes can be made again, and there's a lot of it.
-        let builds = inside.iter().any(|(name, _)| name == "Cargo.toml");
-        for (name, about) in inside {
-            if about.file_type().is_symlink() || is_hidden(&about) || name.starts_with(['.', '$', '~']) { continue }
-            let is_folder = about.is_dir();
-            let path = is_folder.then(|| folder.join(&name));
-            if is_folder && (is_inner(&name, folder.parent().is_none()) || builds && name == "target" || path.as_ref().is_some_and(|path| roots.contains(path))) { continue }
-            if found.all.len() >= most || found.names.len() > 1 << 30 {
+        let mut builds = false;
+        let _ = listing::seen(&folder, |entry| {
+            builds |= entry.name == "Cargo.toml";
+            if entry.hidden || entry.name.starts_with(['.', '$', '~']) { return }
+            inside.push((names.len(), entry.written.min(u64::from(u32::MAX)) as u32, entry.folder));
+            names.push_str(entry.name);
+        });
+        for (nth, &(from, changed, is_folder)) in inside.iter().enumerate() {
+            let name = &names[from..inside.get(nth + 1).map_or(names.len(), |next| next.0)];
+            let path = is_folder.then(|| folder.join(name));
+            if is_folder && (is_inner(name, folder.parent().is_none()) || builds && name == "target" || path.as_ref().is_some_and(|path| roots.iter().any(|root| same(root, path)))) { continue }
+            if found.all.len() >= most || found.low.len() > 1 << 30 {
                 found.cut = true;
+                found.settle();
                 return found;
             }
-            let new = found.add(&name, at, seconds(&about).min(u64::from(u32::MAX)) as u32, is_folder);
+            let new = found.add(name, at, changed, is_folder);
             if let Some(path) = path { left.push_back((new, path)) }
         }
     }
-    found.all.shrink_to_fit();
+    found.settle();
     found
 }
 
@@ -275,9 +311,9 @@ impl Index {
                 let mut best = Best::new(many.1);
                 for at in from..(from + part).min(self.files.len()) {
                     let Some(points) = fits(self.files.low(at), &asked, &words) else { continue };
-                    let (.., changed, folder) = self.files.all[at];
-                    let new = match now.saturating_sub(u64::from(changed)) / 86_400 { 0..=7 => 8, 8..=30 => 4, _ => 0 };
-                    let points = points + new + if folder { 4 } else { 0 } - self.files.deep(at).min(8) as i32;
+                    let one = self.files.all[at];
+                    let new = match now.saturating_sub(u64::from(one.changed)) / 86_400 { 0..=7 => 8, 8..=30 => 4, _ => 0 };
+                    let points = points + new + if one.is_folder() { 4 } else { 0 } - self.files.deep(at).min(8) as i32;
                     // Working out where it is takes longer, so that's only done for those with a chance.
                     if best.has_room(points + 30) { best.offer(points + if opened.is_empty() { 0 } else { habit(&self.files.hit(at).target) }, (at, false)) }
                 }
@@ -466,4 +502,35 @@ pub fn store_apps(manifest: &str) -> Vec<String> {
 pub fn is_extra(name: &str) -> bool {
     let low = fold(name);
     ["uninstall", "deinstall", "read me", "readme", "release notes", "website", "web site", "documentation", "license", "licence", "help file"].iter().any(|word| low.contains(word))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_comes_back_the_way_it_was() {
+        let names = ["Orbit Notes.PDF", "plain.txt", "ALL BIG", "Über Straße.TXT", "日本 Trip.jpg", "x", "Zürich’s Best.png", "a name with 64 letters and more, so that it goes over the edge of ONE", "İstanbul.txt", "Z"];
+        let list: Vec<(&str, u64)> = names.iter().enumerate().map(|(at, name)| (*name, at as u64)).collect();
+        let files = Files::of("C:/Users/sam", &list);
+        for (at, name) in names.iter().enumerate() {
+            assert_eq!((files.name(at).as_str(), files.low(at)), (*name, fold(name).as_str()));
+            assert_eq!(files.path(at), Path::new("C:/Users/sam").join(name));
+        }
+        assert_eq!(files.newest(2).into_iter().map(|hit| hit.name).collect::<Vec<_>>(), ["Z", "İstanbul.txt"]);
+        let deeper = Files::of("C:/Users/sam", &[("Pictures/Älbum/One.JPG", 5), ("Pictures/two.jpg", 6)]);
+        assert_eq!((0..4).map(|at| (deeper.path(at), deeper.deep(at), deeper.all[at].is_folder())).collect::<Vec<_>>(), [("C:/Users/sam/Pictures".into(), 0, true), ("C:/Users/sam/Pictures/Älbum".into(), 1, true), ("C:/Users/sam/Pictures/Älbum/One.JPG".into(), 2, false), ("C:/Users/sam/Pictures/two.jpg".into(), 1, false)]);
+    }
+
+    /// Someone may have written down where their Documents are in other letters than the folder has.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_that_is_looked_through_by_itself_is_not_there_twice() {
+        let home = std::env::temp_dir().join(format!("tidy-find-{}", std::process::id()));
+        std::fs::create_dir_all(home.join("Documents")).unwrap();
+        std::fs::write(home.join("Documents").join("plan.txt"), "x").unwrap();
+        let found = files(&[home.join("documents"), home.clone()], 100, &AtomicBool::new(false));
+        std::fs::remove_dir_all(&home).unwrap();
+        assert_eq!((0..found.len()).filter(|at| found.low(*at) == "plan.txt").count(), 1);
+    }
 }

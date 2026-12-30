@@ -12,7 +12,7 @@ use eframe::{
 /// What the last frame drew, and the pictures and letters it was drawn with.
 #[derive(Default)]
 pub struct Paper {
-    textures: HashMap<TextureId, ([usize; 2], Vec<Color32>)>,
+    pub textures: HashMap<TextureId, ([usize; 2], Vec<Color32>)>,
     pub shapes: Vec<ClippedShape>,
 }
 
@@ -451,7 +451,7 @@ fn only_the_apps() {
             let mut screen = window(Section::Apps);
             save("p1 apps", &screen);
             screen.press("Harbour Chat");
-            screen.point(screen.place("Studio"));
+            screen.point(screen.place("Night Recorder"));
             save("p2 chosen", &screen);
             screen.point(screen.place("Hold to uninstall"));
             screen.button(screen.place("Hold to uninstall"), true);
@@ -475,11 +475,12 @@ fn only_the_apps() {
         }
         s.spawn(|| {
             let mut screen = window(Section::Apps);
-            screen.press("Search");
+            screen.press("Search apps");
             screen.write("zzz");
             save("p7 none", &screen);
             screen.key(Key::Escape);
             let going = screen.app.installed.list[3].clone();
+            screen.app.installed.chosen = Some(going.id());
             screen.app.installed.going = Some(going);
             screen.wait(0.5);
             save("p8 going", &screen);
@@ -488,6 +489,29 @@ fn only_the_apps() {
             screen.app.looking = Some(('C', Default::default()));
             screen.wait(0.5);
             save("p9 measuring", &screen);
+        });
+        s.spawn(|| {
+            // One with a long version, one that nobody knows much about, one that others need, and one that has to wait.
+            let mut screen = window(Section::Apps);
+            screen.app.prefs.parts = true;
+            screen.press("App");
+            let at = |screen: &Screen, name: &str| screen.app.installed.list.iter().position(|app| app.name == name).unwrap();
+            let (long, bare) = (at(&screen, "Editor"), at(&screen, "Atlas"));
+            screen.app.installed.list[long].raw.version = "26.218.1108.0006".into();
+            let app = &mut screen.app.installed.list[bare];
+            (app.raw.version, app.boots_known, app.size) = (String::new(), false, 0);
+            for (name, picture) in [("Editor", "q1 long"), ("Atlas", "q2 unknown")] {
+                screen.press(name);
+                save(picture, &screen);
+            }
+            screen.app.installed.going = Some(screen.app.installed.list[long].clone());
+            screen.wait(0.5);
+            save("q3 waiting", &screen);
+            screen.app.installed.going = None;
+            screen.press("Search apps");
+            screen.write("runtime");
+            screen.press("Sample Runtime");
+            save("q4 part", &screen);
         });
     });
 }

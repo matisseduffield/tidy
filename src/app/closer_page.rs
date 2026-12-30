@@ -242,6 +242,8 @@ pub(super) fn type_in(ui: &egui::Ui, field: Rect, id: Id, typed: &mut String, hi
     let above = field.height() / 2.0 - 8.5;
     let mut inside = egui::Ui::new(ui.ctx().clone(), id.with("field"), egui::UiBuilder::new().layer_id(ui.layer_id()).max_rect(Rect::from_min_max(field.min + vec2(38.0, above), field.max - vec2(if any { 38.0 } else { 12.0 }, 4.0))));
     inside.set_opacity(ui.opacity());
+    // A cursor that blinks would draw everything again twice a second.
+    inside.visuals_mut().text_cursor.blink = false;
     inside.add(egui::TextEdit::singleline(typed).id(id).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).font(medium(14.0)).text_color(TEXT).hint_text(egui::RichText::new(hint).font(medium(14.0)).color(QUIET)).desired_width(f32::INFINITY));
     if any && icon_button(ui, field.right_center() - vec2(19.0, 0.0), 26.0, Icon::Cross, "Clear what’s typed").clicked() { typed.clear() }
 }
@@ -1043,7 +1045,7 @@ impl App {
         let than = match long { 0 => "than earlier today".into(), 1 => "than yesterday".into(), 7 => "than a week ago".into(), 28..=32 => "than a month ago".into(), many => format!("than {} ago", plural(many, "day")) };
         write_to(ui.painter(), pos2(top.right() - 18.0, top.top() + 29.0), &than, medium(13.0), 200.0, QUIET);
         // How full it was, from then until now.
-        let mut points: Vec<(u64, u64)> = look.days.iter().filter(|day| day.at >= then.at).map(|day| (day.at, day.used)).collect();
+        let mut points: Vec<(u64, u64)> = look.days.iter().filter(|day| (then.at..=now).contains(&day.at)).map(|day| (day.at, day.used)).collect();
         points.push((now, used));
         let graph = Rect::from_min_max(top.min + vec2(18.0, 54.0), top.max - vec2(18.0, 34.0));
         let (low, high) = points.iter().fold((u64::MAX, 0), |(low, high), (_, used)| (low.min(*used), high.max(*used)));
@@ -1119,10 +1121,17 @@ impl App {
     /// Goes through one drive quietly if its sizes are due to be remembered, so that what grew is known without anyone looking.
     pub(super) fn remember_if_due(&mut self) {
         let days = u64::from(self.prefs.remember_days);
-        if days == 0 || self.looking.is_some() || self.machine.pretends() || self.busy.load(Ordering::Relaxed) > 0 { return }
+        if days == 0 || self.looking.is_some() || self.readying.is_some() { return }
         let now = self.now();
         let due = self.machine.drives(false).into_iter().find(|space| !space.loose && grew::load(&self.folder, space.letter).iter().map(|day| day.at).filter(|at| *at <= now).max().is_none_or(|last| now.saturating_sub(last) + 3600 >= days * DAY));
         let Some(space) = due else { return };
+        if self.prefs.keep_maps {
+            // Getting a drive ready remembers it too, so one look does for both.
+            self.looked.remove(&space.letter);
+            self.see_drives();
+            return self.get_ready();
+        }
+        if self.machine.pretends() || self.busy.load(Ordering::Relaxed) > 0 { return }
         let folder = self.folder.clone();
         self.aside(move |machine| {
             if let Some(drive) = machine.look(space.letter, Speed::Gentle, &Progress::default()) { remember(&folder, space.letter, &drive, now, space.used()); }

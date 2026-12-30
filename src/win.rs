@@ -190,7 +190,8 @@ fn lines(hive: HKEY, key: &str) -> Vec<(String, String)> {
     let mut all = vec![];
     for at in 0.. {
         let (mut name, mut data) = ([0u16; 512], [0u16; 4096]);
-        let (mut long, mut size, mut kind) = (512, 8192, 0);
+        // One place stays free: not every program ends what it writes there with a nought.
+        let (mut long, mut size, mut kind) = (512, 8190, 0);
         let result = unsafe { RegEnumValueW(opened, at, name.as_mut_ptr(), &mut long, null(), &mut kind, data.as_mut_ptr().cast(), &mut size) };
         // Too long for its room: there may still be others after it.
         if result == 234 { continue }
@@ -241,6 +242,11 @@ fn behind(program: &Path, line: &str) -> Option<PathBuf> {
     let mut found: Vec<PathBuf> = versions.map(|f| f.path().join(name)).chain([home.join(name)]).filter(|path| path.is_file()).collect();
     found.sort_by_key(|path| path.metadata().and_then(|about| about.modified()).ok());
     found.pop()
+}
+
+impl Entry {
+    /// The same as `Start::id`.
+    fn id(&self) -> String { format!("{:?}/{}", self.place, self.key) }
 }
 
 /// Every one of them, except the ones from the Microsoft Store.
@@ -647,6 +653,7 @@ fn line_of(place: apps::Place, key: &str, written: u64) -> Option<Raw> {
         date: said("InstallDate"),
         written,
         about: None,
+        version: said("DisplayVersion"),
         hidden: number(opened, "SystemComponent") == 1 || number(opened, "NoRemove") == 1 || !said("ParentKeyName").is_empty() || kind.contains("update") || kind.contains("hotfix"),
     };
     unsafe { RegCloseKey(opened) };
@@ -675,6 +682,29 @@ fn installed() -> Vec<(apps::Place, String, Raw)> {
 /// The lines of all others. One that's there twice, for both kinds of programs, is no other.
 fn others(app: &App) -> Vec<Raw> {
     installed().into_iter().filter(|(place, key, _)| (*place, key) != (app.place, &app.key)).map(|(.., raw)| raw).collect()
+}
+
+/// What an app left, with its line in this person's own startup list if what that starts is gone too. The list for everyone
+/// needs an admin, so that one stays.
+fn all_left(trace: &Trace, places: &apps::Places) -> Vec<Left> {
+    let mut left = trace.left(&others(&trace.app), places);
+    // A drive that's not there now isn't a program that's gone.
+    let is_gone = |path: &Path| path.is_absolute() && path.components().next().is_some_and(|drive| Path::new(&format!("{}\\", drive.as_os_str().to_string_lossy())).is_dir()) && matches!(path.try_exists(), Ok(false));
+    let lines: Vec<PathBuf> = entries().into_iter().filter(|entry| entry.place == Place::Mine && trace.app.boots.contains(&entry.id()) && is_gone(&entry.program) && is_gone(&entry.face)).map(|entry| entry.key.into()).collect();
+    if !lines.is_empty() {
+        let at = left.iter().position(|left| left.kind == Kind::Data).unwrap_or(left.len());
+        left.insert(at, Left { kind: Kind::Startup, size: 0, places: lines });
+    }
+    left
+}
+
+/// Takes a line out of this person's own startup list, and whether it was switched on.
+fn forget_start(key: &str) -> Result<(), String> {
+    let end = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(RUN).as_ptr(), wide(key).as_ptr()) };
+    // 2: it was gone already.
+    if end != 0 && end != 2 { return Err("Windows kept its startup entry".into()) }
+    unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(&format!("{APPROVED}\\Run")).as_ptr(), wide(key).as_ptr()) };
+    Ok(())
 }
 
 fn places() -> apps::Places {
@@ -723,6 +753,8 @@ fn apps_here() -> Vec<App> {
         let beside = || shortcuts.iter().find(|thing| thing.name.eq_ignore_ascii_case(&app.name) || thing.name.eq_ignore_ascii_case(&app.raw.name)).and_then(|thing| thing.target.path().and_then(look));
         app.picture = (is_picture.then(|| look(&icon)).flatten()).or_else(beside).map(Arc::new);
     }
+    let along: Vec<apps::Along> = entries().into_iter().map(|entry| apps::Along { id: entry.id(), key: entry.key, programs: vec![entry.program, entry.face] }).collect();
+    apps::find_boots(&mut all, &along, &places);
     all
 }
 
@@ -831,20 +863,25 @@ impl Machine for Real {
         let trace = Trace::of(app, &others(app), &places);
         let first = match start_uninstaller(app) { Ok(first) => first, Err(why) => return Ended::Failed(why) };
         if !wait_for_uninstaller(app, first, trace.home.as_deref()) { return Ended::Still(Box::new(trace)) }
-        let left = trace.left(&others(app), &places);
+        let left = all_left(&trace, &places);
         Ended::Gone(Box::new(trace), left)
     }
 
-    fn left_of(&self, trace: &Trace) -> Vec<Left> { trace.left(&others(&trace.app), &places()) }
+    fn whole_of(&self, app: &App) -> Vec<Left> {
+        let (places, others) = (places(), others(app));
+        Trace::of(app, &others, &places).whole(&others, &places)
+    }
+
+    fn left_of(&self, trace: &Trace) -> Vec<Left> { all_left(trace, &places()) }
 
     fn clear_left(&self, trace: &Trace, agreed: &[Left]) -> Vec<(Kind, u64, Result<(), String>)> {
         let places = places();
         // It may be back, and then all of this is in use again.
         if line_of(trace.app.place, &trace.app.key, 0).is_some() { return agreed.iter().map(|left| (left.kind, left.size, Err(format!("{} is back", trace.app.name)))).collect() }
-        let now = trace.left(&others(&trace.app), &places);
+        let now = all_left(trace, &places);
         agreed.iter().map(|left| {
             let still: Vec<&PathBuf> = now.iter().filter(|other| other.kind == left.kind).flat_map(|other| &other.places).filter(|path| left.places.contains(path)).collect();
-            let end = still.into_iter().map(|path| leftover_to_bin(path, &places)).fold(Ok(()), |sum: Result<(), String>, end| sum.and(end));
+            let end = still.into_iter().map(|path| if left.kind == Kind::Startup { forget_start(&path.to_string_lossy()) } else { leftover_to_bin(path, &places) }).fold(Ok(()), |sum: Result<(), String>, end| sum.and(end));
             (left.kind, left.size, end)
         }).collect()
     }

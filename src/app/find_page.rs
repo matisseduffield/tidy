@@ -25,6 +25,8 @@ pub struct Finder {
     played: HashMap<u32, u64>,
     since: Option<Instant>,
     making: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// What's being opened. Some take a while, and may be pressed again meanwhile.
+    opening: Option<String>,
 }
 
 impl Finder {
@@ -138,6 +140,7 @@ impl App {
         self.page = Page::Find;
         (self.finder.typed, self.finder.shown, self.finder.at) = (String::new(), None, 0);
         self.finder.hits = Default::default();
+        self.finder.opening = None;
         self.gather();
     }
 
@@ -152,13 +155,13 @@ impl App {
         self.aside(move |machine| {
             let index = Box::new(machine.index(everywhere, &stop));
             let played = machine.games().into_iter().map(|game| (game.app, game.last)).collect();
-            News::Gathered((!stop.load(Ordering::Relaxed)).then_some((index, played)))
+            News::Gathered(stop, (index, played))
         });
     }
 
-    pub(super) fn gathered(&mut self, found: Option<(Box<Index>, HashMap<u32, u64>)>) {
-        // One that was stopped belongs to a choice that isn't there any more.
-        let Some((index, played)) = found else { return };
+    pub(super) fn gathered(&mut self, stop: &std::sync::atomic::AtomicBool, (index, played): (Box<Index>, HashMap<u32, u64>)) {
+        // One that was stopped belongs to a choice that isn't there any more, also if it was done just before.
+        if stop.load(Ordering::Relaxed) { return }
         (self.finder.index, self.finder.played, self.finder.making, self.finder.since, self.finder.shown) = (Some(index), played, None, Some(Instant::now()), None);
         self.machine.rest();
     }
@@ -197,8 +200,10 @@ impl App {
         finder.shown = Some(finder.typed.clone());
     }
 
-    fn open_hit(&mut self, at: usize) {
+    pub(super) fn open_hit(&mut self, at: usize) {
         let Some(hit) = self.finder.hit(at).cloned() else { return };
+        let id = hit.target.id();
+        if self.finder.opening.replace(id.clone()) == Some(id) { return }
         self.aside(move |machine| {
             let end = machine.open(&hit.target);
             News::Opened(hit.target.id(), end)
@@ -206,6 +211,7 @@ impl App {
     }
 
     pub(super) fn opened_hit(&mut self, id: String, end: Result<(), String>) {
+        self.finder.opening.take_if(|opening| *opening == id);
         match end {
             Ok(()) => {
                 let now = self.now();
@@ -384,8 +390,10 @@ impl App {
         }
         self.logos.insert(id.clone(), None);
         let target = target.clone();
+        // The biggest it's shown is on a tile of Backup.
+        let wide = if self.ctx.pixels_per_point() > 1.5 { 1000 } else { 620 };
         self.aside(move |machine| {
-            let face = machine.face(&target).map(|face| fitting(face, 1000));
+            let face = machine.face(&target).map(|face| fitting(face, wide));
             News::Face(id, if let Target::Game(app) = target { Some(app) } else { None }, face)
         });
         None
