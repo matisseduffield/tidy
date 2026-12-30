@@ -6,7 +6,7 @@ use std::{collections::{HashMap, HashSet}, path::Path};
 
 /// Which page the window opens on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum First { #[default] Drives, Clean, Startup, Backup }
+pub enum First { #[default] Drives, Clean, Apps, Startup, Backup }
 
 /// How a drive is shown at first.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +105,8 @@ pub struct Prefs {
     /// Whether the map of a drive is kept when the window closes.
     pub keep_maps: bool,
     pub by_name: bool,
+    /// Whether the page with apps also shows what other apps need to run, and drivers.
+    pub parts: bool,
     pub still: bool,
 
     /// What's been told already, so that it's only told once.
@@ -125,7 +127,7 @@ impl Default for Prefs {
             keys: Keys::default(), unfound: vec![], everywhere: false, only_apps: false, opened: HashMap::new(),
             often: Often::Hourly, copy_to: None, copy_kit: None, copy_days: 90, tell_copies: true, told_copies: false,
             drives_on: Shown::Map, untouched_days: 365, twins_from: 1, remember_days: 0,
-            advanced: false, speed: Speed::Normal, keep_maps: true, by_name: false, still: false,
+            advanced: false, speed: Speed::Normal, keep_maps: true, by_name: false, parts: false, still: false,
             told: HashSet::new(), told_clear: false, seen: None, counted: 0,
         }
     }

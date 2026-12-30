@@ -124,7 +124,7 @@ impl App {
         title(ui, room, "Settings");
         let before = self.prefs.clone();
         let sure = self.panel.as_ref().is_some_and(|panel| panel.sure);
-        const MORE: f32 = 9.0;
+        const MORE: f32 = 10.0;
         let shown = motion::turn(&ctx, Id::unique("advanced shown"), self.prefs.advanced, motion::SMOOTH);
         let highs = [5.0, 4.0, 4.0, 4.0, 3.0, 3.0].map(|rows| rows * ROW + 8.0);
         let last = ROW + 8.0 + MORE * ROW * shown;
@@ -155,7 +155,7 @@ impl App {
         if rows.switch(Icon::Windows, BLUE, "Start with Windows", self.along) {
             self.flip_along();
         }
-        if let Some(first) = rows.choose(Icon::Screen, VIOLET, "Open on", &[(First::Drives, "Drives"), (First::Clean, "Clean up"), (First::Startup, "Startup"), (First::Backup, "Backup")], self.prefs.first) {
+        if let Some(first) = rows.choose(Icon::Screen, VIOLET, "Open on", &[(First::Drives, "Drives"), (First::Clean, "Clean up"), (First::Apps, "Apps"), (First::Startup, "Startup"), (First::Backup, "Backup")], self.prefs.first) {
             self.prefs.first = first;
         }
         if let Some(used) = rows.choose(Icon::Drive, TEAL, "Rings show", &[(false, "Free"), (true, "Used")], self.prefs.used) {
@@ -299,6 +299,9 @@ impl App {
             if let Some(by_name) = rows.choose(Icon::Rocket, ORANGE, "Sort startup by", &[(false, "Weight"), (true, "Name")], self.prefs.by_name) {
                 self.prefs.by_name = by_name;
                 self.sort_starts();
+            }
+            if rows.switch(Icon::Gear, GREY, "Show drivers and runtimes in Apps", self.prefs.parts) {
+                self.prefs.parts = !self.prefs.parts;
             }
             if rows.switch(Icon::Video, PINK, "Animations", !self.prefs.still) {
                 self.prefs.still = !self.prefs.still;

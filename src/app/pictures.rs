@@ -432,3 +432,62 @@ fn only_the_map() {
         });
     });
 }
+
+/// Only the page with apps: `TIDY_PICTURES=<folder> cargo test only_the_apps -- --ignored`
+#[test]
+#[ignore = "only when pictures are wanted"]
+fn only_the_apps() {
+    use window::Section;
+    let folder = PathBuf::from(std::env::var_os("TIDY_PICTURES").expect("TIDY_PICTURES says where they go"));
+    let save = |name: &str, screen: &Screen| screen.paper.draw(&screen.ctx, screen.size(), 2.0, WALL).save(folder.join(format!("{name}.png"))).unwrap();
+    let window = |section: Section| {
+        let mut screen = Screen::new(2.0);
+        screen.window(section);
+        screen
+    };
+    let (save, window) = (&save, &window);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut screen = window(Section::Apps);
+            save("p1 apps", &screen);
+            screen.press("Harbour Chat");
+            screen.point(screen.place("Studio"));
+            save("p2 chosen", &screen);
+            screen.point(screen.place("Hold to uninstall"));
+            screen.button(screen.place("Hold to uninstall"), true);
+            screen.wait(0.5);
+            save("p3 held", &screen);
+            screen.wait(0.5);
+            screen.button(Pos2::ZERO, false);
+            screen.settle();
+            save("p4 left", &screen);
+            screen.hold("Hold to remove");
+            save("p5 done", &screen);
+        });
+        for app in ["Studio", "Editor", "Paperboat", "Orbiter"] {
+            s.spawn(move || {
+                let mut screen = window(Section::Apps);
+                if !screen.has(app) { return }
+                screen.press(app);
+                screen.hold("Hold to uninstall");
+                save(&format!("p6 {app}"), &screen);
+            });
+        }
+        s.spawn(|| {
+            let mut screen = window(Section::Apps);
+            screen.press("Search");
+            screen.write("zzz");
+            save("p7 none", &screen);
+            screen.key(Key::Escape);
+            let going = screen.app.installed.list[3].clone();
+            screen.app.installed.going = Some(going);
+            screen.wait(0.5);
+            save("p8 going", &screen);
+            screen.app.installed.going = None;
+            screen.app.looks.clear();
+            screen.app.looking = Some(('C', Default::default()));
+            screen.wait(0.5);
+            save("p9 measuring", &screen);
+        });
+    });
+}

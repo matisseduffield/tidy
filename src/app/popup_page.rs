@@ -219,6 +219,7 @@ impl App {
                     let first = match self.prefs.first {
                         First::Drives => window::Section::Drives,
                         First::Clean => window::Section::Clean,
+                        First::Apps => window::Section::Apps,
                         First::Startup => window::Section::Startup,
                         First::Backup => window::Section::Backup,
                     };

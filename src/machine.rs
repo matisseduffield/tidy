@@ -1,7 +1,7 @@
 //! The PC, as far as the app needs it. There's the real one, one that's made up for tests and pictures, and the real one with its
 //! hands tied, for trying the app without changing a thing.
 
-use crate::{backup::{self, Copy, Done, Item, Kept, Offer, To, Trouble}, clean::{Pile, Rules}, find::{self, Files, Index, Target, Thing}, grew::{self, Day}, listing::Entry, prefs::Speed, scan::{Drive, Progress}, startup::{self, Place, Start, Weight}, steam::Game, twins};
+use crate::{apps::{self, App, Ended, Kind, Left, Trace}, backup::{self, Copy, Done, Item, Kept, Offer, To, Trouble}, clean::{Pile, Rules}, find::{self, Files, Index, Target, Thing}, grew::{self, Day}, listing::Entry, prefs::Speed, scan::{Drive, Progress}, startup::{self, Place, Start, Weight}, steam::Game, twins};
 use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}}};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -53,6 +53,8 @@ pub trait Machine: Send + Sync {
     fn art(&self, app: u32) -> Option<image::RgbaImage>;
     fn heaps(&self, rules: Rules) -> Vec<Heap>;
     fn starts(&self, weights: &HashMap<String, Weight>) -> Vec<Start>;
+    /// Every app that can be uninstalled, in the order of their names.
+    fn apps(&self) -> Vec<App>;
     /// How heavy starting was for each, just after signing in.
     fn weigh(&self) -> HashMap<String, Weight>;
     /// This app is up. What it does from here on, such as looking through the drives, isn't part of starting. Only the first time counts.
@@ -108,6 +110,12 @@ pub trait Machine: Send + Sync {
     }
     /// Steam asks for itself before it removes anything.
     fn uninstall(&self, app: Option<u32>);
+    /// Runs the app's own uninstaller, waits for it, and looks at what it left.
+    fn remove_app(&self, app: &App) -> Ended;
+    /// What's there of an app that went by itself.
+    fn left_of(&self, trace: &Trace) -> Vec<Left>;
+    /// Moves what's left to the Recycle Bin, as far as it's still that app's own.
+    fn clear_left(&self, trace: &Trace, agreed: &[Left]) -> Vec<(Kind, u64, Result<(), String>)>;
     fn set_start(&self, start: &Start, on: bool) -> Result<(), String>;
     /// Puts back what was copied, after making a copy of how it is now.
     fn go_back(&self, item: &Item, copy: &Copy, to: &To) -> Result<(), String>;
@@ -127,6 +135,10 @@ impl<M: Machine> Machine for OnlyLooking<M> {
     fn heaps(&self, rules: Rules) -> Vec<Heap> { self.0.heaps(rules) }
     fn starts(&self, weights: &HashMap<String, Weight>) -> Vec<Start> { self.0.starts(weights) }
     fn weigh(&self) -> HashMap<String, Weight> { self.0.weigh() }
+    fn apps(&self) -> Vec<App> { self.0.apps() }
+    fn remove_app(&self, _: &App) -> Ended { Ended::Failed(LOOKING.into()) }
+    fn left_of(&self, trace: &Trace) -> Vec<Left> { self.0.left_of(trace) }
+    fn clear_left(&self, _: &Trace, agreed: &[Left]) -> Vec<(Kind, u64, Result<(), String>)> { agreed.iter().map(|left| (left.kind, left.size, Err(LOOKING.into()))).collect() }
     fn is_up(&self) { self.0.is_up() }
     fn show(&self, path: &Path) { self.0.show(path) }
     fn rest(&self) { self.0.rest() }
@@ -154,11 +166,11 @@ impl<M: Machine> Machine for OnlyLooking<M> {
 const GB: u64 = 1 << 30;
 
 /// A PC that isn't there. Nothing in here goes near a disk.
-pub struct MadeUp { cleared: Mutex<Vec<Junk>>, off: Mutex<Vec<String>>, pub removed: Mutex<Vec<PathBuf>>, pub opened: Mutex<Vec<Target>>, pub went_back: Mutex<Vec<i64>>, more: Mutex<Vec<(String, i64)>>, pub kit: Mutex<Option<To>>, pub went: AtomicBool, pub now: u64 }
+pub struct MadeUp { cleared: Mutex<Vec<Junk>>, off: Mutex<Vec<String>>, pub removed: Mutex<Vec<PathBuf>>, pub opened: Mutex<Vec<Target>>, pub went_back: Mutex<Vec<i64>>, more: Mutex<Vec<(String, i64)>>, pub kit: Mutex<Option<To>>, pub went: AtomicBool, pub now: u64, pub gone: Mutex<Vec<String>>, pub cleared_left: Mutex<Vec<(String, Kind)>>, pub refuses: AtomicBool, slow: bool }
 
 impl Default for MadeUp {
     fn default() -> Self {
-        Self { cleared: Mutex::default(), off: Mutex::new(vec!["Mine/Spotify".into()]), removed: Mutex::default(), opened: Mutex::default(), went_back: Mutex::default(), more: Mutex::default(), kit: Mutex::default(), went: AtomicBool::new(false), now: 1_798_300_012 }
+        Self { cleared: Mutex::default(), off: Mutex::new(vec!["Mine/Spotify".into()]), removed: Mutex::default(), opened: Mutex::default(), went_back: Mutex::default(), more: Mutex::default(), kit: Mutex::default(), went: AtomicBool::new(false), now: 1_798_300_012, gone: Mutex::default(), cleared_left: Mutex::default(), refuses: AtomicBool::new(false), slow: false }
     }
 }
 
@@ -378,6 +390,48 @@ impl Machine for MadeUp {
         if let Some(game) = self.games().into_iter().find(|game| Some(game.app) == app) { self.removed.lock().unwrap().push(game.folder) }
     }
 
+    fn apps(&self) -> Vec<App> {
+        macro_rules! logo { ($name:literal) => { include_bytes!(concat!("../assets/made-up/apps/", $name, ".png")) as &[u8] } }
+        let day = 86_400;
+        let all: [(&str, &[u8], &str, u64, u64); 16] = [
+            ("Studio", logo!("studio"), "C:/Program Files/Studio", 40 * GB, 290), ("Editor", logo!("editor"), "C:/Program Files/Editor", 30 * GB, 200), ("Harbour Chat", logo!("harbour-chat"), "C:/Users/sam/AppData/Local/Chat", 26 * GB, 410),
+            ("Orbiter Launcher", logo!("orbiter-launcher"), "", 24 * GB / 10, 230), ("Night Recorder", logo!("night-recorder"), "", 11 * GB / 10, 170), ("Paperboat", logo!("paperboat"), "", 840 << 20, 255), ("Loop", logo!("loop"), "", 620 << 20, 5),
+            ("Fern Notes", logo!("fern-notes"), "", 410 << 20, 140), ("Mouse Tools", logo!("mouse-tools"), "", 290 << 20, 500), ("Atlas", logo!("atlas"), "", 260 << 20, 235), ("Lantern", logo!("lantern"), "", 180 << 20, 199), ("Postbox", logo!("postbox"), "", 150 << 20, 160),
+            ("Kart Club Helper", logo!("kart-club-helper"), "", 96 << 20, 40), ("Tide", logo!("tide"), "", 74 << 20, 262), ("Pocket Calc", logo!("pocket-calc"), "", 31 << 20, 390), ("Quill", logo!("quill"), "", 22 << 20, 280)];
+        let gone = self.gone.lock().unwrap();
+        let mut all: Vec<App> = all.into_iter().map(|(name, logo, home, size, days)| App {
+            place: apps::Place::Mine, key: name.into(), name: name.into(), maker: String::new(), raw: apps::Raw { name: name.into(), home: home.into(), ..Default::default() }, size, since: self.now - days * day, part: false, home: Some(home).filter(|home| !home.is_empty()).map(PathBuf::from),
+            within: None, picture: image::load_from_memory(logo).ok().map(|logo| Arc::new(logo.into_rgba8())),
+        }).chain([App { place: apps::Place::Everyone, key: "Runtime".into(), name: "Sample Runtime".into(), maker: String::new(), raw: Default::default(), size: 28 << 20, since: self.now - 600 * day, part: true, home: None, within: None, picture: None }]).filter(|app| !gone.contains(&app.id())).collect();
+        all.sort_by_key(|app| app.name.to_lowercase());
+        all
+    }
+
+    fn remove_app(&self, app: &App) -> Ended {
+        if self.slow { std::thread::sleep(std::time::Duration::from_millis(1500)) }
+        if self.refuses.load(Relaxed) { return Ended::Still(Box::new(Trace::made_up(app))) }
+        self.gone.lock().unwrap().push(app.id());
+        Ended::Gone(Box::new(Trace::made_up(app)), self.left_of(&Trace::made_up(app)))
+    }
+
+    fn left_of(&self, trace: &Trace) -> Vec<Left> {
+        let left = |kind: Kind, mb: u64, places: &[&str]| Left { kind, size: mb << 20, places: places.iter().map(PathBuf::from).collect() };
+        match trace.app.name.as_str() {
+            "Harbour Chat" => vec![left(Kind::Program, 410, &["C:/Program Files/Harbour Chat"]), left(Kind::Updater, 96, &["C:/Users/sam/AppData/Local/harbour-chat-updater"]),
+                left(Kind::Shortcuts, 0, &["C:/Users/sam/Desktop/Harbour Chat.lnk", "C:/Users/sam/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Harbour Chat"]), left(Kind::Data, 1330, &["C:/Users/sam/AppData/Roaming/Harbour Chat"])],
+            "Studio" => vec![left(Kind::Program, 220, &["C:/Program Files/Studio"]), left(Kind::Data, 2870, &["C:/Users/sam/AppData/Roaming/Studio", "C:/Users/sam/AppData/Local/Studio"])],
+            "Editor" => vec![left(Kind::Data, 64, &["C:/Users/sam/AppData/Roaming/Editor"])],
+            "Paperboat" => vec![left(Kind::Program, 12, &["C:/Program Files/Paperboat"]), left(Kind::Shortcuts, 0, &["C:/Users/sam/Desktop/Paperboat.lnk"]), left(Kind::Data, 130, &["C:/Users/sam/AppData/Roaming/Paperboat"])],
+            _ => vec![],
+        }
+    }
+
+    fn clear_left(&self, trace: &Trace, agreed: &[Left]) -> Vec<(Kind, u64, Result<(), String>)> {
+        if self.slow { std::thread::sleep(std::time::Duration::from_millis(500)) }
+        self.cleared_left.lock().unwrap().extend(agreed.iter().map(|left| (trace.app.name.clone(), left.kind)));
+        agreed.iter().map(|left| (left.kind, left.size, Ok(()))).collect()
+    }
+
     fn set_start(&self, start: &Start, on: bool) -> Result<(), String> {
         let mut off = self.off.lock().unwrap();
         off.retain(|id| *id != start.id());
@@ -405,5 +459,5 @@ pub fn find() -> Arc<dyn Machine> {
             return if std::env::var_os("TIDY_ONLY_LOOKING").is_some() { Arc::new(OnlyLooking(crate::win::Real)) } else { Arc::new(crate::win::Real) };
         }
     }
-    Arc::new(MadeUp::default())
+    Arc::new(MadeUp { slow: true, ..Default::default() })
 }

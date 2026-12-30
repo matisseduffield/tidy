@@ -3,6 +3,7 @@
 
 pub mod crop;
 pub mod apart;
+pub mod apps;
 pub mod backup;
 pub mod clean;
 pub mod disk;

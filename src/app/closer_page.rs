@@ -130,7 +130,7 @@ impl Closer {
     pub fn stop(&mut self) { if let Some((_, progress, _)) = self.hunting.take() { progress.stop.store(true, Ordering::Relaxed) } }
 }
 
-fn plural(many: u64, one: &str) -> String {
+pub(super) fn plural(many: u64, one: &str) -> String {
     let digits = many.to_string();
     let grouped: String = digits.chars().enumerate().flat_map(|(at, c)| (at > 0 && (digits.len() - at) % 3 == 0).then_some(',').into_iter().chain([c])).collect();
     format!("{grouped} {one}{}", if many == 1 { "" } else { "s" })
@@ -210,7 +210,7 @@ fn meter(painter: &Painter, left: Pos2, wide: f32, part: f32, ink: Color32) {
 }
 
 /// How wide the switch between drives is, so that others can go beside it.
-fn segments_width(ui: &egui::Ui, words: &[&str]) -> f32 {
+pub(super) fn segments_width(ui: &egui::Ui, words: &[&str]) -> f32 {
     words.iter().map(|w| layout(ui.painter(), w, bold(12.5), 200.0, TEXT).size().x.ceil() + 22.0).sum::<f32>() + 6.0
 }
 
@@ -231,6 +231,19 @@ fn ways(ui: &egui::Ui, end: Pos2, now: View) -> Option<View> {
         if answer.clicked() && view != now { pressed = Some(view) }
     }
     pressed
+}
+
+/// A field to look for something in, any height.
+pub(super) fn type_in(ui: &egui::Ui, field: Rect, id: Id, typed: &mut String, hint: &str) {
+    let painter = ui.painter();
+    painter.rect_filled(field, round(10.0), CARD);
+    draw(painter, field.left_center() + vec2(19.0, 0.0), Icon::Search, 16.0, 1.6, QUIET);
+    let any = !typed.is_empty();
+    let above = field.height() / 2.0 - 8.5;
+    let mut inside = egui::Ui::new(ui.ctx().clone(), id.with("field"), egui::UiBuilder::new().layer_id(ui.layer_id()).max_rect(Rect::from_min_max(field.min + vec2(38.0, above), field.max - vec2(if any { 38.0 } else { 12.0 }, 4.0))));
+    inside.set_opacity(ui.opacity());
+    inside.add(egui::TextEdit::singleline(typed).id(id).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).font(medium(14.0)).text_color(TEXT).hint_text(egui::RichText::new(hint).font(medium(14.0)).color(QUIET)).desired_width(f32::INFINITY));
+    if any && icon_button(ui, field.right_center() - vec2(19.0, 0.0), 26.0, Icon::Cross, "Clear what’s typed").clicked() { typed.clear() }
 }
 
 /// What was pressed at the top of the page.
@@ -481,7 +494,7 @@ impl App {
 
     fn biggest_page(&mut self, ui: &egui::Ui, room: Rect, letter: char) {
         let field = Rect::from_min_size(pos2(room.left(), TOP), vec2(room.width() - 206.0, 36.0));
-        self.typing(ui, field, "Name, or .mkv, or over 2 GB");
+        type_in(ui, field, Id::unique("sifting"), &mut self.closer.typed, "Name, or .mkv, or over 2 GB");
         let orders = [(Order::Size, "Size"), (Order::Oldest, "Oldest"), (Order::Name, "Name")];
         let on = orders.iter().position(|(order, _)| *order == self.closer.order).unwrap_or(0);
         if let Some(at) = segments(ui, pos2(room.right(), field.center().y), "order", &orders.map(|(_, name)| name), on).filter(|at| *at != on) {
@@ -520,18 +533,6 @@ impl App {
         self.closer.rows.get_or_insert((self.closer.typed.clone(), self.closer.only, self.closer.order, rows));
         let many = self.closer.rows.as_ref().map_or(0, |(.., rows)| rows.len()) as u64;
         self.footer(ui, room, (&plural(many, "file"), &format!("{} together", kinds::size(all))), None);
-    }
-
-    fn typing(&mut self, ui: &egui::Ui, field: Rect, hint: &str) {
-        let id = Id::unique("sifting");
-        let painter = ui.painter();
-        painter.rect_filled(field, round(10.0), CARD);
-        draw(painter, field.left_center() + vec2(19.0, 0.0), Icon::Search, 16.0, 1.6, QUIET);
-        let typed = !self.closer.typed.is_empty();
-        let mut inside = egui::Ui::new(ui.ctx().clone(), id.with("field"), egui::UiBuilder::new().layer_id(ui.layer_id()).max_rect(Rect::from_min_max(field.min + vec2(38.0, 9.5), field.max - vec2(if typed { 38.0 } else { 12.0 }, 4.0))));
-        inside.set_opacity(ui.opacity());
-        inside.add(egui::TextEdit::singleline(&mut self.closer.typed).id(id).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).font(medium(14.0)).text_color(TEXT).hint_text(egui::RichText::new(hint).font(medium(14.0)).color(QUIET)).desired_width(f32::INFINITY));
-        if typed && icon_button(ui, field.right_center() - vec2(19.0, 0.0), 26.0, Icon::Cross, "Clear what’s typed").clicked() { self.closer.typed.clear() }
     }
 
     /// Files with a tick each, as far as they may go.

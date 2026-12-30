@@ -195,7 +195,7 @@ fn the_popup_says_what_matters() {
 
 #[test]
 fn nothing_moves_once_it_has_settled() {
-    for screen in [popup(), window(Section::Drives), window(Section::Clean), window(Section::Startup), window(Section::Settings), window(Section::About)] {
+    for screen in [popup(), window(Section::Drives), window(Section::Clean), window(Section::Apps), window(Section::Startup), window(Section::Settings), window(Section::About)] {
         assert!(screen.delay > Duration::from_secs(60), "{:?} {:?}", screen.delay, screen.words());
     }
 }
@@ -703,7 +703,7 @@ fn the_rings_fill_from_empty_each_time_it_opens() {
 /// The tiles reach down to the bottom of the big window, so a message there would hide one of the sizes.
 #[test]
 fn a_message_covers_nothing_on_a_page() {
-    for section in [Section::Drives, Section::Clean, Section::Startup, Section::Backup, Section::Settings, Section::About] {
+    for section in [Section::Drives, Section::Clean, Section::Apps, Section::Startup, Section::Backup, Section::Settings, Section::About] {
         let mut s = window(section);
         for words in ["Cleared 14.9 GB", "Some of it is in use, and that couldn’t be moved to the Recycle Bin just now"] {
             s.app.say(words);
@@ -1333,4 +1333,100 @@ fn a_look_goes_on_when_the_window_closes() {
     assert!(screen.app.looking.is_none() && screen.app.readying.is_some() && seen(&screen, 'C').is_none());
     screen.settle();
     assert!(screen.app.readying.is_none() && seen(&screen, 'C').is_some());
+}
+
+#[test]
+fn an_app_is_uninstalled_only_when_held_and_its_data_stays_unpicked() {
+    let mut s = window(Section::Apps);
+    assert!(s.has("16 apps") && !s.has("Sample Runtime"), "{:?}", s.words());
+    s.press("Harbour Chat");
+    for _ in 0..3 { s.press("Hold to uninstall") }
+    assert!(s.pc.gone.lock().unwrap().is_empty(), "a press isn't enough");
+    s.hold("Hold to uninstall");
+    assert_eq!(s.pc.gone.lock().unwrap().len(), 1);
+    assert!(s.has("Harbour Chat is gone") && s.has("Settings and data") && s.has("Program files"), "{:?}", s.words());
+    assert!(!s.app.installed.gone.as_ref().unwrap().picked.contains(&tidy::apps::Kind::Data));
+    for _ in 0..3 { s.press("Hold to remove") }
+    assert!(s.pc.cleared_left.lock().unwrap().is_empty());
+    s.hold("Hold to remove");
+    let cleared: Vec<_> = s.pc.cleared_left.lock().unwrap().iter().map(|(_, kind)| *kind).collect();
+    assert!(cleared.len() == 3 && !cleared.contains(&tidy::apps::Kind::Data), "{cleared:?}");
+    assert!(s.words().iter().any(|words| words.contains("Settings and data stayed")), "{:?}", s.words());
+    s.press("All apps");
+    assert!(s.has("15 apps") && !s.has("Harbour Chat"), "{:?}", s.words());
+}
+
+#[test]
+fn keeping_everything_an_app_left_clears_nothing() {
+    for escape in [true, false] {
+        let mut s = window(Section::Apps);
+        s.press("Harbour Chat");
+        s.hold("Hold to uninstall");
+        if escape { s.key(Key::Escape) } else { s.press("Keep all") }
+        s.settle();
+        assert!(s.has("15 apps") && s.pc.cleared_left.lock().unwrap().is_empty(), "{:?}", s.words());
+    }
+}
+
+#[test]
+fn an_uninstaller_that_was_cancelled_offers_nothing() {
+    let mut s = window(Section::Apps);
+    s.pc.refuses.store(true, Ordering::Relaxed);
+    s.press("Harbour Chat");
+    s.hold("Hold to uninstall");
+    assert!(s.has("Harbour Chat is still installed") && s.app.installed.gone.is_none(), "{:?}", s.words());
+    // Its uninstaller went on by itself after that.
+    s.pc.gone.lock().unwrap().push(s.app.installed.chosen.clone().unwrap());
+    s.app.see_apps();
+    s.settle();
+    assert!(s.has("Harbour Chat is gone") && s.has("Keep all"), "{:?}", s.words());
+}
+
+#[test]
+fn an_app_that_left_nothing_says_so() {
+    let mut s = window(Section::Apps);
+    let app = s.app.installed.list.iter().find(|app| !app.part && !["Harbour Chat", "Studio", "Editor", "Paperboat"].contains(&app.name.as_str())).unwrap().clone();
+    s.app.installed.chosen = Some(app.id());
+    s.settle();
+    s.hold("Hold to uninstall");
+    assert!(s.has("Nothing stayed behind"), "{:?}", s.words());
+    s.press("All apps");
+    assert!(s.has("15 apps"));
+}
+
+#[test]
+fn apps_are_sorted_and_searched() {
+    let mut s = window(Section::Apps);
+    let names = |s: &mut Screen| { s.settle(); let rows = s.app.installed_rows(); rows.iter().map(|&at| s.app.installed.list[at].name.clone()).collect::<Vec<_>>() };
+    s.press("Name");
+    let by_name = names(&mut s);
+    let mut sorted = by_name.clone();
+    sorted.sort_by_key(|name| name.to_lowercase());
+    assert_eq!(by_name, sorted);
+    s.press("Newest");
+    assert_ne!(names(&mut s), by_name);
+    s.press("Search");
+    s.write("harb");
+    assert_eq!(names(&mut s), ["Harbour Chat"]);
+    s.write("zzz");
+    assert!(s.has("No app like that here") && s.has("Look in Windows"));
+    s.key(Key::Escape);
+    assert_eq!(names(&mut s).len(), 16);
+    s.app.prefs.parts = true;
+    assert_eq!(names(&mut s).len(), 17);
+}
+
+#[test]
+fn no_size_is_shown_that_would_jump() {
+    let mut s = window(Section::Apps);
+    assert!(s.has("26 GB") && s.has("102 GB together"));
+    let looks = std::mem::take(&mut s.app.looks);
+    s.app.looking = Some(('C', Default::default()));
+    s.wait(0.2);
+    assert!(!s.has("26 GB") && s.has("Harbour Chat") && s.has("Measuring"), "{:?}", s.words());
+    // Nobody measures any more: then Windows' own number is better than nothing.
+    s.app.looking = None;
+    s.wait(0.2);
+    assert!(!s.has("Measuring"));
+    s.app.looks = looks;
 }

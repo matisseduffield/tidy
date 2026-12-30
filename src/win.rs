@@ -2,6 +2,7 @@
 
 use crate::{
     apart,
+    apps::{self, App, Ended, Kind, Left, Raw, Trace},
     backup::{self, Copy, Done, Item, Offer, To, Trouble},
     find::{self, Files, Index, Target, Thing},
     saves::{self, Places},
@@ -31,7 +32,7 @@ use windows_sys::Win32::{
         Memory::{GetProcessHeap, HeapOptimizeResources, HeapSetInformation},
         ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
         Registry::*,
-        Threading::{GetCurrentProcess, GetCurrentThread, GetProcessTimes, OpenProcess, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
+        Threading::{GetCurrentProcess, GetCurrentThread, GetProcessId, GetProcessTimes, OpenProcess, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
     },
     UI::{Controls::{ILD_NORMAL, ImageList_GetIcon}, Shell::*, WindowsAndMessaging::{DestroyIcon, GetForegroundWindow, GetIconInfo, ICONINFO, SW_SHOWNORMAL}},
 };
@@ -85,7 +86,8 @@ fn own_folder(name: &str, usual: &str) -> Option<PathBuf> {
     let (mut room, mut size) = ([0u16; 1024], 2048);
     let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders");
     let name = wide(name);
-    let result = unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, null_mut(), room.as_mut_ptr().cast(), &mut size) };
+    let result = unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, null_mut(), room.as_mut_ptr().cast(), &mut size) };
+    // Asked for only this kind, Windows also fills in what's between % signs. Asked for both, it always says no.
     let moved = (result == 0).then(|| PathBuf::from(text(&room))).filter(|path| path.is_absolute());
     moved.or_else(|| folder("USERPROFILE").map(|home| home.join(usual))).filter(|path| path.is_dir())
 }
@@ -166,13 +168,15 @@ fn all_to_recycle_bin(paths: &[PathBuf]) -> Vec<Result<(), String>> {
     }).collect()
 }
 
-fn move_to_bin(paths: &[&Path]) -> Result<(), String> {
+fn move_to_bin(paths: &[&Path]) -> Result<(), String> { move_with(paths, FOF_NOERRORUI | FOF_SILENT) }
+
+fn move_with(paths: &[&Path], quietly: u32) -> Result<(), String> {
     // Backslashes only, a nought after each and one more at the end: it's a list.
     let from: Vec<u16> = paths.iter().flat_map(|path| path.as_os_str().encode_wide().map(|l| if l == u16::from(b'/') { u16::from(b'\\') } else { l }).chain([0])).chain([0]).collect();
     let mut order: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
     order.wFunc = FO_DELETE;
     order.pFrom = from.as_ptr();
-    order.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOF_WANTNUKEWARNING) as u16;
+    order.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | quietly) as u16;
     let answer = unsafe { SHFileOperationW(&mut order) };
     if answer == 0 && order.fAnyOperationsAborted == 0 { Ok(()) } else { Err("Windows wouldn’t move that".into()) }
 }
@@ -603,7 +607,248 @@ fn free_in(folder: &Path) -> Option<u64> {
     (unsafe { GetDiskFreeSpaceExW(wide(&format!("{}\\", folder.to_string_lossy().trim_end_matches(['/', '\\']))).as_ptr(), &mut free, null_mut(), null_mut()) } != 0).then_some(free)
 }
 
+// ------------------------------------------------------------ installed apps
+
+const UNINSTALL: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+const UNINSTALL_OLD: &str = "Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+
+fn list_of(place: apps::Place) -> (HKEY, &'static str) {
+    match place { apps::Place::Mine => (HKEY_CURRENT_USER, UNINSTALL), apps::Place::Everyone => (HKEY_LOCAL_MACHINE, UNINSTALL), apps::Place::Old => (HKEY_LOCAL_MACHINE, UNINSTALL_OLD) }
+}
+
+/// Words in a key, with what's between % signs filled in.
+fn said(key: HKEY, name: &str) -> String {
+    let (mut room, mut size) = (vec![0u16; 2048], 4096);
+    let result = unsafe { RegGetValueW(key, null(), wide(name).as_ptr(), RRF_RT_REG_SZ, null_mut(), room.as_mut_ptr().cast(), &mut size) };
+    if result == 0 { text(&room) } else { String::new() }
+}
+
+fn number(key: HKEY, name: &str) -> u32 {
+    let (mut number, mut size) = (0u32, 4);
+    let result = unsafe { RegGetValueW(key, null(), wide(name).as_ptr(), RRF_RT_REG_DWORD, null_mut(), (&raw mut number).cast(), &mut size) };
+    if result == 0 { number } else { 0 }
+}
+
+/// One line of Windows' list of apps. None if it's not there, or if it has no name.
+fn line_of(place: apps::Place, key: &str, written: u64) -> Option<Raw> {
+    let (hive, list) = list_of(place);
+    let mut opened = null_mut();
+    if unsafe { RegOpenKeyExW(hive, wide(&format!("{list}\\{key}")).as_ptr(), 0, KEY_READ | KEY_WOW64_64KEY, &mut opened) } != 0 { return None }
+    let said = |name: &str| said(opened, name);
+    let kind = said("ReleaseType").to_lowercase();
+    let raw = Raw {
+        name: said("DisplayName"),
+        maker: said("Publisher"),
+        home: said("InstallLocation"),
+        icon: said("DisplayIcon"),
+        command: said("UninstallString"),
+        by_windows: number(opened, "WindowsInstaller") == 1,
+        kb: number(opened, "EstimatedSize").into(),
+        date: said("InstallDate"),
+        written,
+        about: None,
+        hidden: number(opened, "SystemComponent") == 1 || number(opened, "NoRemove") == 1 || !said("ParentKeyName").is_empty() || kind.contains("update") || kind.contains("hotfix"),
+    };
+    unsafe { RegCloseKey(opened) };
+    (!raw.name.trim().is_empty()).then(|| raw.settled())
+}
+
+/// All of Windows' list, also what isn't shown to anyone.
+fn installed() -> Vec<(apps::Place, String, Raw)> {
+    let mut all = vec![];
+    for place in [apps::Place::Mine, apps::Place::Everyone, apps::Place::Old] {
+        let (hive, list) = list_of(place);
+        let mut opened = null_mut();
+        if unsafe { RegOpenKeyExW(hive, wide(list).as_ptr(), 0, KEY_READ | KEY_WOW64_64KEY, &mut opened) } != 0 { continue }
+        for at in 0.. {
+            let (mut name, mut long, mut when) = ([0u16; 256], 256, FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 });
+            if unsafe { RegEnumKeyExW(opened, at, name.as_mut_ptr(), &mut long, null(), null_mut(), null_mut(), &mut when) } != 0 { break }
+            let key = text(&name);
+            let written = ((u64::from(when.dwHighDateTime) << 32 | u64::from(when.dwLowDateTime)) / 10_000_000).saturating_sub(EPOCH);
+            if let Some(raw) = line_of(place, &key, written) { all.push((place, key, raw)) }
+        }
+        unsafe { RegCloseKey(opened) };
+    }
+    all
+}
+
+/// The lines of all others. One that's there twice, for both kinds of programs, is no other.
+fn others(app: &App) -> Vec<Raw> {
+    installed().into_iter().filter(|(place, key, _)| (*place, key) != (app.place, &app.key)).map(|(.., raw)| raw).collect()
+}
+
+fn places() -> apps::Places {
+    let below = |name: &str, path: &str| folder(name).map(|at| at.join(path));
+    let start = "Microsoft\\Windows\\Start Menu\\Programs";
+    let home = folder("USERPROFILE");
+    let personal = [("Personal", "Documents"), ("Desktop", "Desktop"), ("My Pictures", "Pictures"), ("My Video", "Videos"), ("My Music", "Music"), ("{374DE290-123F-4565-9164-39C4925E467B}", "Downloads"), ("{4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}", "Saved Games")];
+    let cloud = ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"].into_iter().filter_map(folder);
+    let mut programs: Vec<PathBuf> = [folder("ProgramW6432"), folder("ProgramFiles"), folder("ProgramFiles(x86)"), below("LOCALAPPDATA", "Programs")].into_iter().flatten().collect();
+    programs.dedup();
+    apps::Places {
+        programs,
+        own: [folder("APPDATA"), folder("LOCALAPPDATA"), below("USERPROFILE", "AppData\\LocalLow")].into_iter().flatten().collect(),
+        all: folder("ProgramData"),
+        shortcuts: [below("APPDATA", start), below("ProgramData", start), own_folder("Desktop", "Desktop"), below("PUBLIC", "Desktop")].into_iter().flatten().collect(),
+        never: folder("SystemRoot").into_iter().chain(personal.into_iter().filter_map(|(name, usual)| own_folder(name, usual))).chain(folder("PUBLIC")).chain(cloud).collect(),
+        profile: home,
+    }
+}
+
+/// Every app that can be uninstalled, with its logo.
+fn apps_here() -> Vec<App> {
+    let _com = Com::new();
+    let shortcuts = shortcuts();
+    let (places, installed) = (places(), installed());
+    // Each one is compared with all the others, so it steps aside for a moment.
+    let mut others: Vec<Raw> = installed.iter().map(|(.., raw)| raw.clone()).collect();
+    let mut all: Vec<App> = installed.iter().filter_map(|(place, key, raw)| apps::app(*place, key, raw)).collect();
+    // The same app may be written down twice.
+    let mut seen = std::collections::HashSet::new();
+    all.retain(|app| seen.insert((app.raw.name.to_lowercase(), app.raw.command.to_lowercase())));
+    apps::tidy_names(&mut all);
+    apps::share_sizes(&mut all);
+    for app in &mut all {
+        if let Some(at) = installed.iter().position(|(place, key, _)| (*place, key) == (app.place, &app.key)) {
+            let own = others.swap_remove(at);
+            app.home = apps::home(&app.raw, &others, &places).filter(|home| home.is_dir());
+            others.push(own);
+            let last = others.len() - 1;
+            others.swap(at, last);
+        }
+        let icon = apps::icon_file(&app.raw.icon);
+        let look = |path: &Path| path.is_file().then(|| big_picture(wide(&path.to_string_lossy()).as_ptr(), 0)).flatten();
+        // What Windows' own installer keeps as a picture may have no ending, and then it's shown as a blank page.
+        let is_picture = icon.extension().is_some_and(|ending| ["exe", "ico", "dll"].iter().any(|one| ending.eq_ignore_ascii_case(one)));
+        let beside = || shortcuts.iter().find(|thing| thing.name.eq_ignore_ascii_case(&app.name) || thing.name.eq_ignore_ascii_case(&app.raw.name)).and_then(|thing| thing.target.path().and_then(look));
+        app.picture = (is_picture.then(|| look(&icon)).flatten()).or_else(beside).map(Arc::new);
+    }
+    all
+}
+
+/// Every program that's running now, and which one started it.
+fn started_by_whom() -> Vec<(u32, u32)> {
+    let mut all = vec![];
+    unsafe {
+        let list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if list == INVALID_HANDLE_VALUE { return all }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(list, &mut entry) != 0;
+        while more {
+            all.push((entry.th32ProcessID, entry.th32ParentProcessID));
+            more = Process32NextW(list, &mut entry) != 0;
+        }
+        CloseHandle(list);
+    }
+    all
+}
+
+/// Starts the app's own uninstaller. Gives back its number, or 0 if Windows doesn't say.
+fn start_uninstaller(app: &App) -> Result<u32, String> {
+    let system = folder("SystemRoot").map(|at| at.join("System32")).ok_or("Windows couldn’t open that")?;
+    let (program, told) = match apps::by_windows(app) {
+        Some(told) => (system.join("msiexec.exe"), told),
+        None => {
+            let (program, told) = apps::split(&app.raw.command, Path::is_file).ok_or("It doesn’t say how")?;
+            let bare = PathBuf::from(&program);
+            // A name alone could be anything beside this program. These two are part of Windows.
+            let known = ["rundll32", "rundll32.exe", "msiexec", "msiexec.exe"].iter().any(|one| program.eq_ignore_ascii_case(one));
+            (if known { system.join(&program).with_extension("exe") } else { bare }, told)
+        }
+    };
+    if !program.is_absolute() { return Err("It doesn’t say how".into()) }
+    if !program.is_file() && !program.with_extension("exe").is_file() { return Err("Its uninstaller is missing".into()) }
+    let (verb, file, told) = (wide("open"), wide(&program.to_string_lossy()), wide(&told));
+    let beside = wide(&program.parent().unwrap_or(&system).to_string_lossy());
+    let mut order: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    order.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+    order.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    (order.lpVerb, order.lpFile, order.lpParameters, order.lpDirectory) = (verb.as_ptr(), file.as_ptr(), told.as_ptr(), beside.as_ptr());
+    order.nShow = SW_SHOWNORMAL;
+    if unsafe { ShellExecuteExW(&mut order) } == 0 {
+        // Someone said no to Windows.
+        let cancelled = std::io::Error::last_os_error().raw_os_error() == Some(1223);
+        return Err(if cancelled { "Nothing was uninstalled" } else { "Its uninstaller didn’t open" }.into());
+    }
+    if order.hProcess.is_null() { return Ok(0) }
+    let number = unsafe { GetProcessId(order.hProcess) };
+    // The handle keeps the number from being given to another program, and there's little time to see what this one starts.
+    std::thread::spawn({
+        let handle = order.hProcess as usize;
+        move || {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            unsafe { CloseHandle(handle as _) };
+        }
+    });
+    Ok(number)
+}
+
+/// Waits until the uninstaller is done. Many start a copy of themselves and end right away, so whatever they start counts too. True if the
+/// app isn't in Windows' list any more.
+fn wait_for_uninstaller(app: &App, first: u32, home: Option<&Path>) -> bool {
+    use std::time::{Duration, Instant};
+    let is_listed = || line_of(app.place, &app.key, 0).is_some();
+    let mut known: std::collections::HashSet<u32> = [first].into_iter().filter(|number| *number != 0).collect();
+    let (mut gone, mut quiet): (Option<Instant>, Option<Instant>) = (None, None);
+    loop {
+        let running = started_by_whom();
+        loop {
+            let before = known.len();
+            known.extend(running.iter().filter(|(_, by)| known.contains(by)).map(|(number, _)| *number).collect::<Vec<_>>());
+            if known.len() == before { break }
+        }
+        let busy = running.iter().any(|(number, _)| known.contains(number));
+        quiet = if busy { None } else { quiet.or_else(|| Some(Instant::now())) };
+        if !is_listed() {
+            // Some still remove files then, and some open a page in the browser, which stays.
+            let since = gone.get_or_insert_with(Instant::now).elapsed();
+            let is_empty = home.is_none_or(|home| !home.exists());
+            if !busy && since > Duration::from_millis(600) || is_empty && since > Duration::from_secs(5) || since > Duration::from_secs(60) { return true }
+        } else {
+            gone = None;
+            if quiet.is_some_and(|at| at.elapsed() > Duration::from_secs(3)) { return false }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Moves a folder that was agreed to. What belongs to everyone needs more than this program may do, and then Windows itself asks.
+fn leftover_to_bin(path: &Path, places: &apps::Places) -> Result<(), String> {
+    if !may_go(path) { return Err("That can’t be removed".into()) }
+    let _com = Com::new();
+    let everyones = places.all.iter().chain(&places.programs).chain(&places.shortcuts).any(|root| apps::is_in(path, root)) && !folder("USERPROFILE").is_some_and(|own| apps::is_in(path, &own));
+    let end = move_with(&[path], if everyones { 0 } else { FOF_NOERRORUI | FOF_SILENT });
+    if std::fs::symlink_metadata(path).is_err_and(|why| why.kind() == std::io::ErrorKind::NotFound) { Ok(()) } else { Err(end.err().unwrap_or_else(|| "Some of it is still in use".into())) }
+}
+
 impl Machine for Real {
+    fn apps(&self) -> Vec<App> { apps_here() }
+
+    fn remove_app(&self, app: &App) -> Ended {
+        let places = places();
+        if line_of(app.place, &app.key, 0).is_none() { return Ended::Failed("That’s not there any more".into()) }
+        let trace = Trace::of(app, &others(app), &places);
+        let first = match start_uninstaller(app) { Ok(first) => first, Err(why) => return Ended::Failed(why) };
+        if !wait_for_uninstaller(app, first, trace.home.as_deref()) { return Ended::Still(Box::new(trace)) }
+        let left = trace.left(&others(app), &places);
+        Ended::Gone(Box::new(trace), left)
+    }
+
+    fn left_of(&self, trace: &Trace) -> Vec<Left> { trace.left(&others(&trace.app), &places()) }
+
+    fn clear_left(&self, trace: &Trace, agreed: &[Left]) -> Vec<(Kind, u64, Result<(), String>)> {
+        let places = places();
+        // It may be back, and then all of this is in use again.
+        if line_of(trace.app.place, &trace.app.key, 0).is_some() { return agreed.iter().map(|left| (left.kind, left.size, Err(format!("{} is back", trace.app.name)))).collect() }
+        let now = trace.left(&others(&trace.app), &places);
+        agreed.iter().map(|left| {
+            let still: Vec<&PathBuf> = now.iter().filter(|other| other.kind == left.kind).flat_map(|other| &other.places).filter(|path| left.places.contains(path)).collect();
+            let end = still.into_iter().map(|path| leftover_to_bin(path, &places)).fold(Ok(()), |sum: Result<(), String>, end| sum.and(end));
+            (left.kind, left.size, end)
+        }).collect()
+    }
+
     /// The drives inside the PC, and sticks and cards if they're wanted. Not the network.
     fn drives(&self, usb: bool) -> Vec<Space> {
         // A card reader without a card is no reason for Windows to put up a message.
@@ -964,5 +1209,25 @@ mod tests {
     #[test]
     fn drives_are_known_from_their_letter() {
         for (path, letter) in [(r"d:\x", Some('D')), (r"\\?\D:\x", Some('D')), (r"\\server\share", None), ("", None)] { assert_eq!(letter_of(Path::new(path)), letter) }
+    }
+}
+
+#[cfg(test)]
+mod tests_of_folders {
+    use super::*;
+
+    /// Under Wine or on a machine for tests only: it moves someone's Music for a moment.
+    #[test]
+    #[ignore = "changes where a folder is for a moment"]
+    fn a_folder_that_was_moved_is_found() {
+        let moved = std::env::temp_dir().join("tidy moved music");
+        std::fs::create_dir_all(&moved).unwrap();
+        let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders");
+        let words = wide("%TEMP%\\tidy moved music");
+        assert_eq!(unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), wide("TidyTest").as_ptr(), REG_EXPAND_SZ, words.as_ptr().cast(), words.len() as u32 * 2) }, 0);
+        let found = own_folder("TidyTest", "Nowhere");
+        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), wide("TidyTest").as_ptr()) };
+        std::fs::remove_dir(&moved).unwrap();
+        assert_eq!(found.map(|path| path.to_string_lossy().to_lowercase()), Some(moved.to_string_lossy().to_lowercase()));
     }
 }

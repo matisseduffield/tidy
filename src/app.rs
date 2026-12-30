@@ -24,6 +24,7 @@ use tidy::{
     steam::{self, Game},
 };
 
+mod apps_page;
 mod backup_page;
 mod closer_page;
 mod find_page;
@@ -87,6 +88,10 @@ enum News {
     /// What was moved to the Recycle Bin, how big each was, and what came of it.
     Gone(char, Vec<(PathBuf, u64, Result<(), String>)>),
     Listed(PathBuf, Vec<tidy::listing::Entry>),
+    Apps(Vec<tidy::apps::App>),
+    /// What came of uninstalling one.
+    Ended(tidy::apps::App, tidy::apps::Ended),
+    ClearedLeft(Vec<(tidy::apps::Kind, u64, Result<(), String>)>),
     Remembered,
 }
 
@@ -129,6 +134,10 @@ struct Toast {
     since: Instant,
 }
 
+impl Toast {
+    fn long(&self) -> f32 { if self.bad { 5.0 } else { 2.2 } }
+}
+
 pub struct App {
     ctx: egui::Context,
     window: Window,
@@ -164,6 +173,7 @@ pub struct App {
     finder: find_page::Finder,
     keeping: backup_page::Keeping,
     closer: closer_page::Closer,
+    installed: apps_page::Installed,
     /// How many things are being done on the side.
     busy: Arc<std::sync::atomic::AtomicUsize>,
 
@@ -292,6 +302,7 @@ impl App {
             finder: Default::default(),
             keeping: backup_page::Keeping { kept, ..Default::default() },
             closer: Default::default(),
+            installed: Default::default(),
             busy: Default::default(),
             page: Page::Main,
             drawn: Page::Main,
@@ -462,7 +473,16 @@ impl App {
         }
         self.looks.insert(letter, *look);
         self.add_up(letter);
+        self.size_apps();
         self.machine.rest();
+    }
+
+    /// What went may have been on any of them.
+    fn look_everywhere_later(&mut self) {
+        self.looked.clear();
+        self.stop_readying();
+        self.newer.clear();
+        self.get_ready();
     }
 
     /// Something in it went, so what's being found out about it now may be from before that.
@@ -541,11 +561,7 @@ impl App {
                         Err(why) => self.say_bad(why),
                     }
                     self.refresh(true);
-                    // What was cleared may have been on any of them.
-                    self.looked.clear();
-                    self.stop_readying();
-                    self.newer.clear();
-                    self.get_ready();
+                    self.look_everywhere_later();
                 }
                 News::Removed(path, taken, Ok(())) => {
                     // The drive may have been gone through again since, and then that place is another folder's.
@@ -598,6 +614,9 @@ impl App {
                 News::Twins(letter, found, progress) => self.found_twins(letter, found, &progress),
                 News::Gone(letter, ends) => self.went(letter, ends),
                 News::Listed(path, list) => self.listed(path, list),
+                News::Apps(apps) => self.seen_apps(apps),
+                News::Ended(app, end) => self.app_ended(app, end),
+                News::ClearedLeft(ends) => self.cleared_left(ends),
                 News::Remembered => {}
                 News::Checked(found) => {
                     for (title, words) in self.judge(found) {
@@ -884,9 +903,16 @@ impl App {
     }
 
     /// At the bottom of the popup, and beside the title of the big window: the tiles there reach down to its edge.
+    /// How much a message is there right now, for what makes room for it.
+    fn toasting(&self) -> f32 {
+        let Some(toast) = &self.toast else { return 0.0 };
+        let gone = toast.since.elapsed().as_secs_f32();
+        (gone / 0.12).min((toast.long() - gone) / 0.2).clamp(0.0, 1.0)
+    }
+
     fn draw_toast(&mut self, ui: &egui::Ui, area: Rect, up: bool) {
         let Some(toast) = &self.toast else { return };
-        let long = if toast.bad { 5.0 } else { 2.2 };
+        let long = toast.long();
         let gone = toast.since.elapsed().as_secs_f32();
         if gone > long {
             self.toast = None;
@@ -935,6 +961,7 @@ impl App {
         self.closer.stop();
         self.closer.leave();
         self.closer.typed.clear();
+        self.installed.put_away();
         if !self.prefs.keep_maps {
             self.looks.clear();
             self.newer.clear();
@@ -951,6 +978,7 @@ impl App {
         self.panel = Some(panel);
         (self.page, self.open, self.toast) = (Page::Main, true, None);
         self.window.spread();
+        if section == window::Section::Apps || !self.installed.known { self.see_apps() }
         self.size = Vec2::ZERO;
         self.ctx.request_repaint();
     }

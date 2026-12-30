@@ -15,6 +15,7 @@ const STRIP: f32 = 62.0;
 pub enum Section {
     Drives,
     Clean,
+    Apps,
     Startup,
     Backup,
     Settings,
@@ -77,6 +78,7 @@ impl Panel {
 /// Taking something away has to be held.
 pub(super) const REMOVE: &str = "Hold to remove";
 pub(super) const CLEAR: &str = "Hold to clear";
+pub(super) const UNINSTALL: &str = "Hold to uninstall";
 
 /// What holding Remove does.
 #[derive(Hash)]
@@ -129,12 +131,19 @@ pub(super) fn title(ui: &egui::Ui, room: Rect, words: &str) {
 
 /// The coloured card on top of a page, with a drawing, two lines, and room for buttons at its right.
 pub(super) fn hero(ui: &egui::Ui, room: Rect, icon: Icon, colour: Color32, words: &str, below: &str) -> Rect {
+    hero_with(ui, room, colour, words, below, |painter, tile| {
+        painter.rect_filled(tile, round(14.0), Color32::from_black_alpha(95));
+        draw(painter, tile.center(), icon, 27.0, 1.5, colour.lerp_to_gamma(Color32::WHITE, 0.55));
+    })
+}
+
+/// The same with something else than a drawing.
+pub(super) fn hero_with(ui: &egui::Ui, room: Rect, colour: Color32, words: &str, below: &str, face: impl FnOnce(&Painter, Rect)) -> Rect {
     let rect = Rect::from_min_size(pos2(room.left(), TOP), vec2(room.width(), 84.0));
     let painter = ui.painter();
     coloured(painter, rect, 14.0, colour);
     let tile = Rect::from_min_size(rect.min + vec2(17.0, 17.0), Vec2::splat(50.0));
-    painter.rect_filled(tile, round(14.0), Color32::from_black_alpha(95));
-    draw(painter, tile.center(), icon, 27.0, 1.5, colour.lerp_to_gamma(Color32::WHITE, 0.55));
+    face(painter, tile);
     let left = pos2(tile.right() + 15.0, rect.center().y);
     write(painter, left - vec2(0.0, 10.5), words, bold(17.0), 330.0, TEXT);
     write(painter, left + vec2(0.0, 11.5), below, medium(13.0), 330.0, white(176));
@@ -174,6 +183,7 @@ impl App {
         match section {
             Section::Drives => self.drives_page(&page, inner),
             Section::Clean => self.clean_page(&page, inner),
+            Section::Apps => self.apps_page(&page, inner),
             Section::Startup => self.startup_page(&page, inner),
             Section::Backup => self.backup_page(&page, inner),
             Section::Settings => self.settings_page(&page, inner),
@@ -195,6 +205,9 @@ impl App {
         }
         if panel.section == Section::Backup {
             return self.leave_view();
+        }
+        if panel.section == Section::Apps {
+            return self.leave_app();
         }
         if panel.section == Section::Drives && !panel.close.is_whole() {
             if panel.close == View::Biggest && !self.closer.typed.is_empty() {
@@ -233,8 +246,9 @@ impl App {
         let rows = [
             (Section::Drives, 61.0, Icon::Drive, VIOLET, "Drives", String::new()),
             (Section::Clean, 97.0, Icon::Sparkles, LEAF, "Clean up", if size > 0 { kinds::size(size) } else { String::new() }),
-            (Section::Startup, 133.0, Icon::Rocket, ORANGE, "Startup", if on > 0 { on.to_string() } else { String::new() }),
-            (Section::Backup, 169.0, Icon::Shield, TEAL, "Backup", if self.keeping.kept.items.is_empty() { String::new() } else { self.keeping.kept.items.len().to_string() }),
+            (Section::Apps, 133.0, Icon::Apps, PINK, "Apps", self.installed.many()),
+            (Section::Startup, 169.0, Icon::Rocket, ORANGE, "Startup", if on > 0 { on.to_string() } else { String::new() }),
+            (Section::Backup, 205.0, Icon::Shield, TEAL, "Backup", if self.keeping.kept.items.is_empty() { String::new() } else { self.keeping.kept.items.len().to_string() }),
             (Section::Settings, 464.0, Icon::Sliders, BLUE, "Settings", String::new()),
             (Section::About, 500.0, Icon::Info, GREY, "About", String::new()),
         ];
@@ -256,6 +270,7 @@ impl App {
                 panel.section = section;
                 panel.start_over(&ctx);
                 panel.close = self.prefs.drives_on.view();
+                if section == Section::Apps { self.see_apps() }
                 self.sound(Sound::Page);
             }
         }

@@ -18,6 +18,16 @@ What fills the drives, what can go, and what slows startup. Windows, Rust, efram
 
 Copies can also follow the place chosen in Kit, the app for all of these. Tidy only reads that from Kit's `settings.json`, and offers it beside the drives. If it changes there, copies move along; a drive picked in Tidy itself stays. Kit's place may be in the cloud, where a file can't have two names. There `src/apart.rs` does it: `<place>\Tidy Backup\<PC>\<name>\Newest` is the last copy as a whole, `Older\<date and time>` has what changed or went after that copy, and `Lists` says what was in each. An older copy is put together from those, so nothing in there should be moved by hand.
 
+## Apps
+
+- The list is the one Windows keeps for its own Installed apps page, without Steam games (Steam removes those, from the drive map) and without Microsoft Store apps (Windows removes those cleanly itself; the button on the page opens its list). Runtimes and drivers only show with a switch in Advanced options. So do parts that an app writes down as apps of their own, such as Photos of OneDrive: they claim the size of the whole.
+- A size comes from the drive map if the app's folder is known. While that drive is still being gone through no size is shown, since Windows' own number is often wrong.
+- Hold to uninstall starts the app's own uninstaller and waits for it, also when it goes on under another name. If the app is still on the list afterwards, nothing is offered.
+- Leftovers are only offered when they surely were that app's: its own folder, its updater, shortcuts that led into it, and folders in AppData with its exact name. Folders that another installed app uses, its maker's shared folder, Windows' own folders and links are never offered. Better too little than something another app needs.
+- Settings and data are never ticked by themselves. Everything that's picked goes to the Recycle Bin, after one more look at whether the app is really gone.
+- `src/apps.rs` decides what belongs to whom and touches nothing; `src/win.rs` reads the list, starts the uninstaller and moves to the bin.
+- `cargo test --test apps -- --ignored` installs and removes a small made-up app. Only on a machine for tests.
+
 ## Trying it safely
 - `TIDY_MADE_UP=1` starts it on a PC that isn't there.
 - `TIDY_ONLY_LOOKING=1` starts it on the real one, but nothing can be deleted, moved or switched.
