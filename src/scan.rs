@@ -1,6 +1,6 @@
 //! Adds up what's on a drive. Only names and sizes are looked at, no file is opened.
 
-use crate::{backup, kinds::{self, Kind}, listing};
+use crate::{backup, kinds::{self, Kind, Place}, listing};
 use std::{
     collections::{HashMap, HashSet},
     fs, io,
@@ -102,29 +102,6 @@ impl Drive {
         }
     }
 
-    /// Forgets folders that are too small to matter. There can be hundreds of thousands, and their sizes are in their parents.
-    fn slim(&mut self) {
-        const SMALL: u64 = 8 << 20;
-        // What has a listed file in it stays, with everything it's in, and so does the folder with copies: what it's in may not go.
-        let mut wanted: Vec<bool> = self.folders.iter().map(|folder| !folder.files.is_empty() || folder.total() >= SMALL || is_copies(&folder.name)).collect();
-        for at in (1..wanted.len()).rev() { if wanted[at] { wanted[self.folders[at].parent] = true } }
-        let old = std::mem::take(&mut self.folders);
-        let mut new_place = vec![usize::MAX; old.len()];
-        for (at, mut folder) in old.into_iter().enumerate() {
-            if at != 0 && !wanted[at] { continue }
-            new_place[at] = self.folders.len();
-            folder.inside.clear();
-            if at != 0 {
-                // Its parent was kept too.
-                folder.parent = new_place[folder.parent];
-                let new = self.folders.len();
-                self.folders[folder.parent].inside.push(new);
-            }
-            self.folders.push(folder);
-        }
-        self.folders.shrink_to_fit();
-    }
-
     /// Some of what's used can't be seen, such as restore points, and some is seen twice, as Windows has files with two names. Both are
     /// Windows' own. (What Backup has under two names is only counted once, see `Twice`.)
     pub fn settle(&mut self, used: u64) {
@@ -173,61 +150,105 @@ pub struct Progress {
     pub stop: AtomicBool,
 }
 
-struct Queue { todo: Vec<(usize, PathBuf, Vec<String>)>, busy: usize }
+/// A folder that's still to be looked into.
+struct Job { at: usize, path: PathBuf, place: Place, copies: bool }
+
+/// A folder while the rest is still being looked at. There can be hundreds of thousands, and only a few are kept, so their names are
+/// after each other in one place. By themselves they'd leave holes all over the memory.
+struct Rough { name: (usize, usize), parent: usize, sizes: [u64; 6], many: u64, works: bool }
+
+/// What's found so far, and what's still to do. There's one lock for both, taken once for each folder.
+struct Work { all: Vec<Rough>, names: String, files: Vec<(usize, Vec<Held>)>, todo: Vec<Job>, busy: usize, asleep: usize }
+
+impl Work {
+    fn add(&mut self, name: &str, parent: usize) -> usize {
+        let from = self.names.len();
+        self.names.push_str(name);
+        self.all.push(Rough { name: (from, self.names.len()), parent, sizes: [0; 6], many: 0, works: false });
+        self.all.len() - 1
+    }
+
+    /// The folders that matter. The others are too small, and their sizes are in their parents.
+    fn end(self) -> Vec<Folder> {
+        const SMALL: u64 = 8 << 20;
+        let Self { mut all, names, files, .. } = self;
+        // A folder always comes after the one it's in, so going backwards every folder is whole before it's added to its parent.
+        for at in (1..all.len()).rev() {
+            let Rough { sizes, parent, many, .. } = all[at];
+            all[parent].many += many;
+            for (sum, more) in all[parent].sizes.iter_mut().zip(sizes) { *sum += more }
+        }
+        let name = |folder: &Rough| &names[folder.name.0..folder.name.1];
+        // What has a listed file in it stays, with everything it's in, and so does the folder with copies: what it's in may not go.
+        let mut wanted: Vec<bool> = all.iter().map(|folder| folder.sizes.iter().sum::<u64>() >= SMALL || is_copies(name(folder))).collect();
+        for (at, _) in &files { wanted[*at] = true }
+        wanted[0] = true;
+        for at in (1..all.len()).rev() { if wanted[at] { wanted[all[at].parent] = true } }
+        let mut kept: Vec<Folder> = Vec::with_capacity(wanted.iter().filter(|wanted| **wanted).count());
+        let mut new_place = vec![usize::MAX; all.len()];
+        for (at, folder) in all.iter().enumerate().filter(|(at, _)| wanted[*at]) {
+            let new = kept.len();
+            new_place[at] = new;
+            // Its parent was kept too.
+            let parent = if at == 0 { 0 } else { new_place[folder.parent] };
+            kept.push(Folder { name: name(folder).to_owned(), parent, sizes: folder.sizes, many: folder.many, works: folder.works, ..Default::default() });
+            if at != 0 { kept[parent].inside.push(new) }
+        }
+        for (at, files) in files { kept[new_place[at]].files = files }
+        kept
+    }
+}
 
 /// None if it was stopped, or if the drive isn't there, also when it went on the way.
 pub fn drive(root: &Path, helpers: usize, progress: &Progress) -> Option<Drive> {
-    let all = Mutex::new(vec![Folder::default()]);
-    let queue = Mutex::new(Queue { todo: vec![(0, root.to_owned(), vec![])], busy: 0 });
+    let work = Mutex::new(Work { all: vec![], names: String::new(), files: vec![], todo: vec![Job { at: 0, path: root.to_owned(), place: Place::default(), copies: false }], busy: 0, asleep: 0 });
+    work.lock().unwrap().add("", 0);
     let (more, shut, twice, endings) = (Condvar::new(), AtomicU64::new(0), Twice::default(), Mutex::new(HashMap::<String, Sum>::new()));
     std::thread::scope(|scope| {
         for _ in 0..helpers.max(1) {
             scope.spawn(|| {
-              let mut seen = HashMap::new();
-              loop {
-                let mut waiting = queue.lock().unwrap();
-                let job = loop {
+                let mut seen = HashMap::new();
+                let mut now = work.lock().unwrap();
+                loop {
                     if progress.stop.load(Relaxed) { more.notify_all(); return }
-                    if let Some(job) = waiting.todo.pop() { waiting.busy += 1; break Some(job) }
-                    if waiting.busy == 0 { more.notify_all(); break None }
-                    waiting = more.wait(waiting).unwrap();
-                };
-                drop(waiting);
-                let Some((at, path, parts)) = job else { break };
-                let found = look(&path, &parts, &twice, &mut seen);
-                if found.is_err() { shut.fetch_add(1, Relaxed); }
-                let Found { own, files, many, names, works } = found.unwrap_or_default();
-                progress.bytes.fetch_add(own.iter().sum(), Relaxed);
-                let mut jobs = vec![];
-                {
-                    let mut all = all.lock().unwrap();
-                    all[at].sizes = own;
-                    (all[at].files, all[at].many, all[at].works) = (files, many, works);
-                    for name in names {
-                        let new = all.len();
-                        all.push(Folder { name: name.clone(), parent: at, ..Default::default() });
-                        all[at].inside.push(new);
-                        let mut below = parts.clone();
-                        below.push(name.clone());
-                        jobs.push((new, path.join(name), below));
+                    let Some(job) = now.todo.pop() else {
+                        if now.busy == 0 { more.notify_all(); break }
+                        now.asleep += 1;
+                        now = more.wait(now).unwrap();
+                        now.asleep -= 1;
+                        continue;
+                    };
+                    now.busy += 1;
+                    drop(now);
+                    let found = look(&job, &twice, &mut seen);
+                    if found.is_err() { shut.fetch_add(1, Relaxed); }
+                    let Found { own, files, many, names, works } = found.unwrap_or_default();
+                    progress.bytes.fetch_add(own.iter().sum(), Relaxed);
+                    let below: Vec<(String, Job)> = names.into_iter().map(|name| {
+                        let next = Job { at: 0, path: job.path.join(&name), place: job.place.below(&name), copies: job.copies || job.at == 0 && is_copies(&name) };
+                        (name, next)
+                    }).collect();
+                    let new = below.len();
+                    now = work.lock().unwrap();
+                    let folder = &mut now.all[job.at];
+                    (folder.sizes, folder.many, folder.works) = (own, many, works);
+                    if !files.is_empty() { now.files.push((job.at, files)) }
+                    for (name, next) in below {
+                        let at = now.add(&name, job.at);
+                        now.todo.push(Job { at, ..next });
                     }
+                    now.busy -= 1;
+                    // One of them is for this one itself. The last to be done wakes everyone, as there's nothing to wait for any more.
+                    for _ in 0..now.asleep.min(new.saturating_sub(1)) { more.notify_one() }
                 }
-                let mut waiting = queue.lock().unwrap();
-                waiting.todo.extend(jobs);
-                waiting.busy -= 1;
-                drop(waiting);
-                more.notify_all();
-              }
-              let mut endings = endings.lock().unwrap();
-              for (ending, sum) in seen { endings.entry(ending).or_default().add(sum) }
+                drop(now);
+                let mut endings = endings.lock().unwrap();
+                for (ending, sum) in seen { endings.entry(ending).or_default().add(sum) }
             });
         }
     });
     if progress.stop.load(Relaxed) || fs::read_dir(root).is_err() { return None }
-    let mut drive = Drive { root: root.to_owned(), folders: all.into_inner().unwrap(), shut: shut.into_inner(), endings: endings.into_inner().unwrap() };
-    drive.add_up();
-    drive.slim();
-    Some(drive)
+    Some(Drive { root: root.to_owned(), folders: work.into_inner().unwrap().end(), shut: shut.into_inner(), endings: endings.into_inner().unwrap() })
 }
 
 #[derive(Default)]
@@ -260,21 +281,28 @@ pub(crate) fn shared(path: &Path) -> Option<(u64, u64)> {
     fs::symlink_metadata(path).ok().filter(|about| about.nlink() > 1).map(|about| (about.dev(), about.ino()))
 }
 
-fn look(path: &Path, parts: &[String], twice: &Twice, endings: &mut HashMap<String, Sum>) -> io::Result<Found> {
-    let place = kinds::of_folder(parts);
-    let copies = parts.first().is_some_and(|first| is_copies(first));
+fn look(job: &Job, twice: &Twice, endings: &mut HashMap<String, Sum>) -> io::Result<Found> {
+    let place = job.place.kind();
     let mut found = Found::default();
-    listing::each(path, |entry| {
-        found.works |= kinds::is_sign_of_work(&entry.name, entry.folder);
-        if entry.folder { return found.names.push(entry.name) }
-        if copies && twice.is_known(&path.join(&entry.name)) { return }
-        let kind: Kind = place.unwrap_or_else(|| kinds::of_file(&entry.name));
-        found.own[kind as usize] += entry.room;
-        found.many += 1;
-        endings.entry(kinds::ending(&entry.name)).or_default().add(Sum { many: 1, size: entry.room });
-        if entry.room >= LISTED { found.files.push(Held { name: entry.name, size: entry.room, long: entry.size, changed: entry.changed }) }
+    listing::seen(&job.path, |entry| {
+        if entry.online { return }
+        if entry.folder {
+            found.works |= kinds::is_sign_of_work(entry.name, true);
+            return found.names.push(entry.name.to_owned());
+        }
+        kinds::of_name(entry.name, |kind, works, ending| {
+            found.works |= works;
+            if job.copies && twice.is_known(&job.path.join(entry.name)) { return }
+            found.own[place.unwrap_or(kind) as usize] += entry.room;
+            found.many += 1;
+            let sum = Sum { many: 1, size: entry.room };
+            // There are few endings and many files with each.
+            match endings.get_mut(ending) { Some(known) => known.add(sum), None => { endings.insert(ending.to_owned(), sum); } }
+            if entry.room >= LISTED { found.files.push(Held { name: entry.name.to_owned(), size: entry.room, long: entry.size, changed: entry.changed }) }
+        });
     })?;
     found.files.sort_by_key(|file| std::cmp::Reverse(file.size));
+    found.files.shrink_to_fit();
     Ok(found)
 }
 

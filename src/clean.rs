@@ -156,13 +156,20 @@ pub fn downloads(folder: &Path, now: SystemTime, rules: Rules) -> (Pile, Pile) {
         // One that's only online takes no room here, and would go from everywhere.
         if !about.is_file() || elsewhere(&about) || path.extension().is_some_and(|e| e == "ini") { continue }
         let packed = path.extension().is_some_and(|e| ["zip", "rar", "7z"].iter().any(|z| e.eq_ignore_ascii_case(z)));
-        if packed && path.with_extension("").is_dir() {
+        if packed && is_opened(&path.with_extension(""), &about) {
             zips.files.push((path, about.len()));
         } else if age(&about, now).is_some_and(|age| age >= rules.forgotten) {
             old.files.push((path, about.len()));
         }
     }
     (old, zips)
+}
+
+/// Whether that folder is what was in a zip. An empty one is from when it couldn't be opened, and one that nothing came to since the zip got
+/// here was there before.
+fn is_opened(folder: &Path, zip: &fs::Metadata) -> bool {
+    let newest = |about: &fs::Metadata| [about.modified().ok(), about.created().ok()].into_iter().flatten().max();
+    fs::read_dir(folder).is_ok_and(|mut all| all.next().is_some()) && fs::metadata(folder).is_ok_and(|about| newest(&about) >= newest(zip))
 }
 
 /// Everything in a folder, for one that goes as a whole.

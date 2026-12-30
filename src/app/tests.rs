@@ -12,14 +12,14 @@ pub struct Screen {
     pub ctx: egui::Context,
     pub app: App,
     pub pc: Arc<MadeUp>,
-    tell: mpsc::Sender<Event>,
+    pub tell: mpsc::Sender<Event>,
     time: f64,
     pub texts: Vec<(String, Rect)>,
     pub paper: Paper,
-    delay: Duration,
+    pub delay: Duration,
     /// Whether the window was told to go along with the mouse.
     moved: bool,
-    folder: PathBuf,
+    pub folder: PathBuf,
 }
 
 impl Screen {
@@ -47,11 +47,14 @@ impl Screen {
 
     /// Until what's done on the side is done, and nothing moves.
     pub fn settle(&mut self) {
-        for _ in 0..400 {
+        // By the clock, as some machines are slow and busy.
+        let since = Instant::now();
+        loop {
             self.wait(0.1);
             if self.app.asked == 0 && self.app.looking.is_none() && self.app.readying.is_none() && !self.app.clearing && self.app.busy.load(Ordering::Relaxed) == 0 {
                 break;
             }
+            assert!(since.elapsed() < Duration::from_secs(120), "it never comes to rest");
             std::thread::sleep(Duration::from_millis(5));
         }
         self.wait(0.7);
@@ -116,6 +119,20 @@ impl Screen {
 
     pub fn press(&mut self, words: &str) {
         self.click(self.place(words));
+    }
+
+    /// Presses what takes until `end`, and nobody waits for it meanwhile.
+    pub fn begin(&mut self, words: &str) {
+        let at = self.place(words);
+        self.point(at);
+        for pressed in [true, false] { self.button(at, pressed) }
+        self.wait(0.1);
+        self.app.busy.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    pub fn end(&mut self) {
+        self.app.busy.fetch_add(1, Ordering::Relaxed);
+        self.settle();
     }
 
     pub fn button(&mut self, at: Pos2, pressed: bool) {
@@ -455,6 +472,26 @@ fn the_arrows_go_through_what_was_found() {
 }
 
 #[test]
+fn what_is_typed_before_find_is_drawn_counts() {
+    let mut screen = popup();
+    screen.keys();
+    screen.app.close();
+    screen.wait(0.5);
+    screen.tell.send(Event::Keys).unwrap();
+    // The window has the keyboard before the page has been drawn even once.
+    screen.frame(vec![E::Text("cal".into())]);
+    assert_eq!(screen.app.finder.typed, "cal");
+}
+
+#[test]
+fn a_right_click_opens_the_menu_also_while_the_window_is_open() {
+    let mut screen = popup();
+    screen.window(Section::Settings);
+    screen.open(true);
+    assert!(screen.app.panel.is_none() && screen.words().iter().any(|word| word.starts_with("Quit")), "{:?}", screen.words());
+}
+
+#[test]
 fn find_is_still_while_nothing_is_typed() {
     let mut screen = popup();
     screen.keys();
@@ -496,6 +533,52 @@ fn stopping_is_asked_about_and_only_forgets() {
     screen.press("Stop");
     assert!(screen.app.keeping.kept.items.len() == 4 && screen.app.keeping.kept.items.iter().all(|item| item.name != "Orbiter"));
     assert!(screen.app.folder.join("backup.json").exists());
+}
+
+#[test]
+fn what_is_taken_off_the_list_is_not_copied_any_more() {
+    let mut screen = window(Section::Backup);
+    screen.app.prefs.often = tidy::prefs::Often::ByHand;
+    let pc = screen.pc.clone();
+    let copied = || std::mem::take(&mut *pc.copied.lock().unwrap());
+    // One that's still to come, while the first one is copied.
+    let first = pc.gate.lock().unwrap();
+    screen.begin("Copy now");
+    screen.press("Orbiter");
+    screen.press("Stop copying");
+    screen.press("Stop");
+    drop(first);
+    screen.end();
+    assert_eq!(copied(), ["Ridgeline", "Bladewake", "Documents", "Pictures"]);
+    // The one that's being copied. The others are copied all the same.
+    let first = pc.gate.lock().unwrap();
+    screen.begin("Copy now");
+    screen.press("Ridgeline");
+    screen.press("Stop copying");
+    screen.press("Stop");
+    assert!(screen.app.keeping.copying.as_ref().unwrap().1.stop.load(Ordering::Relaxed));
+    drop(first);
+    screen.end();
+    assert_eq!(copied(), ["Ridgeline", "Bladewake", "Documents", "Pictures"]);
+    assert!(screen.app.keeping.copying.is_none() && screen.app.keeping.kept.items.iter().all(|item| item.trouble.is_none()));
+}
+
+#[test]
+fn what_is_added_while_something_is_copied_comes_after_it() {
+    let mut screen = window(Section::Backup);
+    screen.app.prefs.often = tidy::prefs::Often::ByHand;
+    let pc = screen.pc.clone();
+    let first = pc.gate.lock().unwrap();
+    screen.begin("Copy now");
+    screen.press("Add");
+    screen.press("Kart Club");
+    let button = screen.texts.iter().filter(|(words, _)| words == "Add").map(|(_, at)| at.center()).max_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+    screen.click(button);
+    assert_eq!(screen.app.keeping.kept.items.len(), 6);
+    drop(first);
+    screen.end();
+    assert_eq!(pc.copied.lock().unwrap().iter().filter(|folder| *folder == "Kart Club").count(), 1);
+    assert!(screen.app.keeping.copying.is_none() && screen.app.keeping.kept.items[5].sure > 0);
 }
 
 #[test]
@@ -1057,6 +1140,44 @@ fn copies_go_on_after_the_clock_was_wrong() {
 }
 
 #[test]
+fn pictures_of_games_are_only_held_while_the_window_is_open() {
+    let mut screen = popup();
+    let held = |screen: &Screen| ['C', 'D'].map(|letter| screen.app.looks[&letter].games.iter().filter(|game| game.texture.is_some()).count());
+    let known = |screen: &Screen| ['C', 'D'].map(|letter| screen.app.looks[&letter].games.iter().filter(|game| game.art.is_some()).count());
+    let before: usize = screen.paper.textures.values().map(|(_, dots)| dots.len() * 4).sum();
+    assert_eq!((held(&screen), known(&screen)), ([0, 0], [4, 7]), "they're ready, but not opened");
+    screen.app.open_window(Section::Settings, None);
+    screen.settle();
+    assert_eq!(held(&screen), [0, 0], "nothing on that page shows them");
+    screen.app.close();
+    screen.window(Section::Drives);
+    assert_eq!(held(&screen), [4, 0]);
+    screen.press("D:");
+    screen.settle();
+    assert_eq!(held(&screen), [4, 7]);
+    screen.key(Key::Escape);
+    screen.settle();
+    assert_eq!((held(&screen), known(&screen)), ([0, 0], [4, 7]));
+    screen.open(false);
+    let left: usize = screen.paper.textures.values().map(|(_, dots)| dots.len() * 4).sum();
+    assert!(left < before + (1 << 19), "{left} and {before}");
+}
+
+#[test]
+fn a_picture_that_was_put_away_looks_the_same() {
+    let face = fitting(MadeUp::default().art(105).unwrap(), 1000);
+    let ctx = egui::Context::default();
+    let packed = parts::Packed::of(&face, None).unwrap();
+    let back = packed.open().unwrap();
+    assert_eq!(back.resolution(), [face.width() as usize, face.height() as usize]);
+    let apart: f64 = back.pixels().iter().zip(face.pixels()).flat_map(|(a, b)| (0..3).map(move |i| f64::from(a.to_array()[i].abs_diff(b.0[i])).powi(2))).sum::<f64>() / (back.pixels().len() * 3) as f64;
+    // Over 40 dB, which is where nobody sees a difference any more.
+    assert!(apart < 6.5, "{apart}");
+    assert!(packed.weight() * 6 < back.pixels().len() * 4, "{}", packed.weight());
+    assert!(parts::Packed::show(&ctx, &[&packed, &packed]).iter().all(Option::is_some));
+}
+
+#[test]
 fn a_cover_fits_a_tile_of_any_width() {
     let screen = popup();
     let face = Face::new(&screen.ctx, &fitting(image::RgbaImage::from_pixel(1920, 620, image::Rgba([90, 20, 200, 255])), 1000), None);
@@ -1280,6 +1401,53 @@ fn every_drive_is_ready_before_anyone_goes_there() {
 }
 
 #[test]
+fn the_popup_does_not_wait_for_the_place_of_the_icon_to_be_saved() {
+    let mut screen = popup();
+    screen.app.close();
+    let path = screen.app.folder.join("settings.json");
+    screen.app.prefs.anchor = Some((7, 9));
+    screen.app.keep_prefs();
+    let before = std::fs::read(&path).unwrap();
+    screen.open(false);
+    assert!(screen.app.elsewhere && std::fs::read(&path).unwrap() == before);
+    screen.app.close();
+    assert!(!screen.app.elsewhere && std::fs::read(&path).unwrap() != before);
+}
+
+#[test]
+fn pictures_that_find_showed_do_not_pile_up() {
+    let mut screen = popup();
+    let many = |screen: &mut Screen, all: u32| for at in 0..all { let face = Face::new(&screen.ctx, &image::RgbaImage::new(620, 200), None); screen.app.logos.insert(format!("game {at}"), Some(face)); };
+    many(&mut screen, 5);
+    screen.app.close();
+    assert!(screen.app.logos.contains_key("game 4"), "a few are kept, so that they're there at once");
+    many(&mut screen, 60);
+    screen.app.close();
+    assert!(screen.app.logos.is_empty());
+}
+
+#[test]
+fn how_big_folders_are_is_remembered_along_with_getting_a_drive_ready() {
+    let mut screen = popup();
+    screen.app.remember_if_due();
+    assert!(screen.app.readying.is_none(), "nobody asked for that");
+    // Today's is there for one of them. The other gets a look, also while something else is going on, and only one.
+    screen.app.prefs.remember_days = 1;
+    let now = screen.app.now();
+    tidy::grew::save(&screen.app.folder, 'C', &[tidy::grew::Day { at: now, used: 1, sizes: Default::default() }]).unwrap();
+    screen.app.busy.fetch_add(1, Ordering::Relaxed);
+    screen.app.remember_if_due();
+    assert_eq!(screen.app.readying.as_ref().map(|(letter, _, fast)| (*letter, *fast)), Some(('D', false)));
+    let one = screen.app.looked.clone();
+    screen.app.remember_if_due();
+    screen.app.get_ready();
+    assert_eq!(screen.app.looked, one);
+    screen.app.busy.fetch_sub(1, Ordering::Relaxed);
+    screen.settle();
+    assert!(seen(&screen, 'D').is_some());
+}
+
+#[test]
 fn they_are_not_kept_ready_when_that_is_off() {
     let mut screen = Screen::new(1.0);
     screen.app.prefs.keep_maps = false;
@@ -1338,22 +1506,22 @@ fn a_look_goes_on_when_the_window_closes() {
 #[test]
 fn an_app_is_uninstalled_only_when_held_and_its_data_stays_unpicked() {
     let mut s = window(Section::Apps);
-    assert!(s.has("16 apps") && !s.has("Sample Runtime"), "{:?}", s.words());
+    assert!(s.has("Sum · 16 apps") && !s.has("Sample Runtime"), "{:?}", s.words());
     s.press("Harbour Chat");
     for _ in 0..3 { s.press("Hold to uninstall") }
     assert!(s.pc.gone.lock().unwrap().is_empty(), "a press isn't enough");
     s.hold("Hold to uninstall");
     assert_eq!(s.pc.gone.lock().unwrap().len(), 1);
-    assert!(s.has("Harbour Chat is gone") && s.has("Settings and data") && s.has("Program files"), "{:?}", s.words());
+    assert!(s.has("Uninstalled") && s.has("1.8 GB stayed behind") && s.has("Settings and data") && s.has("Program files"), "{:?}", s.words());
     assert!(!s.app.installed.gone.as_ref().unwrap().picked.contains(&tidy::apps::Kind::Data));
     for _ in 0..3 { s.press("Hold to remove") }
     assert!(s.pc.cleared_left.lock().unwrap().is_empty());
     s.hold("Hold to remove");
     let cleared: Vec<_> = s.pc.cleared_left.lock().unwrap().iter().map(|(_, kind)| *kind).collect();
-    assert!(cleared.len() == 3 && !cleared.contains(&tidy::apps::Kind::Data), "{cleared:?}");
+    assert!(cleared.len() == 4 && !cleared.contains(&tidy::apps::Kind::Data), "{cleared:?}");
     assert!(s.words().iter().any(|words| words.contains("Settings and data stayed")), "{:?}", s.words());
     s.press("All apps");
-    assert!(s.has("15 apps") && !s.has("Harbour Chat"), "{:?}", s.words());
+    assert!(s.has("Sum · 15 apps") && !s.has("Harbour Chat") && s.has("5 at startup"), "{:?}", s.words());
 }
 
 #[test]
@@ -1364,7 +1532,7 @@ fn keeping_everything_an_app_left_clears_nothing() {
         s.hold("Hold to uninstall");
         if escape { s.key(Key::Escape) } else { s.press("Keep all") }
         s.settle();
-        assert!(s.has("15 apps") && s.pc.cleared_left.lock().unwrap().is_empty(), "{:?}", s.words());
+        assert!(s.has("Sum · 15 apps") && s.pc.cleared_left.lock().unwrap().is_empty(), "{:?}", s.words());
     }
 }
 
@@ -1379,35 +1547,33 @@ fn an_uninstaller_that_was_cancelled_offers_nothing() {
     s.pc.gone.lock().unwrap().push(s.app.installed.chosen.clone().unwrap());
     s.app.see_apps();
     s.settle();
-    assert!(s.has("Harbour Chat is gone") && s.has("Keep all"), "{:?}", s.words());
+    assert!(s.has("Uninstalled") && s.has("Keep all"), "{:?}", s.words());
 }
 
 #[test]
 fn an_app_that_left_nothing_says_so() {
     let mut s = window(Section::Apps);
-    let app = s.app.installed.list.iter().find(|app| !app.part && !["Harbour Chat", "Studio", "Editor", "Paperboat"].contains(&app.name.as_str())).unwrap().clone();
-    s.app.installed.chosen = Some(app.id());
-    s.settle();
+    s.press("Mouse Tools");
     s.hold("Hold to uninstall");
     assert!(s.has("Nothing stayed behind"), "{:?}", s.words());
     s.press("All apps");
-    assert!(s.has("15 apps"));
+    assert!(s.has("Sum · 15 apps"));
 }
 
 #[test]
 fn apps_are_sorted_and_searched() {
     let mut s = window(Section::Apps);
     let names = |s: &mut Screen| { s.settle(); let rows = s.app.installed_rows(); rows.iter().map(|&at| s.app.installed.list[at].name.clone()).collect::<Vec<_>>() };
-    s.press("Name");
+    s.press("App");
     let by_name = names(&mut s);
     let mut sorted = by_name.clone();
     sorted.sort_by_key(|name| name.to_lowercase());
     assert_eq!(by_name, sorted);
-    s.press("Newest");
+    s.press("Installed");
     assert_ne!(names(&mut s), by_name);
-    s.press("Search");
+    s.press("Search apps");
     s.write("harb");
-    assert_eq!(names(&mut s), ["Harbour Chat"]);
+    assert_eq!(names(&mut s), ["Editor", "Harbour Chat"], "by maker too");
     s.write("zzz");
     assert!(s.has("No app like that here") && s.has("Look in Windows"));
     s.key(Key::Escape);
@@ -1419,7 +1585,7 @@ fn apps_are_sorted_and_searched() {
 #[test]
 fn no_size_is_shown_that_would_jump() {
     let mut s = window(Section::Apps);
-    assert!(s.has("26 GB") && s.has("102 GB together"));
+    assert!(s.has("26 GB") && s.has("102 GB"));
     let looks = std::mem::take(&mut s.app.looks);
     s.app.looking = Some(('C', Default::default()));
     s.wait(0.2);
@@ -1429,4 +1595,354 @@ fn no_size_is_shown_that_would_jump() {
     s.wait(0.2);
     assert!(!s.has("Measuring"));
     s.app.looks = looks;
+}
+
+#[test]
+fn a_line_opens_and_closes_and_only_one_at_a_time() {
+    let mut s = window(Section::Apps);
+    assert!(!s.has("Starts with Windows") && !s.has("Hold to uninstall"));
+    // It glides open, the first time too.
+    let at = s.place("Harbour Chat");
+    let below = |s: &Screen| s.place("Orbiter Launcher").y;
+    let closed = below(&s);
+    s.point(at);
+    s.button(at, true);
+    s.button(at, false);
+    s.wait(0.06);
+    let halfway = below(&s) - closed;
+    s.settle();
+    assert!(halfway > 2.0 && halfway < below(&s) - closed - 2.0, "{halfway} of {}", below(&s) - closed);
+    assert!(s.has("27.4 GB") && s.has("Settings and data") && s.has("1.3 GB") && s.has("AppData / Local / Chat") && s.has("1.0.2"), "{:?}", s.words());
+    s.press("Editor");
+    assert_eq!(s.words().iter().filter(|words| **words == "Hold to uninstall").count(), 1);
+    assert!(s.has("Program Files / Editor") && !s.has("AppData / Local / Chat"), "{:?}", s.words());
+    s.press("Editor");
+    assert!(!s.has("Hold to uninstall") && s.delay > Duration::from_secs(60));
+    // One at the bottom comes into sight with its button.
+    s.press("Lantern");
+    let bottom = WINDOW.y - 24.0 - 38.0;
+    assert!(s.place("Hold to uninstall").y + 15.0 < bottom, "{:?}", s.place("Hold to uninstall"));
+    s.key(Key::Escape);
+    s.settle();
+    assert!(!s.has("Hold to uninstall") && s.has("Sum · 16 apps"));
+}
+
+#[test]
+fn tabs_and_columns_show_what_they_say() {
+    let mut s = window(Section::Apps);
+    let names = |s: &mut Screen| s.app.installed_rows().iter().map(|&at| s.app.installed.list[at].name.clone()).collect::<Vec<_>>();
+    s.press("Big");
+    assert_eq!(names(&mut s), ["Studio", "Editor", "Harbour Chat", "Orbiter Launcher", "Night Recorder"]);
+    s.press("New");
+    assert_eq!(names(&mut s), ["Loop"]);
+    let tab = s.texts.iter().find(|(words, _)| words == "At startup").unwrap().1.center();
+    s.click(tab);
+    assert!(names(&mut s).len() == 6 && s.has("6 at startup") && !s.has("Off"), "{:?}", s.words());
+    // Switched off on its own page, and it counts here right away.
+    s.app.starts.iter_mut().for_each(|start| start.on = false);
+    s.settle();
+    assert!(s.has("None of them starts along"));
+    s.press("All");
+    assert_eq!(names(&mut s).len(), 16);
+    s.press("Size");
+    assert_eq!(names(&mut s)[0], "Quill", "once more turns it round");
+    s.press("Maker");
+    let makers: Vec<String> = s.app.installed_rows().iter().map(|&at| s.app.installed.list[at].maker.to_lowercase()).collect();
+    assert!(makers.is_sorted(), "{makers:?}");
+}
+
+#[test]
+fn an_opened_app_is_switched_off_at_startup_and_on_again() {
+    let mut s = window(Section::Apps);
+    let is_on = |s: &Screen| s.app.starts.iter().find(|start| start.name == "Harbour Chat").unwrap().on;
+    s.press("Harbour Chat");
+    s.press("Starts with Windows");
+    assert!(!is_on(&s) && s.has("Sum · 16 apps") && s.has("5 at startup"), "{:?}", s.words());
+    // It stays off when the list is read again.
+    s.app.refresh(true);
+    s.settle();
+    assert!(!is_on(&s) && s.has("5 at startup"));
+    s.press("Starts with Windows");
+    assert!(is_on(&s) && s.has("6 at startup"));
+    // One that never does has no switch, and one that nobody knows says so.
+    s.press("Editor");
+    assert!(s.has("No") && s.has("Program Files / Editor"), "{:?}", s.words());
+    s.press("Starts with Windows");
+    assert!(s.has("6 at startup"));
+    s.press("Search apps");
+    s.write("tide");
+    s.settle();
+    s.press("Tide");
+    assert!(s.words().iter().filter(|words| **words == "Not known").count() == 2, "{:?}", s.words());
+}
+
+#[test]
+fn quitting_is_only_in_the_menu_of_the_icon() {
+    let s = window(Section::Drives);
+    assert!(!s.has("Quit") && s.has("Settings") && s.has("About"), "{:?}", s.words());
+    let mut s = Screen::new(1.0);
+    s.open(true);
+    assert!(s.has("Quit Tidy"), "{:?}", s.words());
+}
+
+#[test]
+fn a_look_that_takes_long_is_not_done_over_at_once() {
+    let mut screen = popup();
+    // On a big and slow drive one takes longer than after how long it's done again.
+    screen.app.looked.remove(&'C');
+    screen.app.get_ready();
+    let (letter, first, _) = screen.app.readying.clone().unwrap();
+    screen.app.looked.get_mut(&letter).unwrap().0 = Instant::now().checked_sub(Duration::from_secs(601)).unwrap();
+    while screen.app.busy.load(Ordering::Relaxed) > 0 { std::thread::sleep(Duration::from_millis(5)) }
+    screen.frame(Vec::new());
+    assert!(!first.stop.load(Ordering::Relaxed) && screen.app.readying.is_none(), "it would go on for ever");
+}
+
+#[test]
+fn a_look_that_ends_leaves_another_drive_alone() {
+    let mut screen = window(Section::Drives);
+    screen.app.look_at('C');
+    // Gone on to the other one meanwhile, and into its games.
+    let panel = screen.app.panel.as_mut().unwrap();
+    (panel.letter, panel.scroll) = ('D', 7.0);
+    screen.settle();
+    assert!(screen.app.looking.is_none() && screen.app.looks.contains_key(&'C'));
+    assert_eq!(screen.app.panel.as_ref().unwrap().scroll, 7.0, "it's thrown back to its top");
+}
+
+#[test]
+fn a_drive_that_went_leaves_the_way_to_the_others() {
+    let mut screen = Screen::new(1.0);
+    screen.app.prefs.usb = true;
+    screen.open(false);
+    screen.app.open_window(Section::Drives, Some('E'));
+    screen.settle();
+    assert!(screen.has("21 GB free"), "{:?}", screen.words());
+    // The stick is pulled out.
+    screen.app.prefs.usb = false;
+    screen.app.refresh(true);
+    screen.settle();
+    assert!(screen.has("189 GB free") && screen.has("D:"), "{:?}", screen.words());
+}
+
+#[test]
+fn another_stick_is_not_shown_as_the_one_before() {
+    let mut screen = Screen::new(1.0);
+    screen.app.prefs.usb = true;
+    screen.open(false);
+    screen.app.open_window(Section::Drives, Some('E'));
+    screen.settle();
+    assert!(seen(&screen, 'E').is_some());
+    // What's known is about the one that was there, and nothing's done over for the same one.
+    screen.app.close();
+    screen.open(false);
+    assert!(seen(&screen, 'E').is_some());
+    screen.app.spaces.iter_mut().find(|space| space.letter == 'E').unwrap().name = "Holiday".into();
+    screen.app.close();
+    screen.open(false);
+    assert!(seen(&screen, 'E').is_none(), "that's what was on the other one");
+    assert!(seen(&screen, 'C').is_some());
+}
+
+#[test]
+fn a_switch_is_not_turned_back_by_an_answer_from_before() {
+    let mut screen = window(Section::Startup);
+    let old = screen.pc.starts(&HashMap::new());
+    (screen.app.asked, screen.app.fresh) = (2, Some(Instant::now()));
+    // Without waiting for what's on its way.
+    let press = |screen: &mut Screen, words: &str| {
+        let at = screen.place(words);
+        screen.point(at);
+        for pressed in [true, false] { screen.button(at, pressed) }
+        screen.wait(0.3);
+    };
+    press(&mut screen, "Studio");
+    press(&mut screen, "Turn off");
+    let is_on = |screen: &Screen| screen.app.starts.iter().any(|start| start.name == "Studio" && start.on);
+    assert!(!is_on(&screen));
+    screen.app.tell.send(News::Starts(old)).unwrap();
+    screen.frame(Vec::new());
+    assert!(!is_on(&screen), "it was asked before that");
+    screen.app.tell.send(News::Heaps(vec![])).unwrap();
+    screen.settle();
+    assert!(!is_on(&screen) && !screen.app.starts.is_empty() && screen.app.asked == 0);
+}
+
+#[test]
+fn names_gathered_for_another_choice_do_not_count() {
+    let mut screen = popup();
+    screen.app.begin_find();
+    // They're ready, but it's looking somewhere else from now on.
+    while screen.app.busy.load(Ordering::Relaxed) > 0 { std::thread::sleep(Duration::from_millis(5)) }
+    screen.app.finder.forget();
+    screen.frame(Vec::new());
+    assert!(screen.app.finder.index.is_none(), "those are from where it looked before");
+    screen.app.begin_find();
+    screen.settle();
+    assert!(screen.app.finder.index.is_some());
+}
+
+#[test]
+fn a_message_is_as_bright_as_it_gets() {
+    let mut screen = window(Section::About);
+    screen.app.tell.send(News::Opened("studio".into(), Err("That’s not there any more".into()))).unwrap();
+    screen.ctx.request_repaint();
+    // The way it goes for real: the next frame comes when it was asked for.
+    for _ in 0..60 {
+        screen.frame(Vec::new());
+        if screen.delay > Duration::from_millis(500) { break }
+        std::thread::sleep(screen.delay.max(Duration::from_millis(8)));
+    }
+    let gone = screen.app.toast.as_ref().unwrap().since.elapsed().as_secs_f32();
+    assert!(gone >= 0.14, "nothing's drawn any more after {gone} s, and it's still faint");
+}
+
+#[test]
+fn one_that_goes_late_does_not_end_another_uninstaller() {
+    let mut screen = window(Section::Apps);
+    let app = |screen: &Screen, name: &str| screen.app.installed.list.iter().find(|app| app.name == name).unwrap().clone();
+    let (late, going) = (app(&screen, "Editor"), app(&screen, "Studio"));
+    screen.app.installed.going = Some(going.clone());
+    screen.app.app_ended(late.clone(), tidy::apps::Ended::Gone(Box::new(tidy::apps::Trace::made_up(&late)), vec![]));
+    assert_eq!(screen.app.installed.going.as_ref().map(|app| app.id()), Some(going.id()), "its uninstaller is still open");
+}
+
+#[test]
+fn a_field_that_waits_for_words_is_still() {
+    let mut screen = window(Section::Apps);
+    screen.press("Search apps");
+    assert!(screen.delay > Duration::from_secs(60), "drawn again after {:?}", screen.delay);
+    screen.write("Studio");
+    assert!(screen.app.installed.typed == "Studio" && screen.delay > Duration::from_secs(60), "{:?}", screen.delay);
+}
+
+#[test]
+fn something_slow_to_open_is_only_opened_once() {
+    let mut screen = popup();
+    screen.keys();
+    // Enter once more, as nothing seems to happen.
+    for _ in 0..2 { screen.app.open_hit(0) }
+    while screen.app.busy.load(Ordering::Relaxed) > 0 { std::thread::sleep(Duration::from_millis(5)) }
+    assert_eq!(screen.pc.opened.lock().unwrap().len(), 1);
+    screen.settle();
+    screen.keys();
+    screen.key(Key::Enter);
+    screen.settle();
+    assert_eq!(screen.pc.opened.lock().unwrap().len(), 2, "but it can be opened again later");
+}
+
+/// Another program can hold them for long, such as one that makes copies.
+#[cfg(windows)]
+#[test]
+fn settings_that_are_in_use_hold_nothing_up() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut screen = popup();
+    screen.app.prefs.used = true;
+    screen.app.keep_prefs();
+    let path = screen.app.folder.join("settings.json");
+    let held = std::fs::File::options().read(true).share_mode(0).open(&path).unwrap();
+    screen.app.prefs = Prefs::load(&path);
+    assert!(disk::is_shut(&path) && !screen.app.prefs.used);
+    let since = Instant::now();
+    screen.app.read_late();
+    assert!(since.elapsed() < Duration::from_millis(300), "everything stood still for {:?}", since.elapsed());
+    drop(held);
+    screen.app.tried = None;
+    screen.app.read_late();
+    assert!(!disk::is_shut(&path) && screen.app.prefs.used);
+}
+
+#[test]
+fn between_two_lines_only_one_can_be_shown_in_its_folder() {
+    for (view, from, high) in [(closer_page::View::Biggest, 157.0, 52.0), (closer_page::View::Twins, 118.0, 34.0)] {
+        let mut screen = seeing(view);
+        // Every half dot around the edge of the first two. Two of the same buttons are caught in every frame.
+        for step in -4..=4 { screen.point(pos2(640.0, from + high + step as f32 * 0.5)); }
+        // And while the list moves below the pointer.
+        for scroll in [400.0, 0.0] {
+            screen.app.panel.as_mut().unwrap().scroll = scroll;
+            screen.wait(0.3);
+        }
+    }
+}
+
+#[test]
+fn copies_that_can_go_nowhere_are_not_looked_for_for_ever() {
+    let mut screen = window(Section::Backup);
+    // The settings are new, and the only other drive isn't connected.
+    screen.app.spaces.truncate(1);
+    assert!(screen.app.copies_to().is_none());
+    screen.press("Ridgeline");
+    assert!(!screen.has("Looking"), "{:?}", screen.words());
+}
+
+#[test]
+fn a_hold_ends_when_the_popup_goes() {
+    for by_itself in [true, false] {
+        let mut screen = popup();
+        screen.press("Clean up");
+        let at = screen.place("Hold to clear");
+        screen.point(at);
+        screen.button(at, true);
+        screen.wait(HOLD - 0.3);
+        // Its keys were pressed, or another program came to the front.
+        if by_itself { screen.tell.send(Event::Closed).unwrap() } else { screen.app.close() }
+        screen.wait(HOLD + 0.5);
+        screen.settle();
+        assert!(screen.app.heap(Junk::Bin) > 0 && !screen.app.clearing, "nobody held it any more");
+    }
+}
+
+#[test]
+fn a_folder_that_is_listed_twice_opens_only_where_it_was_pressed() {
+    let mut screen = seeing(closer_page::View::Folders);
+    // The folder Windows is under what Windows takes, and among everything. Two lines that are one to the program are caught in every frame.
+    screen.press("Windows");
+    screen.press("Everything, by folder");
+    screen.app.panel.as_mut().unwrap().scroll = 9999.0;
+    screen.settle();
+    let there = |screen: &Screen| screen.words().iter().filter(|words| **words == "Windows").count();
+    assert!(there(&screen) >= 2, "{:?}", screen.words());
+    screen.press("Windows");
+    assert_eq!(screen.words().iter().filter(|words| **words == "System32").count(), 1, "{:?}", screen.words());
+}
+
+/// Whatever was written there can still be mended by hand.
+#[test]
+fn settings_that_can_t_be_put_aside_are_not_written_over() {
+    let mut screen = popup();
+    let path = screen.app.folder.join("settings.json");
+    let aside = screen.app.folder.join("settings.json.broken");
+    std::fs::create_dir_all(&screen.app.folder).unwrap();
+    std::fs::write(&path, "{\"used\": true, \"still").unwrap();
+    // There's no room for it.
+    std::fs::create_dir(&aside).unwrap();
+    screen.app.prefs = Prefs::load(&path);
+    screen.app.keep_prefs();
+    assert_eq!(std::fs::read(&path).unwrap(), b"{\"used\": true, \"still");
+    std::fs::remove_dir(&aside).unwrap();
+    screen.app.read_late();
+    screen.app.keep_prefs();
+    assert_eq!(std::fs::read(&aside).unwrap(), b"{\"used\": true, \"still");
+    assert!(serde_json::from_slice::<Prefs>(&std::fs::read(&path).unwrap()).is_ok());
+}
+
+#[test]
+fn what_is_held_is_what_is_uninstalled() {
+    // Another one is opened with the keys just before the end, while this one still closes.
+    for before in 0..3 {
+        let mut s = window(Section::Apps);
+        s.press("Harbour Chat");
+        let at = s.place("Hold to uninstall");
+        s.point(at);
+        s.button(at, true);
+        s.wait(HOLD - before as f32 / 60.0);
+        let other = s.app.installed.list.iter().find(|app| app.name == "Orbiter Launcher").unwrap().id();
+        s.app.ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique(("app", &other))));
+        s.frame(vec![E::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+        s.wait(1.0);
+        s.button(at, false);
+        s.settle();
+        assert!(!s.pc.gone.lock().unwrap().contains(&other), "{before}: nobody held that one");
+    }
 }

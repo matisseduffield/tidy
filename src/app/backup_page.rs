@@ -1,6 +1,7 @@
 //! Backup: what's kept safe as covers, the older copies of each, and picking what to add.
 
 use super::*;
+use std::{collections::VecDeque, sync::Mutex};
 use kinds::size as sized;
 use tidy::{backup::{self, Copy, Done, Item, Offer, To, Trouble}, find::Target, prefs::Often};
 use window::{EDGE, TOP, hero, rolled, title, two};
@@ -30,6 +31,8 @@ pub struct Keeping {
     pub picked: HashSet<usize>,
     /// What's being copied right now, and how to stop it.
     pub copying: Option<(String, Arc<Progress>)>,
+    /// What's copied after that one.
+    pub left: Arc<Mutex<VecDeque<Item>>>,
     /// The copies of one of them.
     pub copies: Option<(String, Vec<Copy>)>,
     pub chosen: usize,
@@ -79,6 +82,8 @@ pub(super) fn when(at: i64, now: i64) -> String {
     };
     format!("{name}, {time}")
 }
+
+fn lock(left: &Mutex<VecDeque<Item>>) -> std::sync::MutexGuard<'_, VecDeque<Item>> { left.lock().unwrap_or_else(|broken| broken.into_inner()) }
 
 fn versions(many: usize) -> String {
     format!("{many} version{}", if many == 1 { "" } else { "s" })
@@ -167,8 +172,8 @@ impl App {
         if self.keeping.copying.is_some() || self.keeping.going_back {
             return;
         }
-        let items: Vec<Item> = self.keeping.kept.items.iter().filter(|item| which(item)).cloned().collect();
-        let Some(first) = items.first().map(|item| item.name.clone()) else { return };
+        let items: VecDeque<Item> = self.keeping.kept.items.iter().filter(|item| which(item)).cloned().collect();
+        let Some(first) = items.front().map(|item| item.name.clone()) else { return };
         let Some(to) = self.copies_to() else {
             if sure {
                 self.say_bad("Connect another drive first");
@@ -182,12 +187,11 @@ impl App {
         let progress = Arc::new(Progress::default());
         self.keeping.copying = Some((first, progress.clone()));
         let days = self.prefs.copy_days;
-        let (tell, ctx) = (self.tell.clone(), self.ctx.clone());
+        let (tell, ctx, left) = (self.tell.clone(), self.ctx.clone(), self.keeping.left.clone());
+        *lock(&left) = items;
         self.aside(move |machine| {
-            for item in items {
-                if progress.stop.load(Ordering::Relaxed) {
-                    break;
-                }
+            while !progress.stop.load(Ordering::Relaxed) {
+                let Some(item) = lock(&left).pop_front() else { break };
                 let _ = tell.send(News::Copying(item.name.clone()));
                 ctx.request_repaint();
                 let end = machine.copy(&item, &to, days, sure, &progress);
@@ -216,11 +220,11 @@ impl App {
     pub(super) fn copied_all(&mut self, sure: bool) {
         let stopped = self.keeping.copying.take().is_some_and(|(_, progress)| progress.stop.load(Ordering::Relaxed));
         self.keep_kept();
-        if stopped {
-            // For another drive, which couldn't begin before this had ended.
-            if self.prefs.often != Often::ByHand {
-                self.copy_all(None, true);
-            }
+        let left: Vec<String> = lock(&self.keeping.left).drain(..).map(|item| item.folder).collect();
+        if stopped || !left.is_empty() {
+            // For another drive, which couldn't begin before this had ended, or without the one that shouldn't be copied any more.
+            let all = stopped && self.prefs.often != Often::ByHand;
+            self.copy_these(|item| all || left.contains(&item.folder), true);
             return;
         }
         self.see_drives();
@@ -264,6 +268,7 @@ impl App {
         if let Some((_, progress)) = &self.keeping.copying {
             progress.stop.store(true, Ordering::Relaxed);
         }
+        lock(&self.keeping.left).clear();
         self.settle_on(to);
         self.keep_prefs();
         self.keeping.room = self.copies_to().and_then(|to| self.machine.room(&to));
@@ -303,7 +308,8 @@ impl App {
     }
 
     fn see_copies(&mut self, folder: &str) {
-        let (Some(to), Some(item)) = (self.copies_to(), self.keeping.kept.items.iter().find(|item| item.folder == folder).cloned()) else { return };
+        // Without a place for them it still has to hear that there are none, or it'd go on looking.
+        let (to, Some(item)) = (self.place(), self.keeping.kept.items.iter().find(|item| item.folder == folder).cloned()) else { return };
         self.aside(move |machine| {
             let copies = machine.copies(&item, &to);
             News::Copies(item.folder, copies)
@@ -560,6 +566,7 @@ impl App {
             if button(ui, Rect::from_min_size(end - vec2(wide, 17.0), vec2(wide, 34.0)), Id::unique("start keeping"), words, None, Kind::Main, fits) {
                 let mut new: Vec<usize> = self.keeping.picked.drain().collect();
                 new.sort_unstable();
+                let before = self.keeping.kept.items.len();
                 for at in new {
                     if let Some(offer) = offers.as_ref().and_then(|offers| offers.get(at)) {
                         let taken = |folder: &str| to.as_ref().is_some_and(|to| self.machine.has_anothers(folder, to, &offer.from));
@@ -568,6 +575,9 @@ impl App {
                 }
                 self.keep_kept();
                 self.turn_to(View::All);
+                if self.keeping.copying.is_some() {
+                    lock(&self.keeping.left).extend(self.keeping.kept.items[before..].iter().cloned());
+                }
                 self.copy_all(None, true);
                 self.watch();
                 return;
@@ -600,7 +610,8 @@ impl App {
             plus(&painter, rect, near(&ctx, &answer), "Another folder", &answer);
         }
         if answer.clicked() {
-            self.aside(|machine| News::Picked(machine.pick_folder().map(|path| { let size = backup::size(&path); (path, size) })));
+            // A whole drive is refused, and adding it up first would take minutes.
+            self.aside(|machine| News::Picked(machine.pick_folder().map(|path| { let size = if path.parent().is_some() { backup::size(&path) } else { 0 }; (path, size) })));
         }
     }
 
@@ -649,6 +660,10 @@ impl App {
             }
             if yes {
                 self.keeping.kept.items.retain(|other| other.folder != item.folder);
+                lock(&self.keeping.left).retain(|other| other.folder != item.folder);
+                if let Some((name, progress)) = &self.keeping.copying && *name == item.name {
+                    progress.stop.store(true, Ordering::Relaxed);
+                }
                 self.keep_kept();
                 self.turn_to(View::All);
                 return;

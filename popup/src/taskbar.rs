@@ -494,10 +494,13 @@ mod tests {
     #[test]
     fn the_tip_only_waits_for_what_is_in_sight() {
         let _alone = SHOWING.lock();
+        // Nor any window of the other tests.
+        let _turn = crate::platform::tests::TURN.lock();
         let rect = |left, top, wide, high| RECT { left, top, right: left + wide, bottom: top + high };
         assert!(counts(&rect(2220, 1040, 360, 372)) && counts(&rect(-1800, 200, 860, 580)));
         assert!(!counts(&rect(-10_000, -10_000, 360, 372)) && !counts(&rect(0, 0, 0, 0)));
-        assert!(!is_open());
+        // A window that another test has just finished with only goes once its thread has ended.
+        assert!((0..1000).any(|_| !is_open() || { std::thread::sleep(std::time::Duration::from_millis(10)); false }));
         // Made the way winit makes its own, and then like a popup. Both are beside the screen.
         for (more, open) in [(WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED, false), (0, true)] {
             unsafe {

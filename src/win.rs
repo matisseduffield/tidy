@@ -2,7 +2,7 @@
 
 use crate::{
     apart,
-    apps::{self, App, Ended, Kind, Left, Raw, Trace},
+    apps::{self, App, Ended, Kind, Left, Raw, Running, Trace, Uninstaller, Wait},
     backup::{self, Copy, Done, Item, Offer, To, Trouble},
     find::{self, Files, Index, Target, Thing},
     saves::{self, Places},
@@ -190,7 +190,8 @@ fn lines(hive: HKEY, key: &str) -> Vec<(String, String)> {
     let mut all = vec![];
     for at in 0.. {
         let (mut name, mut data) = ([0u16; 512], [0u16; 4096]);
-        let (mut long, mut size, mut kind) = (512, 8192, 0);
+        // One place stays free: not every program ends what it writes there with a nought.
+        let (mut long, mut size, mut kind) = (512, 8190, 0);
         let result = unsafe { RegEnumValueW(opened, at, name.as_mut_ptr(), &mut long, null(), &mut kind, data.as_mut_ptr().cast(), &mut size) };
         // Too long for its room: there may still be others after it.
         if result == 234 { continue }
@@ -241,6 +242,11 @@ fn behind(program: &Path, line: &str) -> Option<PathBuf> {
     let mut found: Vec<PathBuf> = versions.map(|f| f.path().join(name)).chain([home.join(name)]).filter(|path| path.is_file()).collect();
     found.sort_by_key(|path| path.metadata().and_then(|about| about.modified()).ok());
     found.pop()
+}
+
+impl Entry {
+    /// The same as `Start::id`.
+    fn id(&self) -> String { format!("{:?}/{}", self.place, self.key) }
 }
 
 /// Every one of them, except the ones from the Microsoft Store.
@@ -647,6 +653,7 @@ fn line_of(place: apps::Place, key: &str, written: u64) -> Option<Raw> {
         date: said("InstallDate"),
         written,
         about: None,
+        version: said("DisplayVersion"),
         hidden: number(opened, "SystemComponent") == 1 || number(opened, "NoRemove") == 1 || !said("ParentKeyName").is_empty() || kind.contains("update") || kind.contains("hotfix"),
     };
     unsafe { RegCloseKey(opened) };
@@ -674,7 +681,35 @@ fn installed() -> Vec<(apps::Place, String, Raw)> {
 
 /// The lines of all others. One that's there twice, for both kinds of programs, is no other.
 fn others(app: &App) -> Vec<Raw> {
+    all_others(app).into_iter().filter(|raw| !raw.is_twin(&app.raw)).collect()
+}
+
+/// The same with what's still there of this one. Once it was uninstalled, a second line of it says that something may still need its things.
+fn all_others(app: &App) -> Vec<Raw> {
     installed().into_iter().filter(|(place, key, _)| (*place, key) != (app.place, &app.key)).map(|(.., raw)| raw).collect()
+}
+
+/// What an app left, with its line in this person's own startup list if what that starts is gone too. The list for everyone
+/// needs an admin, so that one stays.
+fn all_left(trace: &Trace, places: &apps::Places) -> Vec<Left> {
+    let mut left = trace.left(&all_others(&trace.app), places);
+    // A drive that's not there now isn't a program that's gone.
+    let is_gone = |path: &Path| path.is_absolute() && path.components().next().is_some_and(|drive| Path::new(&format!("{}\\", drive.as_os_str().to_string_lossy())).is_dir()) && matches!(path.try_exists(), Ok(false));
+    let lines: Vec<PathBuf> = entries().into_iter().filter(|entry| entry.place == Place::Mine && trace.app.boots.contains(&entry.id()) && is_gone(&entry.program) && is_gone(&entry.face)).map(|entry| entry.key.into()).collect();
+    if !lines.is_empty() {
+        let at = left.iter().position(|left| left.kind == Kind::Data).unwrap_or(left.len());
+        left.insert(at, Left { kind: Kind::Startup, size: 0, places: lines });
+    }
+    left
+}
+
+/// Takes a line out of this person's own startup list, and whether it was switched on.
+fn forget_start(key: &str) -> Result<(), String> {
+    let end = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(RUN).as_ptr(), wide(key).as_ptr()) };
+    // 2: it was gone already.
+    if end != 0 && end != 2 { return Err("Windows kept its startup entry".into()) }
+    unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(&format!("{APPROVED}\\Run")).as_ptr(), wide(key).as_ptr()) };
+    Ok(())
 }
 
 fn places() -> apps::Places {
@@ -699,11 +734,13 @@ fn places() -> apps::Places {
 fn apps_here() -> Vec<App> {
     let _com = Com::new();
     let shortcuts = shortcuts();
-    let (places, installed) = (places(), installed());
+    let (places, mut installed) = (places(), installed());
+    // The same app may be written down twice, and then it isn't another one that uses its folder.
+    let mut seen = std::collections::HashSet::new();
+    installed.retain(|(.., raw)| raw.command.trim().is_empty() || seen.insert((raw.name.to_lowercase(), raw.command.to_lowercase(), raw.hidden)));
     // Each one is compared with all the others, so it steps aside for a moment.
     let mut others: Vec<Raw> = installed.iter().map(|(.., raw)| raw.clone()).collect();
     let mut all: Vec<App> = installed.iter().filter_map(|(place, key, raw)| apps::app(*place, key, raw)).collect();
-    // The same app may be written down twice.
     let mut seen = std::collections::HashSet::new();
     all.retain(|app| seen.insert((app.raw.name.to_lowercase(), app.raw.command.to_lowercase())));
     apps::tidy_names(&mut all);
@@ -723,25 +760,35 @@ fn apps_here() -> Vec<App> {
         let beside = || shortcuts.iter().find(|thing| thing.name.eq_ignore_ascii_case(&app.name) || thing.name.eq_ignore_ascii_case(&app.raw.name)).and_then(|thing| thing.target.path().and_then(look));
         app.picture = (is_picture.then(|| look(&icon)).flatten()).or_else(beside).map(Arc::new);
     }
+    let along: Vec<apps::Along> = entries().into_iter().map(|entry| apps::Along { id: entry.id(), key: entry.key, programs: vec![entry.program, entry.face] }).collect();
+    apps::find_boots(&mut all, &along, &places);
     all
 }
 
-/// Every program that's running now, and which one started it.
-fn started_by_whom() -> Vec<(u32, u32)> {
+/// Every program that's running now, and which one started it. None if Windows doesn't say.
+fn started_by_whom() -> Option<Vec<Running>> {
     let mut all = vec![];
     unsafe {
         let list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if list == INVALID_HANDLE_VALUE { return all }
+        if list == INVALID_HANDLE_VALUE { return None }
         let mut entry: PROCESSENTRY32W = std::mem::zeroed();
         entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
         let mut more = Process32FirstW(list, &mut entry) != 0;
         while more {
-            all.push((entry.th32ProcessID, entry.th32ParentProcessID));
+            all.push(Running { number: entry.th32ProcessID, by: entry.th32ParentProcessID, name: text(&entry.szExeFile) });
             more = Process32NextW(list, &mut entry) != 0;
         }
         CloseHandle(list);
     }
-    all
+    Some(all).filter(|all| !all.is_empty())
+}
+
+/// What the browser's file is called.
+fn browser() -> Option<String> {
+    let (mut room, mut long) = ([0u16; 1024], 1024);
+    let end = unsafe { AssocQueryStringW(ASSOCF_IS_PROTOCOL, ASSOCSTR_EXECUTABLE, wide("http").as_ptr(), wide("open").as_ptr(), room.as_mut_ptr(), &mut long) };
+    if end != 0 { return None }
+    Path::new(&text(&room)).file_name().map(|name| name.to_string_lossy().into_owned())
 }
 
 /// Starts the app's own uninstaller. Gives back its number, or 0 if Windows doesn't say.
@@ -784,32 +831,13 @@ fn start_uninstaller(app: &App) -> Result<u32, String> {
     Ok(number)
 }
 
-/// Waits until the uninstaller is done. Many start a copy of themselves and end right away, so whatever they start counts too. True if the
-/// app isn't in Windows' list any more.
-fn wait_for_uninstaller(app: &App, first: u32, home: Option<&Path>) -> bool {
-    use std::time::{Duration, Instant};
-    let is_listed = || line_of(app.place, &app.key, 0).is_some();
-    let mut known: std::collections::HashSet<u32> = [first].into_iter().filter(|number| *number != 0).collect();
-    let (mut gone, mut quiet): (Option<Instant>, Option<Instant>) = (None, None);
+/// Waits until the uninstaller is done.
+fn wait_for_uninstaller(app: &App, mut uninstaller: Uninstaller, home: Option<&Path>) -> Wait {
     loop {
         let running = started_by_whom();
-        loop {
-            let before = known.len();
-            known.extend(running.iter().filter(|(_, by)| known.contains(by)).map(|(number, _)| *number).collect::<Vec<_>>());
-            if known.len() == before { break }
-        }
-        let busy = running.iter().any(|(number, _)| known.contains(number));
-        quiet = if busy { None } else { quiet.or_else(|| Some(Instant::now())) };
-        if !is_listed() {
-            // Some still remove files then, and some open a page in the browser, which stays.
-            let since = gone.get_or_insert_with(Instant::now).elapsed();
-            let is_empty = home.is_none_or(|home| !home.exists());
-            if !busy && since > Duration::from_millis(600) || is_empty && since > Duration::from_secs(5) || since > Duration::from_secs(60) { return true }
-        } else {
-            gone = None;
-            if quiet.is_some_and(|at| at.elapsed() > Duration::from_secs(3)) { return false }
-        }
-        std::thread::sleep(Duration::from_millis(200));
+        let end = uninstaller.look(running.as_deref(), line_of(app.place, &app.key, 0).is_some(), home.is_none_or(|home| !home.exists()), std::time::Instant::now());
+        if end != Wait::On { return end }
+        std::thread::sleep(std::time::Duration::from_millis(200));
     }
 }
 
@@ -829,22 +857,35 @@ impl Machine for Real {
         let places = places();
         if line_of(app.place, &app.key, 0).is_none() { return Ended::Failed("That’s not there any more".into()) }
         let trace = Trace::of(app, &others(app), &places);
+        let stays: Vec<String> = trace.programs().into_iter().chain(browser()).chain(["explorer.exe".into()]).collect();
+        let called = apps::split(&app.raw.command, Path::is_file).map(|(program, _)| PathBuf::from(program)).unwrap_or_default();
+        let before = started_by_whom().unwrap_or_default();
         let first = match start_uninstaller(app) { Ok(first) => first, Err(why) => return Ended::Failed(why) };
-        if !wait_for_uninstaller(app, first, trace.home.as_deref()) { return Ended::Still(Box::new(trace)) }
-        let left = trace.left(&others(app), &places);
+        match wait_for_uninstaller(app, Uninstaller::new(first, &called, &before, &stays), trace.home.as_deref()) {
+            Wait::Gone | Wait::On => {}
+            Wait::Still => return Ended::Still(Box::new(trace)),
+            // What stayed open may still be at work, so nothing is ever offered after this one.
+            Wait::Endless => return Ended::Failed(format!("{} is still installed", app.name)),
+        }
+        let left = all_left(&trace, &places);
         Ended::Gone(Box::new(trace), left)
     }
 
-    fn left_of(&self, trace: &Trace) -> Vec<Left> { trace.left(&others(&trace.app), &places()) }
+    fn whole_of(&self, app: &App) -> Vec<Left> {
+        let (places, others) = (places(), others(app));
+        Trace::of(app, &others, &places).whole(&others, &places)
+    }
+
+    fn left_of(&self, trace: &Trace) -> Vec<Left> { all_left(trace, &places()) }
 
     fn clear_left(&self, trace: &Trace, agreed: &[Left]) -> Vec<(Kind, u64, Result<(), String>)> {
         let places = places();
         // It may be back, and then all of this is in use again.
         if line_of(trace.app.place, &trace.app.key, 0).is_some() { return agreed.iter().map(|left| (left.kind, left.size, Err(format!("{} is back", trace.app.name)))).collect() }
-        let now = trace.left(&others(&trace.app), &places);
+        let now = all_left(trace, &places);
         agreed.iter().map(|left| {
             let still: Vec<&PathBuf> = now.iter().filter(|other| other.kind == left.kind).flat_map(|other| &other.places).filter(|path| left.places.contains(path)).collect();
-            let end = still.into_iter().map(|path| leftover_to_bin(path, &places)).fold(Ok(()), |sum: Result<(), String>, end| sum.and(end));
+            let end = still.into_iter().map(|path| if left.kind == Kind::Startup { forget_start(&path.to_string_lossy()) } else { leftover_to_bin(path, &places) }).fold(Ok(()), |sum: Result<(), String>, end| sum.and(end));
             (left.kind, left.size, end)
         }).collect()
     }
@@ -944,12 +985,6 @@ impl Machine for Real {
     fn may_start_along(&self) -> bool { true }
 
     fn index(&self, everywhere: bool, stop: &AtomicBool) -> Index {
-        let _com = Com::new();
-        let mut things: Vec<Thing> = self.games().into_iter().map(|game| Thing::new(game.name, "Game", Target::Game(game.app))).collect();
-        for more in shortcuts().into_iter().chain(store_things()) {
-            if !things.iter().any(|known| known.name.eq_ignore_ascii_case(&more.name)) { things.push(more) }
-        }
-        things.extend(find::settings());
         let mut roots: Vec<PathBuf> = folder("USERPROFILE").into_iter().collect();
         // Folders that were moved somewhere else.
         for (name, usual) in [("Personal", "Documents"), ("Desktop", "Desktop"), ("My Pictures", "Pictures"), ("My Video", "Videos"), ("My Music", "Music")] {
@@ -957,8 +992,17 @@ impl Machine for Real {
         }
         roots.extend(downloads().filter(|path| !roots.iter().any(|root| path.starts_with(root))));
         if everywhere { roots.extend(self.drives(false).iter().map(|space| PathBuf::from(format!("{}:\\", space.letter)))) }
-        let files: Files = find::files(&roots, if everywhere { 2_000_000 } else { 1_000_000 }, stop);
-        Index { things, files }
+        // Both at the same time, as someone may be waiting for it: asking Windows what its apps are called takes a while too.
+        std::thread::scope(|scope| {
+            let files = scope.spawn(|| -> Files { find::files(&roots, if everywhere { 2_000_000 } else { 1_000_000 }, stop) });
+            let _com = Com::new();
+            let mut things: Vec<Thing> = self.games().into_iter().map(|game| Thing::new(game.name, "Game", Target::Game(game.app))).collect();
+            for more in shortcuts().into_iter().chain(store_things()) {
+                if !things.iter().any(|known| known.name.eq_ignore_ascii_case(&more.name)) { things.push(more) }
+            }
+            things.extend(find::settings());
+            Index { things, files: files.join().expect("only looks") }
+        })
     }
 
     fn face(&self, target: &Target) -> Option<image::RgbaImage> {
@@ -1143,6 +1187,15 @@ mod tests {
         let of = |name: &str, time, since| (format!("c:\\apps\\thing\\{name}.exe"), Used { time, memory: 5, since });
         let all = [of("thing", 400, 7_200_000), of("helper", 900, 60_000), ("c:\\apps\\other\\other.exe".into(), Used { time: 9, memory: 9, since: 9 })];
         assert_eq!(used(Path::new("C:\\Apps\\Thing\\thing.exe"), &all), Some(Used { time: 1300, memory: 10, since: 7_200_000 }));
+    }
+
+    #[test]
+    fn what_runs_is_known_by_the_name_of_its_file() {
+        let own = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        let all = started_by_whom().unwrap();
+        assert_eq!(all.iter().find(|one| one.number == std::process::id()).map(|one| one.name.to_lowercase()), Some(own.to_lowercase()));
+        // A name only, as that's what it's compared with.
+        assert!(browser().is_none_or(|name| !name.is_empty() && !name.contains(['\\', '"'])));
     }
 
     #[test]

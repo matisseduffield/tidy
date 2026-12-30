@@ -34,7 +34,8 @@ pub fn load<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     if read.is_none() && let Some(name) = path.file_name() {
         let mut name = name.to_owned();
         name.push(".broken");
-        let _ = fs::write(path.with_file_name(name), &bytes);
+        // Nowhere to put it: then it stays where it is, and nothing's written over it.
+        if fs::write(path.with_file_name(name), &bytes).is_err() { shut().push(path.to_owned()) }
     }
     read
 }

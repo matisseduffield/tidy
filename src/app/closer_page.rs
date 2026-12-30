@@ -242,6 +242,8 @@ pub(super) fn type_in(ui: &egui::Ui, field: Rect, id: Id, typed: &mut String, hi
     let above = field.height() / 2.0 - 8.5;
     let mut inside = egui::Ui::new(ui.ctx().clone(), id.with("field"), egui::UiBuilder::new().layer_id(ui.layer_id()).max_rect(Rect::from_min_max(field.min + vec2(38.0, above), field.max - vec2(if any { 38.0 } else { 12.0 }, 4.0))));
     inside.set_opacity(ui.opacity());
+    // A cursor that blinks would draw everything again twice a second.
+    inside.visuals_mut().text_cursor.blink = false;
     inside.add(egui::TextEdit::singleline(typed).id(id).frame(egui::Frame::NONE).margin(egui::Margin::ZERO).font(medium(14.0)).text_color(TEXT).hint_text(egui::RichText::new(hint).font(medium(14.0)).color(QUIET)).desired_width(f32::INFINITY));
     if any && icon_button(ui, field.right_center() - vec2(19.0, 0.0), 26.0, Icon::Cross, "Clear what’s typed").clicked() { typed.clear() }
 }
@@ -399,12 +401,20 @@ impl App {
         } else {
             list.extend(self.closer.picked.iter().map(|(path, size)| (path.clone(), *size, None)));
         }
+        // What each of them was when it was listed.
+        let was = |path: &Path| {
+            let drive = &self.looks.get(&letter)?.drive;
+            let parts = parts_of(path, &drive.root);
+            let (name, above) = parts.split_last()?;
+            drive.folders[drive.find(above)?].files.iter().find(|file| file.name == *name).map(|file| (file.long, file.changed))
+        };
+        let seen: Vec<(PathBuf, u64, u64)> = list.iter().map(|(path, ..)| { let (long, changed) = was(path).unwrap_or_default(); (path.clone(), long, changed) }).collect();
         self.closer.going = true;
         self.aside(move |machine| {
             let ends = if twice {
                 list.iter().map(|(path, _, stays)| stays.as_ref().map_or_else(|| machine.recycle(path), |stays| machine.recycle_twin(path, stays))).collect()
             } else {
-                machine.recycle_all(&list.iter().map(|(path, ..)| path.clone()).collect::<Vec<_>>())
+                machine.recycle_seen(&seen)
             };
             News::Gone(letter, list.into_iter().zip(ends).map(|((path, size, _), end)| (path, size, end)).collect())
         });
@@ -574,7 +584,7 @@ impl App {
             write_to(&painter, end - vec2(34.0, 0.0), &kinds::size(file.size), medium(13.0), 80.0, QUIET.lerp_to_gamma(TEXT, 0.35));
             let size = file.size;
             // It comes with the pointer, and is asked about after the row, so that it's the one that's pressed.
-            if (answer.hovered() || ui.rect_contains_pointer(rect)) && icon_button(ui, end - vec2(124.0, 0.0), 30.0, Icon::Folder, "Show in its folder").clicked() {
+            if ui.rect_contains_pointer(rect.shrink2(vec2(0.0, 1.0))) && icon_button(ui, end - vec2(124.0, 0.0), 30.0, Icon::Folder, "Show in its folder").clicked() {
                 show = Some(path);
                 continue;
             }
@@ -697,12 +707,13 @@ impl App {
                     draw(&painter, end, Icon::Shield, 17.0 * (0.7 + 0.3 * stays), 1.6, GREEN.gamma_multiply(stays));
                     write_to(&painter, end - vec2(18.0, 0.0), "Stays", medium(13.0), 60.0, GREEN.gamma_multiply(stays));
                 }
-                if inside.rect_contains_pointer(line) && icon_button(&inside, end - vec2(74.0, 0.0), 28.0, Icon::Folder, "Show in its folder").clicked() { show = Some(path.clone()) }
+                if inside.rect_contains_pointer(line.shrink2(vec2(0.0, 0.5))) && icon_button(&inside, end - vec2(74.0, 0.0), 28.0, Icon::Folder, "Show in its folder").clicked() { show = Some(path.clone()) }
                 else if answer.clicked() { toggled = Some((path.clone(), group.size, picked, left)) }
             }
         }
         let can = kinds::size(spare(&groups));
-        let every: Vec<(PathBuf, u64)> = groups.iter().flat_map(|group| twins::extra(&group.paths).into_iter().map(|at| (group.paths[at].clone(), group.size))).collect();
+        // There can be thousands, so they're only gathered when they're asked for.
+        let some = groups.iter().any(|group| !twins::extra(&group.paths).is_empty());
         self.closer.twins.insert(letter, groups);
         if let Some(path) = show { self.machine.show(&path) }
         if let Some((path, size, picked, left)) = toggled.filter(|_| !self.closer.going) {
@@ -716,8 +727,10 @@ impl App {
             if let Some(panel) = &mut self.panel { panel.sure = false }
             self.sound(Sound::Tick);
         }
-        if self.footer(ui, room, (&format!("{can} is there twice"), "One of each always stays"), (!every.is_empty()).then_some("Pick the sure ones")) {
-            self.closer.picked.extend(every);
+        if self.footer(ui, room, (&format!("{can} is there twice"), "One of each always stays"), some.then_some("Pick the sure ones")) {
+            for group in self.closer.twins.get(&letter).into_iter().flatten() {
+                self.closer.picked.extend(twins::extra(&group.paths).into_iter().map(|at| (group.paths[at].clone(), group.size)));
+            }
             self.sound(Sound::Tick);
         }
     }
@@ -743,9 +756,11 @@ impl App {
         let Some(look) = self.looks.get(&letter) else { return vec![] };
         let drive = &look.drive;
         let mut lines = vec![];
-        let folder = |deep: usize, at: usize, name: String, size: u64, kind: Sort, beside: String, game: bool| {
+        // A folder can be in the list twice, under what it holds and among everything: what it's under tells them apart.
+        let key = |above: &Line, path: &Path| format!("{} {}", above.key, path.display());
+        let folder = |above: &Line, at: usize, name: String, size: u64, kind: Sort, beside: String, game: bool| {
             let path = drive.path(at);
-            Line { deep, key: format!("{deep}{}", path.display()), name, beside, size, kind, what: What::Folder(path, Some(at), game) }
+            Line { deep: above.deep + 1, key: key(above, &path), name, beside, size, kind, what: What::Folder(path, Some(at), game) }
         };
         let mut kinds_now: Vec<Sort> = kinds::ALL.into_iter().filter(|kind| drive.folders[0].sizes[*kind as usize] >= 1 << 20).collect();
         kinds_now.sort_by_key(|kind| std::cmp::Reverse(drive.folders[0].sizes[*kind as usize]));
@@ -760,7 +775,7 @@ impl App {
                 let mut within = |path: &Path, at: Option<usize>, below: &mut Vec<Line>| {
                     let Some(list) = self.closer.lists.get(path).and_then(Option::as_ref) else {
                         ask.push((path.to_owned(), at));
-                        below.push(Line { deep, key: format!("wait {}", path.display()), name: "Looking".into(), beside: String::new(), size: 0, kind: line.kind, what: What::Waiting });
+                        below.push(Line { deep, key: format!("wait {}", line.key), name: "Looking".into(), beside: String::new(), size: 0, kind: line.kind, what: What::Waiting });
                         return;
                     };
                     let parts = parts_of(path, &drive.root);
@@ -777,7 +792,7 @@ impl App {
                             None => kinds::of_file(&entry.name),
                         });
                         let size = at.map_or(entry.room, |at| drive.folders[at].total());
-                        below.push(Line { deep, key: format!("{deep}{}", own.display()), name: entry.name.clone(), beside: String::new(), size, kind, what: if entry.folder { What::Folder(own, at, false) } else { What::File(own) } });
+                        below.push(Line { deep, key: key(&line, &own), name: entry.name.clone(), beside: String::new(), size, kind, what: if entry.folder { What::Folder(own, at, false) } else { What::File(own) } });
                     }
                     below.sort_by_key(|line| std::cmp::Reverse(line.size));
                 };
@@ -789,7 +804,7 @@ impl App {
                             let mut above = drive.parts(at);
                             above.pop();
                             let name = game.map_or_else(|| drive.folders[at].name.clone(), |game| game.name.clone());
-                            below.push(folder(deep, at, name, drive.folders[at].total(), *kind, if game.is_some() || above.is_empty() { String::new() } else { place(&above) }, game.is_some()));
+                            below.push(folder(&line, at, name, drive.folders[at].total(), *kind, if game.is_some() || above.is_empty() { String::new() } else { place(&above) }, game.is_some()));
                         }
                         if rest >= 10 << 20 { below.push(Line { deep, key: format!("rest {}", kind.name()), name: "Here and there".into(), beside: String::new(), size: rest, kind: *kind, what: What::Rest }) }
                     }
@@ -1043,7 +1058,7 @@ impl App {
         let than = match long { 0 => "than earlier today".into(), 1 => "than yesterday".into(), 7 => "than a week ago".into(), 28..=32 => "than a month ago".into(), many => format!("than {} ago", plural(many, "day")) };
         write_to(ui.painter(), pos2(top.right() - 18.0, top.top() + 29.0), &than, medium(13.0), 200.0, QUIET);
         // How full it was, from then until now.
-        let mut points: Vec<(u64, u64)> = look.days.iter().filter(|day| day.at >= then.at).map(|day| (day.at, day.used)).collect();
+        let mut points: Vec<(u64, u64)> = look.days.iter().filter(|day| (then.at..=now).contains(&day.at)).map(|day| (day.at, day.used)).collect();
         points.push((now, used));
         let graph = Rect::from_min_max(top.min + vec2(18.0, 54.0), top.max - vec2(18.0, 34.0));
         let (low, high) = points.iter().fold((u64::MAX, 0), |(low, high), (_, used)| (low.min(*used), high.max(*used)));
@@ -1119,10 +1134,17 @@ impl App {
     /// Goes through one drive quietly if its sizes are due to be remembered, so that what grew is known without anyone looking.
     pub(super) fn remember_if_due(&mut self) {
         let days = u64::from(self.prefs.remember_days);
-        if days == 0 || self.looking.is_some() || self.machine.pretends() || self.busy.load(Ordering::Relaxed) > 0 { return }
+        if days == 0 || self.looking.is_some() || self.readying.is_some() { return }
         let now = self.now();
         let due = self.machine.drives(false).into_iter().find(|space| !space.loose && grew::load(&self.folder, space.letter).iter().map(|day| day.at).filter(|at| *at <= now).max().is_none_or(|last| now.saturating_sub(last) + 3600 >= days * DAY));
         let Some(space) = due else { return };
+        if self.prefs.keep_maps {
+            // Getting a drive ready remembers it too, so one look does for both.
+            self.looked.remove(&space.letter);
+            self.see_drives();
+            return self.get_ready();
+        }
+        if self.machine.pretends() || self.busy.load(Ordering::Relaxed) > 0 { return }
         let folder = self.folder.clone();
         self.aside(move |machine| {
             if let Some(drive) = machine.look(space.letter, Speed::Gentle, &Progress::default()) { remember(&folder, space.letter, &drive, now, space.used()); }

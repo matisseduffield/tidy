@@ -1,6 +1,7 @@
 //! Finding files by what someone types: parts of a name, an ending, a size or an age.
 
-use crate::{kinds::{self, Kind}, scan::{Drive, Held}, tiles};
+use crate::{kinds::{self, Kind}, listing, scan::{Drive, Held}, tiles};
+use std::{collections::HashMap, path::{Path, PathBuf}};
 
 const DAY: u64 = 86_400;
 
@@ -136,6 +137,20 @@ pub fn is_personal(drive: &Drive, (at, file): Spot) -> bool {
 pub fn untouched(drive: &Drive, since: u64) -> Vec<Spot> {
     let dated = |(at, file): &Spot| !is_unset(drive.folders[*at].files[*file].changed);
     files(drive, &Wish { before: Some(since), ..Default::default() }, |_, _| true, Order::Size).into_iter().filter(|spot| dated(spot) && is_personal(drive, *spot)).collect()
+}
+
+/// Which of these files are still as long as they were and weren't changed since. It's asked the way it was the first time: opening a file
+/// can say something else than the folder it's in.
+pub fn unchanged(files: &[(PathBuf, u64, u64)]) -> Vec<bool> {
+    let mut folders: HashMap<&Path, HashMap<String, (u64, u64)>> = HashMap::new();
+    for above in files.iter().filter_map(|(path, ..)| path.parent()) {
+        folders.entry(above).or_insert_with(|| {
+            let mut inside = HashMap::new();
+            let _ = listing::each(above, |entry| if !entry.folder { inside.insert(entry.name, (entry.size, entry.changed)); });
+            inside
+        });
+    }
+    files.iter().map(|(path, long, changed)| path.parent().zip(path.file_name()).and_then(|(above, name)| folders[above].get(&*name.to_string_lossy())) == Some(&(*long, *changed))).collect()
 }
 
 /// Whether a clock that was never set gave this date. A camera without one begins at 1980, 2000 or so with every battery, and its new

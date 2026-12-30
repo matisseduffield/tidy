@@ -29,6 +29,8 @@ mod backup_page;
 mod closer_page;
 mod find_page;
 mod map_art;
+#[cfg(test)]
+mod monkey_tests;
 mod parts;
 #[cfg(test)]
 mod pictures;
@@ -70,8 +72,8 @@ enum News {
     Removed(PathBuf, Taken, Result<(), String>),
     Weighed(HashMap<String, Weight>),
     Checked(settings::Found),
-    /// The names of everything that can be found, and when each game was last played. None if it was stopped.
-    Gathered(Option<(Box<tidy::find::Index>, HashMap<u32, u64>)>),
+    /// The names of everything that can be found, and when each game was last played. Also whether it was stopped.
+    Gathered(Arc<std::sync::atomic::AtomicBool>, (Box<tidy::find::Index>, HashMap<u32, u64>)),
     Face(String, Option<u32>, Option<image::RgbaImage>),
     Opened(String, Result<(), String>),
     Offers(Vec<tidy::backup::Offer>),
@@ -89,6 +91,8 @@ enum News {
     Gone(char, Vec<(PathBuf, u64, Result<(), String>)>),
     Listed(PathBuf, Vec<tidy::listing::Entry>),
     Apps(Vec<tidy::apps::App>),
+    /// What one of them takes up.
+    Whole(String, Vec<tidy::apps::Left>),
     /// What came of uninstalling one.
     Ended(tidy::apps::App, tidy::apps::Ended),
     ClearedLeft(Vec<(tidy::apps::Kind, u64, Result<(), String>)>),
@@ -112,7 +116,8 @@ struct Played {
     at: usize,
     game: Option<Game>,
     name: String,
-    art: Option<image::RgbaImage>,
+    art: Option<Arc<Packed>>,
+    /// Only while the window is open.
     texture: Option<Face>,
 }
 
@@ -176,6 +181,8 @@ pub struct App {
     installed: apps_page::Installed,
     /// How many things are being done on the side.
     busy: Arc<std::sync::atomic::AtomicUsize>,
+    /// Whether the icon was pressed somewhere else than what's written down.
+    elsewhere: bool,
 
     page: Page,
     /// The page that was drawn last, to see it turn.
@@ -304,6 +311,7 @@ impl App {
             closer: Default::default(),
             installed: Default::default(),
             busy: Default::default(),
+            elsewhere: false,
             page: Page::Main,
             drawn: Page::Main,
             entering: None,
@@ -345,7 +353,13 @@ impl App {
 
     /// Which drives there are now, and where copies can go.
     fn see_drives(&mut self) {
-        self.spaces = self.machine.drives(self.prefs.usb);
+        let before = std::mem::replace(&mut self.spaces, self.machine.drives(self.prefs.usb));
+        // A stick that isn't the same any more may be another one, and what's known is about the one before.
+        for gone in before.iter().filter(|space| space.loose && !self.spaces.contains(space)) {
+            self.looks.remove(&gone.letter);
+            self.newer.remove(&gone.letter);
+            self.closer.twins.remove(&gone.letter);
+        }
         self.doubt();
         self.see_kit();
     }
@@ -421,7 +435,7 @@ impl App {
         let (used, loose) = self.spaces.iter().find(|space| space.letter == letter).map_or((0, true), |space| (space.used(), space.loose));
         self.looked.insert(letter, (Instant::now(), used));
         // Pictures that are there already needn't be read again.
-        let drawn: HashSet<u32> = self.looks.get(&letter).into_iter().flat_map(|look| &look.games).filter(|game| game.texture.is_some()).filter_map(|game| Some(game.game.as_ref()?.app)).collect();
+        let read: HashMap<u32, Arc<Packed>> = self.looks.get(&letter).into_iter().flat_map(|look| &look.games).filter_map(|game| Some((game.game.as_ref()?.app, game.art.clone()?))).collect();
         self.aside(move |machine| {
             let found = machine.look(letter, speed, &progress);
             if found.is_none() && !progress.stop.load(Ordering::Relaxed) {
@@ -438,13 +452,12 @@ impl App {
                     let game = known.iter().find(|game| steam::same(&game.folder, &folder)).cloned();
                     let name = game.as_ref().map_or_else(|| drive.folders[at].name.clone(), |game| game.name.clone());
                     // The biggest get a tile of their own, and more of them are inside.
-                    let is_drawn = game.as_ref().is_some_and(|game| drawn.contains(&game.app));
-                    if is_drawn { left = left.saturating_sub(1) }
-                    let art = game.as_ref().filter(|_| left > 0 && !is_drawn).and_then(|game| machine.art(game.app)).map(|art| {
-                        left -= 1;
+                    let art = game.as_ref().filter(|_| left > 0).and_then(|game| read.get(&game.app).cloned().or_else(|| {
                         // The smaller ones never get a big tile.
-                        parts::fitting(art, if left + 10 > COVERS { 1000 } else { 620 })
-                    });
+                        let art = fitting(machine.art(game.app)?, if left + 9 > COVERS { 1000 } else { 620 });
+                        Packed::of(&art, Some(game.app)).map(Arc::new)
+                    }));
+                    if art.is_some() { left -= 1 }
                     Played { at, game, name, art, texture: None }
                 }).collect();
                 Box::new(Look { games, drive, days })
@@ -468,13 +481,21 @@ impl App {
     fn take_look(&mut self, letter: char, mut look: Box<Look>) {
         let mut known: HashMap<u32, Face> = self.looks.remove(&letter).into_iter().flat_map(|look| look.games).filter_map(|game| Some((game.game?.app, game.texture?))).collect();
         for game in &mut look.games {
-            let app = game.game.as_ref().map(|game| game.app);
-            game.texture = game.art.take().map(|art| Face::new(&self.ctx, &art, app)).or_else(|| known.remove(&app?));
+            game.texture = game.game.as_ref().and_then(|game| known.remove(&game.app));
         }
         self.looks.insert(letter, *look);
         self.add_up(letter);
         self.size_apps();
         self.machine.rest();
+    }
+
+    /// Gets the pictures of the games on this drive ready to be seen, unless they are.
+    fn dress(&mut self, letter: char) {
+        let Some(look) = self.looks.get_mut(&letter) else { return };
+        let (mut bare, art): (Vec<_>, Vec<_>) = look.games.iter_mut().filter(|game| game.texture.is_none()).filter_map(|game| Some((&mut game.texture, game.art.clone()?))).unzip();
+        if bare.is_empty() { return }
+        let art: Vec<&Packed> = art.iter().map(|art| &**art).collect();
+        for (texture, face) in bare.iter_mut().zip(Packed::show(&self.ctx, &art)) { **texture = face }
     }
 
     /// What went may have been on any of them.
@@ -493,6 +514,11 @@ impl App {
             self.stop_readying();
         }
         self.get_ready();
+    }
+
+    /// Counted from its end: a big slow drive can take longer than after how long it's looked at again, and that would never stop.
+    fn has_looked(&mut self, letter: char) {
+        if let Some((at, _)) = self.looked.get_mut(&letter) { *at = Instant::now() }
     }
 
     fn stop_readying(&mut self) {
@@ -521,22 +547,28 @@ impl App {
                     self.ask_again();
                 }
                 News::Starts(starts) => {
-                    (self.starts, self.known.1, self.asked) = (starts, true, self.asked.saturating_sub(1));
-                    self.faces.clear();
-                    self.sort_starts();
+                    self.asked = self.asked.saturating_sub(1);
+                    // The same here: one of them may have been switched since.
+                    if self.fresh.is_some() {
+                        (self.starts, self.known.1) = (starts, true);
+                        self.faces.clear();
+                        self.sort_starts();
+                    }
                     self.ask_again();
                 }
                 News::Looked(letter, progress, Some(look)) if self.looking.as_ref().is_some_and(|(_, now)| Arc::ptr_eq(now, &progress)) => {
                     self.take_look(letter, look);
                     self.looking = None;
-                    // Someone may have gone on to another page meanwhile.
-                    if let Some(panel) = self.panel.as_mut().filter(|panel| panel.section == window::Section::Drives) {
+                    self.has_looked(letter);
+                    // Someone may have gone on to another page or drive meanwhile.
+                    if let Some(panel) = self.panel.as_mut().filter(|panel| panel.section == window::Section::Drives && panel.letter == letter) {
                         panel.start_over(&self.ctx);
                     }
                     self.get_ready();
                 }
                 News::Looked(letter, progress, Some(look)) if self.readying.as_ref().is_some_and(|(_, now, _)| Arc::ptr_eq(now, &progress)) => {
                     self.readying = None;
+                    self.has_looked(letter);
                     // One that went, or that couldn't be read just then, takes nothing away.
                     if !look.drive.root.as_os_str().is_empty() {
                         self.newer.insert(letter, look);
@@ -589,7 +621,7 @@ impl App {
                     self.keep_prefs();
                     self.fresh = None;
                 }
-                News::Gathered(found) => self.gathered(found),
+                News::Gathered(stop, found) => self.gathered(&stop, found),
                 News::Face(id, app, face) => {
                     let texture = face.map(|face| Face::new(&self.ctx, &face, app));
                     self.logos.insert(id, texture);
@@ -615,6 +647,7 @@ impl App {
                 News::Gone(letter, ends) => self.went(letter, ends),
                 News::Listed(path, list) => self.listed(path, list),
                 News::Apps(apps) => self.seen_apps(apps),
+                News::Whole(id, whole) => { self.installed.wholes.insert(id, whole); }
                 News::Ended(app, end) => self.app_ended(app, end),
                 News::ClearedLeft(ends) => self.cleared_left(ends),
                 News::Remembered => {}
@@ -636,11 +669,11 @@ impl App {
                     self.machine.is_up();
                     motion::settle(self.prefs.still);
                     self.page = if event == (Event::Opened { menu: true }) { Page::Menu } else { Page::Main };
+                    // The window may be open. It makes room for this.
+                    if self.panel.take().is_some() {
+                        self.put_away();
+                    }
                     if event == Event::Keys {
-                        // The window may be open. It makes room for this.
-                        if self.panel.take().is_some() {
-                            self.put_away();
-                        }
                         self.size = Vec2::ZERO;
                         self.begin_find();
                     }
@@ -651,11 +684,10 @@ impl App {
                     self.see_along();
                     self.refresh(false);
                     self.get_ready();
+                    // Written down once it closes: saving takes a moment, and the popup would come that much later.
                     let here = platform::anchor();
-                    if self.prefs.anchor != here {
-                        self.prefs.anchor = here;
-                        self.keep_prefs();
-                    }
+                    self.elsewhere |= self.prefs.anchor != here;
+                    self.prefs.anchor = here;
                 }
                 Event::Shown => {
                     self.unseen = false;
@@ -665,18 +697,22 @@ impl App {
                 }
                 Event::Beside if self.panel.is_some() => {}
                 Event::Beside => self.close(),
-                Event::Closed => self.put_away(),
+                Event::Closed => {
+                    self.put_away();
+                    if self.elsewhere { self.keep_prefs() }
+                }
                 Event::Due => {
                     self.machine.is_up();
                     // It's awake now anyway, so a lost icon never stays away for long.
                     platform::check_icon();
+                    // Before anything else begins, as it waits for a moment when nothing else is going on.
+                    self.remember_if_due();
                     let first = std::mem::take(&mut self.to_weigh);
                     if first {
                         self.aside(|machine| News::Weighed(machine.weigh()));
                     }
                     self.check();
                     self.copy_if_due();
-                    self.remember_if_due();
                     if self.prefs.keys != tidy::prefs::Keys::None {
                         // So that everything's there at the first press.
                         self.gather();
@@ -704,7 +740,9 @@ impl App {
         const AGAIN: Duration = Duration::from_secs(3);
         if self.tried.is_none_or(|at| at.elapsed() > AGAIN) {
             self.tried = Some(Instant::now());
-            if no_prefs {
+            // Reading one waits a second for it, and that would hold up everything that's seen.
+            let opens = |path: &Path| !matches!(std::fs::File::open(path), Err(why) if why.kind() != std::io::ErrorKind::NotFound);
+            if no_prefs && opens(&prefs) {
                 let found = Prefs::load(&prefs);
                 if !disk::is_shut(&prefs) {
                     self.prefs = found;
@@ -713,9 +751,10 @@ impl App {
                     platform::set_anchor(self.prefs.anchor);
                     platform::listen_for(self.prefs.keys.codes());
                     self.refresh(true);
+                    self.watch();
                 }
             }
-            if no_kept {
+            if no_kept && opens(&kept) {
                 let found = tidy::backup::Kept::load(&kept);
                 if !disk::is_shut(&kept) {
                     self.keeping.kept = found.unwrap_or_default();
@@ -731,6 +770,7 @@ impl App {
         if platform::is_aside() {
             return;
         }
+        self.elsewhere = false;
         if let Err(why) = self.prefs.save(&self.folder.join("settings.json")) {
             self.say_bad(format!("Not saved. {why}"));
         }
@@ -903,13 +943,6 @@ impl App {
     }
 
     /// At the bottom of the popup, and beside the title of the big window: the tiles there reach down to its edge.
-    /// How much a message is there right now, for what makes room for it.
-    fn toasting(&self) -> f32 {
-        let Some(toast) = &self.toast else { return 0.0 };
-        let gone = toast.since.elapsed().as_secs_f32();
-        (gone / 0.12).min((toast.long() - gone) / 0.2).clamp(0.0, 1.0)
-    }
-
     fn draw_toast(&mut self, ui: &egui::Ui, area: Rect, up: bool) {
         let Some(toast) = &self.toast else { return };
         let long = toast.long();
@@ -918,7 +951,8 @@ impl App {
             self.toast = None;
             return;
         }
-        ui.ctx().request_repaint_after(Duration::from_secs_f32((long - 0.2 - gone).max(0.016)));
+        // It moves while it comes and while it goes.
+        ui.ctx().request_repaint_after(Duration::from_secs_f32(if gone < 0.14 && !motion::calm() { 0.0 } else { (long - 0.2 - gone).max(0.016) }));
         let there = if motion::calm() { 1.0 } else { motion::ease(gone / 0.14).min((long - gone) / 0.2).clamp(0.0, 1.0) };
         let mut painter = ui.painter().clone();
         painter.multiply_opacity(there);
@@ -943,10 +977,13 @@ impl App {
         } else {
             self.window.hide();
         }
+        if self.elsewhere { self.keep_prefs() }
     }
 
     fn put_away(&mut self) {
         (self.had_focus, self.open) = (false, false);
+        // It goes on by itself while it's hidden. What was being held must not, as nobody hears it being let go now.
+        self.ctx.input_mut(|i| i.pointer = Default::default());
         self.updates.seen();
         // Nobody's waiting for it any more. It still ends what it's at, so that it's there next time.
         if self.prefs.keep_maps {
@@ -962,6 +999,11 @@ impl App {
         self.closer.leave();
         self.closer.typed.clear();
         self.installed.put_away();
+        self.looks.values_mut().flat_map(|look| &mut look.games).for_each(|game| game.texture = None);
+        map_art::let_go(&self.ctx);
+        self.installed.faces.clear();
+        // The ones that were found lately are kept, so that they're there at once, but not all that were ever seen.
+        if self.logos.values().flatten().map(Face::takes).sum::<usize>() > 8 << 20 { self.logos.clear() }
         if !self.prefs.keep_maps {
             self.looks.clear();
             self.newer.clear();
@@ -1006,6 +1048,9 @@ impl App {
 
     fn quit(&mut self) {
         self.window.hide();
+        // That would end the tests themselves.
+        #[cfg(test)]
+        if monkey_tests::STAYS.load(Ordering::Relaxed) { return }
         // Not while something's being put back.
         popup::ending::leave()
     }

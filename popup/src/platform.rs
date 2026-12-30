@@ -254,7 +254,7 @@ impl Window {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         let window = match cc.window_handle().map(|h| h.as_raw()) {
             Ok(RawWindowHandle::Win32(h)) => Self(h.hwnd.get()),
-            _ => Self(0),
+            _ => Self(crate::run::window()),
         };
         // It draws its own corners, edge and shadow.
         let (square, none) = (DWMWCP_DONOTROUND, DWMWA_COLOR_NONE);
@@ -448,10 +448,12 @@ impl Window {
         self.stay_out();
         // The settings may have been minimised when the keys were pressed.
         self.unminimise();
-        unsafe { ShowWindow(self.hwnd(), SW_SHOW) };
-        self.place(None);
+        // Before it's shown: the app's thread may draw right away, and if that was all there was to draw, it says the size only once.
         *COMING.lock().unwrap() = Some(Coming { asked: unsafe { GetTickCount64() }, sized: None });
+        unsafe { ShowWindow(self.hwnd(), SW_SHOW) };
+        // At once, so that nothing typed goes elsewhere: the next one waits for the app's thread, which may be busy with its first picture.
         self.front();
+        self.place(None);
         if !later(UNCLOAK, 90) {
             self.cloak(false);
         }
@@ -468,7 +470,10 @@ impl Window {
             let screen = here();
             let (x, y) = screen.put(&screen.aim(None, anchor()), (w, h));
             if size.is_none() || (now.left, now.top, now.right - now.left, now.bottom - now.top) != (x, y, w, h) {
-                SetWindowPos(self.hwnd(), HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+                // One that's seen gets another size along with the picture for it.
+                if (now.right - now.left, now.bottom - now.top) == (w, h) || !crate::run::goes([x, y, w, h]) {
+                    SetWindowPos(self.hwnd(), HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+                }
             }
             if size.is_some()
                 && let Some(coming) = COMING.lock().unwrap().as_mut()
@@ -569,8 +574,14 @@ pub fn left_menu() {
 fn clicked(shell: &Shell, menu: bool) {
     let window = shell.window;
     if SPREAD.load(Relaxed) {
-        window.show();
-        return;
+        if !menu {
+            window.show();
+            return;
+        }
+        // The menu comes from the same window, so the settings make way for it. Minimised, they'd take it along.
+        window.cloak(true);
+        window.unminimise();
+        window.gather();
     }
     unsafe {
         // The click already took the focus, which closed the popup: that was the whole point of it.
@@ -597,8 +608,13 @@ fn open(shell: &Shell, menu: bool) {
     }
     MENU.store(menu, Relaxed);
     watch();
-    (shell.tell)(Event::Opened { menu });
+    // First of all it has to be in front: what's typed until then goes to the program before it. So the app waits, and hears of it before
+    // anything that was typed.
+    crate::run::soon();
+    crate::run::hold(true);
     shell.window.show();
+    (shell.tell)(Event::Opened { menu });
+    crate::run::hold(false);
 }
 
 /// Its keys were pressed. Pressed again they put it away.
@@ -610,12 +626,16 @@ fn keyed(shell: &Shell) {
     }
     MENU.store(false, Relaxed);
     watch();
-    (shell.tell)(Event::Keys);
+    // As in `open`.
+    crate::run::soon();
+    crate::run::hold(true);
     if SPREAD.load(Relaxed) {
         // It has the window put away first, or this would be about the settings.
         shell.window.gather();
     }
     shell.window.show();
+    (shell.tell)(Event::Keys);
+    crate::run::hold(false);
 }
 
 /// Finds the copy that's running already.
@@ -903,6 +923,8 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
     let Some(shell) = SHELL.get() else { return unsafe { DefWindowProcW(hwnd, message, w, l) } };
     match message {
         TRAY => match l as u32 {
+            // Whoever points at the icon is about to press it.
+            WM_MOUSEMOVE => crate::run::soon(),
             WM_LBUTTONUP => clicked(shell, false),
             WM_RBUTTONUP => clicked(shell, true),
             WM_MBUTTONUP => (shell.tell)(Event::Middle),
@@ -1101,7 +1123,7 @@ pub fn follow_move() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// This test is also the programs in it, when it's started with a word for what they do.
@@ -1243,7 +1265,7 @@ mod tests {
     static STARTING: Mutex<()> = Mutex::new(());
 
     /// One test at a time: there's one window in front, and one popup being watched.
-    static TURN: Mutex<()> = Mutex::new(());
+    pub(crate) static TURN: Mutex<()> = Mutex::new(());
 
     /// Windows that belong to another thread, as the popup does. They wait off to the side, and aren't shown yet.
     fn made_elsewhere(name: &str, many: usize) -> Vec<Window> {
@@ -1394,7 +1416,12 @@ mod tests {
             assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stdout));
             return;
         }
+        /// Draws only once, the moment it's shown, and then has nothing more to draw.
+        static ONCE: AtomicBool = AtomicBool::new(false);
         unsafe extern "system" fn app(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if message == WM_SHOWWINDOW && w != 0 && ONCE.swap(false, Relaxed) {
+                Window(hwnd as isize).place(Some((360, 386)));
+            }
             unsafe { DefWindowProcW(hwnd, message, w, l) }
         }
         /// Lets the window's thread answer for so long, or until this has been said.
@@ -1445,6 +1472,13 @@ mod tests {
             HIDDEN_AT.store(0, Relaxed);
             PostMessageW(tray_window(), OPEN, 0, 0);
             assert!(go_on(&heard, Event::Shown, 4000));
+
+            // One that said it right away, before Windows was done showing it, was heard.
+            popup.hide();
+            HIDDEN_AT.store(0, Relaxed);
+            ONCE.store(true, Relaxed);
+            PostMessageW(tray_window(), OPEN, 0, 0);
+            assert!(go_on(&heard, Event::Shown, 700), "it only says so once");
         }
     }
 }

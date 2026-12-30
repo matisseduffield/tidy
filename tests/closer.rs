@@ -176,6 +176,13 @@ fn days_are_kept_as_long_as_they_are_of_use() {
     }
     grew::save(&made.0, 'C', &days).unwrap();
     assert_eq!(grew::load(&made.0, 'C'), days);
+    // The same folder on two days, and its name only once.
+    let day = |at: u64| Day { at, used: 5, sizes: [("Users/sam".into(), at), (format!("only {at}").into(), 2)].into() };
+    grew::save(&made.0, 'D', &[day(1), day(2)]).unwrap();
+    let back = grew::load(&made.0, 'D');
+    assert_eq!(back, [day(1), day(2)]);
+    let name = |day: &Day| day.sizes.get_key_value("Users/sam").unwrap().0.clone();
+    assert!(std::sync::Arc::ptr_eq(&name(&back[0]), &name(&back[1])));
     grew::forget(&made.0);
     assert!(grew::load(&made.0, 'C').is_empty());
     // The first look has nothing to compare with.
@@ -254,4 +261,43 @@ fn a_drive_that_went_away_is_not_taken_for_an_empty_one() {
     let made = Made::new("went");
     assert!(scan::drive(&made.0.join("not there"), 2, &Progress::default()).is_none());
     assert!(scan::drive(&made.0, 2, &Progress::default()).is_some());
+}
+
+#[test]
+fn a_clock_that_was_wrong_once_takes_no_days_away() {
+    let mut days = vec![];
+    for at in 0..40u64 { grew::add(&mut days, Day { at: NOW + at * DAY, used: at, ..Default::default() }) }
+    let (before, now) = (days.clone(), NOW + 40 * DAY);
+    // An empty battery makes it 2001, and another time it's years ahead.
+    for wrong in [1_000_000_000, NOW + 900 * DAY] {
+        for later in [0, DAY] { grew::add(&mut days, Day { at: wrong + later, used: 5, ..Default::default() }) }
+        grew::add(&mut days, Day { at: now, used: 40, ..Default::default() });
+        assert_eq!(days.last().unwrap().at, now);
+        assert_eq!(grew::since(&days, 30, now), grew::since(&before, 30, now), "{wrong}");
+        days = before.clone();
+    }
+    // If it was wrong from the first day on, the right one is believed after a week.
+    let mut days: Vec<Day> = (0..3).map(|at| Day { at: NOW + (900 + at) * DAY, ..Default::default() }).collect();
+    for at in 0..9 { grew::add(&mut days, Day { at: NOW + at * DAY, ..Default::default() }) }
+    assert_eq!((days.len(), days[8].at), (9, NOW + 8 * DAY));
+}
+
+/// Someone may go on working with a file while it's in the list of those that can go.
+#[test]
+fn what_changed_since_it_was_listed_stays() {
+    let made = Made::new("since");
+    let names = ["same.zip", "longer.zip", "newer.zip", "gone.zip", "folder.zip", "Straße \u{130}.zip"];
+    for name in names { made.file(&format!("old/{name}"), &[7; 2 << 20]); }
+    let drive = tidy::scan::drive(&made.0, 2, &Progress::default()).unwrap();
+    let mut seen: Vec<(PathBuf, u64, u64)> = drive.folders.iter().enumerate().flat_map(|(at, folder)| folder.files.iter().map(move |file| (at, file))).map(|(at, file)| (drive.path(at).join(&file.name), file.long, file.changed)).collect();
+    seen.sort();
+    assert_eq!(tidy::sift::unchanged(&seen), [true; 6]);
+    let at = |name: &str| made.0.join("old").join(name);
+    let write = |name: &str, bytes: &[u8]| { use std::io::Write; fs::File::options().append(true).open(at(name)).unwrap().write_all(bytes).unwrap() };
+    write("longer.zip", b"more");
+    fs::File::options().write(true).open(at("newer.zip")).unwrap().set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60)).unwrap();
+    for name in ["gone.zip", "folder.zip"] { fs::remove_file(at(name)).unwrap() }
+    fs::create_dir(at("folder.zip")).unwrap();
+    let stays: Vec<String> = seen.iter().zip(tidy::sift::unchanged(&seen)).filter(|(_, same)| *same).map(|((path, ..), _)| path.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    assert_eq!(stays, ["Straße \u{130}.zip", "same.zip"]);
 }

@@ -17,7 +17,7 @@ fn drawing(ctx: &egui::Context, kind: Kind) -> TextureHandle {
         Kind::Photos => ("photos", include_bytes!("../../assets/map/photos.png")),
         Kind::Other => ("other", include_bytes!("../../assets/map/other.png")),
     };
-    let id = Id::unique(("drawing", name));
+    let id = kept_as(name);
     ctx.data(|d| d.get_temp::<TextureHandle>(id)).unwrap_or_else(|| {
         let dots = image::load_from_memory(bytes).expect("a drawing that comes with the app").into_rgba8();
         let dots = egui::ColorImage::from_rgba_unmultiplied([dots.width() as usize, dots.height() as usize], dots.as_raw());
@@ -26,6 +26,13 @@ fn drawing(ctx: &egui::Context, kind: Kind) -> TextureHandle {
         ctx.data_mut(|d| d.insert_temp(id, made.clone()));
         made
     })
+}
+
+fn kept_as(name: &str) -> Id { Id::unique(("drawing", name)) }
+
+/// Half a megabyte each, and only seen in the window.
+pub(super) fn let_go(ctx: &egui::Context) {
+    ctx.data_mut(|d| ["games", "videos", "apps", "windows", "photos", "other"].into_iter().for_each(|name| d.remove::<TextureHandle>(kept_as(name))));
 }
 
 /// A deep colour that's lit from the top right.

@@ -131,19 +131,12 @@ pub(super) fn title(ui: &egui::Ui, room: Rect, words: &str) {
 
 /// The coloured card on top of a page, with a drawing, two lines, and room for buttons at its right.
 pub(super) fn hero(ui: &egui::Ui, room: Rect, icon: Icon, colour: Color32, words: &str, below: &str) -> Rect {
-    hero_with(ui, room, colour, words, below, |painter, tile| {
-        painter.rect_filled(tile, round(14.0), Color32::from_black_alpha(95));
-        draw(painter, tile.center(), icon, 27.0, 1.5, colour.lerp_to_gamma(Color32::WHITE, 0.55));
-    })
-}
-
-/// The same with something else than a drawing.
-pub(super) fn hero_with(ui: &egui::Ui, room: Rect, colour: Color32, words: &str, below: &str, face: impl FnOnce(&Painter, Rect)) -> Rect {
     let rect = Rect::from_min_size(pos2(room.left(), TOP), vec2(room.width(), 84.0));
     let painter = ui.painter();
     coloured(painter, rect, 14.0, colour);
     let tile = Rect::from_min_size(rect.min + vec2(17.0, 17.0), Vec2::splat(50.0));
-    face(painter, tile);
+    painter.rect_filled(tile, round(14.0), Color32::from_black_alpha(95));
+    draw(painter, tile.center(), icon, 27.0, 1.5, colour.lerp_to_gamma(Color32::WHITE, 0.55));
     let left = pos2(tile.right() + 15.0, rect.center().y);
     write(painter, left - vec2(0.0, 10.5), words, bold(17.0), 330.0, TEXT);
     write(painter, left + vec2(0.0, 11.5), below, medium(13.0), 330.0, white(176));
@@ -249,8 +242,8 @@ impl App {
             (Section::Apps, 133.0, Icon::Apps, PINK, "Apps", self.installed.many()),
             (Section::Startup, 169.0, Icon::Rocket, ORANGE, "Startup", if on > 0 { on.to_string() } else { String::new() }),
             (Section::Backup, 205.0, Icon::Shield, TEAL, "Backup", if self.keeping.kept.items.is_empty() { String::new() } else { self.keeping.kept.items.len().to_string() }),
-            (Section::Settings, 464.0, Icon::Sliders, BLUE, "Settings", String::new()),
-            (Section::About, 500.0, Icon::Info, GREY, "About", String::new()),
+            (Section::Settings, 500.0, Icon::Sliders, BLUE, "Settings", String::new()),
+            (Section::About, 536.0, Icon::Info, GREY, "About", String::new()),
         ];
         for (section, top, icon, colour, words, end) in rows {
             let rect = place(top);
@@ -274,17 +267,6 @@ impl App {
                 self.sound(Sound::Page);
             }
         }
-        let rect = place(536.0);
-        let answer = press(ui, rect, Id::unique("quit"), "Quit Tidy");
-        let lit = near(&ctx, &answer);
-        glow(painter, rect, 9.0, 12, lit);
-        focused(painter, rect, 9.0, &answer);
-        let ink = QUIET.lerp_to_gamma(TEXT, lit);
-        draw(painter, rect.left_center() + vec2(20.0, 0.0), Icon::Power, 15.0, 1.5, ink);
-        write(painter, rect.left_center() + vec2(41.0, 0.0), "Quit", medium(14.0), 90.0, ink);
-        if answer.clicked() {
-            self.quit();
-        }
     }
 
     // ------------------------------------------------------------ drives
@@ -294,10 +276,18 @@ impl App {
         let Some(letter) = self.panel.as_ref().map(|panel| panel.letter) else { return };
         let Some(space) = self.spaces.iter().find(|space| space.letter == letter).cloned() else {
             title(ui, room, "Drives");
+            // It went, and the way to the others is on the page of one that's there.
+            if let Some(first) = self.spaces.first().map(|space| space.letter) && let Some(panel) = &mut self.panel {
+                panel.letter = first;
+                panel.start_over(&ctx);
+                panel.close = self.prefs.drives_on.view();
+                self.closer.leave();
+            }
             return;
         };
         let on = self.spaces.iter().position(|other| other.letter == letter).unwrap_or(0);
         let known = self.looks.contains_key(&letter);
+        self.dress(letter);
         let Some(panel) = &self.panel else { return };
         let (view, inside) = (panel.close, panel.path.last().copied().filter(|_| known && panel.close == View::Map));
         // Where this is, and what's there.

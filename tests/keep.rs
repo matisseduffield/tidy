@@ -246,6 +246,34 @@ fn finds_by_any_part_of_a_name() {
     assert_eq!((newest.0[0].name.as_str(), newest.1[0].name.as_str(), newest.1[1].name.as_str()), ("Orbiter", "Orbit notes.pdf", "letter.docx"));
 }
 
+/// The very file, and not another one that's called the same.
+#[test]
+fn a_file_that_is_opened_a_lot_comes_first() {
+    let list: Vec<(String, u64)> = (0..30).map(|n| (format!("Notes {n}/Übung 1.PDF"), 5)).collect();
+    let files = Files::of("C:/Users/sam", &list.iter().map(|(place, at)| (place.as_str(), *at)).collect::<Vec<_>>());
+    let often = files.path((0..files.len()).find(|&at| files.path(at).ends_with("Notes 23/Übung 1.PDF")).unwrap());
+    let index = Index { things: vec![], files };
+    let opened = HashMap::from([(often.to_string_lossy().into_owned(), (3, 1)), ("C:/Users/sam/Else/Übung 1.PDF".into(), (9, 1))]);
+    for typed in ["u", "ubung", "Übung 1.pdf", "u1p"] {
+        let hits = index.search(typed, &ALL, &opened, NOW as u64, (3, 6)).1;
+        assert_eq!((hits.len(), hits[0].target.path()), (6, Some(often.as_path())), "{typed}");
+        assert_eq!(hits.iter().filter(|hit| hit.target.path() == Some(&often)).count(), 1);
+    }
+}
+
+#[test]
+fn a_date_that_is_still_to_come_is_not_the_newest() {
+    let made = Made::new("to-come");
+    for (name, days) in [("plan.txt", 0), ("camera.jpg", 4000), ("far away.txt", 50_000), ("other clock.txt", 0)] {
+        made.write(name, "x", 0);
+        let at = std::time::SystemTime::now() + std::time::Duration::from_secs(days * 86_400 + if name == "other clock.txt" { 7200 } else { 0 });
+        fs::File::options().write(true).open(made.0.join(name)).unwrap().set_modified(at).unwrap();
+    }
+    let files = find::files(&[made.0.clone()], 1000, &AtomicBool::new(false));
+    assert_eq!(files.newest(2).into_iter().map(|hit| hit.name).collect::<Vec<_>>(), ["other clock.txt", "plan.txt"]);
+    assert_eq!(files.newest(9).len(), 4);
+}
+
 #[test]
 fn only_so_many_files_are_kept() {
     let made = home();
@@ -522,4 +550,114 @@ fn what_could_not_be_opened_is_not_written_over() {
     std::fs::remove_file(&path).unwrap();
     assert!(tidy::backup::Kept::load(&path).is_none() && !tidy::disk::is_shut(&path));
     let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn letters_of_any_alphabet_are_the_same_big_and_small() {
+    let mut kept = Kept::default();
+    let offer = |name: &str, from: &str| Offer { name: name.into(), app: None, game: false, from: vec![from.into()], size: 1 };
+    for (name, from) in [("Übungen", "C:/a/Übungen"), ("übungen", "C:/b/übungen")] { kept.add(&offer(name, from)) }
+    assert_eq!(kept.items.iter().map(|item| item.folder.as_str()).collect::<Vec<_>>(), ["Übungen", "übungen 2"]);
+    // Two places of one thing.
+    let made = Made::new("alphabet");
+    made.write("x/Übungen/a", "one", 100);
+    made.write("y/übungen/a", "two", 100);
+    let (from, home) = (vec![made.0.join("x/Übungen"), made.0.join("y/übungen")], made.0.join("D/Own"));
+    copy(&from, &home, NOW).unwrap();
+    for place in ["x/Übungen/a", "y/übungen/a"] { fs::remove_file(made.0.join(place)).unwrap() }
+    backup::restore(&backup::copies(&home)[0].path, &from, None).unwrap();
+    assert_eq!((made.read("x/Übungen/a"), made.read("y/übungen/a")), ("one".into(), "two".into()));
+}
+
+#[test]
+fn a_very_long_name_comes_back_too() {
+    let made = Made::new("long-name");
+    let name = format!("{}.txt", "n".repeat(246));
+    for file in ["a.txt", &name, "z.txt"] { made.write(&format!("own/{file}"), "old", 60); }
+    let (from, home, cloud) = (vec![made.0.join("own")], made.0.join("D/Own"), made.0.join("cloud/Own"));
+    assert_eq!(copy(&from, &home, NOW).unwrap().missed, 0);
+    assert_eq!(tidy::apart::copy(&from, &cloud, NOW, None, None, &Progress::default()).unwrap().missed, 0);
+    for way in ["whole", "apart"] {
+        for file in ["a.txt", &name, "z.txt"] { made.write(&format!("own/{file}"), "newer", 30); }
+        let end = if way == "whole" { backup::restore(&backup::copies(&home)[0].path, &from, None) } else { tidy::apart::restore(&cloud, NOW, &from, None) };
+        assert_eq!((end, made.read(&format!("own/{name}")), made.read("own/z.txt")), (Ok(3), "old".into(), "old".into()), "{way}");
+    }
+}
+
+/// Two people's saves of one game are both in a folder called `remote`, so they're only told apart by their order.
+#[test]
+fn old_copies_never_come_back_in_another_place() {
+    let made = Made::new("order");
+    for (place, words) in [("11/remote", "of 11"), ("88/remote", "of 88")] { made.write(&format!("{place}/slot"), words, 100); }
+    let (first, second) = (made.0.join("11/remote"), made.0.join("88/remote"));
+    let home = made.0.join("D/Game");
+    copy(std::slice::from_ref(&second), &home, NOW).unwrap();
+    // It was taken off the list, and by now someone else plays it here too.
+    let both = [first, second.clone()];
+    assert!(backup::is_anothers(&home, &both), "the one that's called remote there is the second one here");
+    assert!(!backup::is_anothers(&home, &[second.clone()]) && !backup::is_anothers(&home, &[second, made.0.join("more")]));
+}
+
+/// The power went while something went back, and left half a file under the name Tidy uses for that.
+#[test]
+fn half_a_file_from_going_back_spoils_no_copy() {
+    let made = Made::new("half-back");
+    let (from, home, cloud) = (vec![made.0.join("saves")], made.0.join("D/Game"), made.0.join("cloud/Game"));
+    made.write("saves/slot", "one", 100);
+    made.write("saves/slot.tidy-new", "on", 90);
+    let both = |at: i64| { copy(&from, &home, at).unwrap(); tidy::apart::copy(&from, &cloud, at, Some(90), None, &Progress::default()).unwrap(); };
+    both(NOW);
+    made.write("saves/slot", "two", 50);
+    both(NOW + 60);
+    assert!(tidy::apart::restore(&cloud, NOW, &from, None).is_ok(), "{:?}", tidy::apart::restore(&cloud, NOW, &from, None));
+    assert_eq!(made.read("saves/slot"), "one");
+    assert!(!backup::copies(&home)[0].path.join("saves/slot.tidy-new").exists());
+}
+
+/// Git and programs from other systems make names that Windows' usual functions take for another one.
+#[cfg(windows)]
+#[test]
+fn a_name_with_a_dot_at_its_end_is_copied_as_what_it_is() {
+    let made = Made::new("dots");
+    made.write("own/note", "plain", 100);
+    let own = fs::canonicalize(made.0.join("own")).unwrap();
+    fs::write(own.join("note."), "with a dot").unwrap();
+    fs::create_dir(own.join("deep.")).unwrap();
+    fs::write(own.join("deep.").join("in"), "in").unwrap();
+    let (from, home, cloud) = (vec![made.0.join("own")], made.0.join("D/Own"), made.0.join("cloud/Own"));
+    for way in ["whole", "apart"] {
+        let copy = |at: i64| if way == "whole" { copy(&from, &home, at) } else { tidy::apart::copy(&from, &cloud, at, Some(90), None, &Progress::default()) }.unwrap();
+        let first = copy(NOW);
+        assert_eq!((first.missed, first.size), (0, 17), "{way}");
+        assert!(!copy(NOW + 3600).new, "{way}: nothing changed");
+        for file in ["note", "note."] { fs::write(own.join(file), "newer than that").unwrap() }
+        fs::remove_dir_all(own.join("deep.")).unwrap();
+        if way == "whole" { backup::restore(&backup::copies(&home)[0].path, &from, None) } else { tidy::apart::restore(&cloud, NOW, &from, None) }.unwrap();
+        for (file, words) in [("note", "plain"), ("note.", "with a dot"), ("deep.\\in", "in")] { assert_eq!(fs::read_to_string(own.join(file)).unwrap(), words, "{way}: {file}") }
+    }
+}
+
+/// Someone moved a folder with saves to a bigger drive and left a link. What's behind it isn't in any copy, so nothing's written there.
+#[test]
+fn nothing_goes_back_through_a_link() {
+    let made = Made::new("through");
+    let (from, home) = (vec![made.0.join("saves")], made.0.join("D/Game"));
+    made.write("saves/a", "old", 100);
+    made.write("saves/deep/slot", "old", 100);
+    copy(&from, &home, NOW).unwrap();
+    let old = backup::copies(&home).remove(0).path;
+    fs::rename(made.0.join("saves/deep"), made.0.join("moved")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(made.0.join("moved"), made.0.join("saves/deep")).unwrap();
+    #[cfg(windows)]
+    // The kind that anyone may make. A link of the other kind needs an admin.
+    let _ = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).args([made.0.join("saves").join("deep"), made.0.join("moved")]).output();
+    if !fs::symlink_metadata(made.0.join("saves/deep")).is_ok_and(|about| about.file_type().is_symlink()) { println!("no links here"); return }
+    made.write("moved/slot", "played since", 10);
+    made.write("saves/a", "newer", 10);
+    copy(&from, &home, NOW + 60).unwrap();
+    let mut away = |_: &Path| Ok(());
+    assert_eq!(backup::restore(&old, &from, None), Err("deep is in the way".into()));
+    assert_eq!(backup::restore(&old, &from, Some(&mut away)), Err("deep is in the way".into()));
+    assert_eq!((made.read("moved/slot"), made.read("saves/a")), ("played since".into(), "newer".into()));
 }

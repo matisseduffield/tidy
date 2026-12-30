@@ -273,6 +273,23 @@ fn a_zip_counts_as_opened_when_its_folder_is_beside_it() {
 }
 
 #[test]
+fn a_zip_that_was_never_opened_is_no_opened_one() {
+    let made = Made::new("unopened");
+    // It couldn't be opened, as with a wrong password: there's only an empty folder.
+    made.file("one.zip", 100);
+    fs::create_dir_all(made.0.join("one")).unwrap();
+    // That folder has something else in it, from before the zip got here.
+    made.file("two/a.txt", 1);
+    std::thread::sleep(Duration::from_millis(1100));
+    made.file("two.zip", 100);
+    let zips = || clean::downloads(&made.0, later(1), Rules::default()).1.files;
+    assert_eq!(zips(), []);
+    std::thread::sleep(Duration::from_millis(50));
+    made.file("one/b.txt", 1);
+    assert_eq!(zips(), [(made.0.join("one.zip"), 100)]);
+}
+
+#[test]
 fn start_up_names_say_which_app_it_is() {
     for (own, key, name) in [
         (Some("Update"), "NightChat", "Night Chat"),
@@ -443,4 +460,20 @@ fn more_games_are_the_games_themselves() {
     let (at, tiles) = inside(&drive, Kind::Games, 0);
     assert_eq!(names(at), "common");
     assert_eq!(tiles[0].name, "Big");
+}
+
+/// Other systems and some programs make folders with a dot or a space at the end. Windows itself leaves that out when it's asked for one.
+#[cfg(windows)]
+#[test]
+fn a_folder_with_a_dot_at_its_end_is_not_the_one_without() {
+    let made = Made::new("dots");
+    made.file("music/song.mp3", 20 << 20);
+    let odd = PathBuf::from(format!(r"\\?\{}\music.", made.0.to_string_lossy()));
+    fs::create_dir_all(odd.join("old ").join("in")).unwrap();
+    fs::File::create(odd.join("other.mp3")).unwrap().set_len(50 << 20).unwrap();
+    fs::File::create(odd.join("old ").join("in").join("third.mp3")).unwrap().set_len(9 << 20).unwrap();
+    let drive = scan::drive(&made.0, 2, &Progress::default());
+    fs::remove_dir_all(&odd).unwrap();
+    let drive = drive.unwrap();
+    assert_eq!((drive.folders[0].total() >> 20, drive.folders[0].many, drive.shut), (79, 3, 0));
 }

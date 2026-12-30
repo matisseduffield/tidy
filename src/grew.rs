@@ -2,7 +2,7 @@
 
 use crate::{disk, scan::Drive};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, path::Path};
+use std::{collections::{HashMap, HashSet}, path::Path, sync::Arc};
 
 const DAY: u64 = 86_400;
 const HOUR: u64 = 3600;
@@ -18,7 +18,7 @@ pub struct Day {
     pub at: u64,
     /// Of the whole drive.
     pub used: u64,
-    pub sizes: HashMap<String, u64>,
+    pub sizes: HashMap<Arc<str>, u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -37,20 +37,25 @@ pub fn today(drive: &Drive, now: u64, used: u64) -> Day {
     let mut big: Vec<(usize, u64)> = drive.folders.iter().enumerate().skip(1).map(|(at, folder)| (at, folder.total())).filter(|(_, size)| *size >= SMALL).collect();
     big.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
     big.truncate(MOST);
-    Day { at: now, used, sizes: big.into_iter().map(|(at, size)| (drive.parts(at).join("/"), size)).collect() }
+    Day { at: now, used, sizes: big.into_iter().map(|(at, size)| (drive.parts(at).join("/").into(), size)).collect() }
 }
 
 /// Adds one, unless there's one from the same day, and lets go of what's too old or too close together.
 pub fn add(days: &mut Vec<Day>, new: Day) {
     let now = new.at;
-    // One from the future is from a clock that was wrong.
-    days.retain(|day| day.at <= now && now - day.at < 100 * DAY);
     days.sort_by_key(|day| day.at);
-    if days.last().is_some_and(|last| now - last.at < 20 * HOUR) { return }
+    let past: Vec<i64> = [now].into_iter().chain(days.iter().rev().map(|day| day.at).filter(|at| *at <= now)).map(|at| at as i64).collect();
+    // As with copies, one wrong date takes nothing away: a clock that jumped is only believed after a week.
+    let believed = crate::backup::believed(&past, now as i64) as u64;
+    let sure = past.last().is_some_and(|first| now as i64 - first >= 7 * DAY as i64);
+    // One from the future is from a clock that was wrong.
+    days.retain(|day| if day.at > now { !sure } else { believed.saturating_sub(day.at) < 100 * DAY });
+    if past.get(1).is_some_and(|last| now as i64 - last < 20 * HOUR as i64) { return }
     days.push(new);
+    days.sort_by_key(|day| day.at);
     let mut last = 0;
     days.retain(|day| {
-        let stays = now - day.at < 10 * DAY || day.at - last >= 5 * DAY;
+        let stays = believed.saturating_sub(day.at) < 10 * DAY || day.at - last >= 5 * DAY;
         if stays { last = day.at }
         stays
     });
@@ -75,7 +80,7 @@ pub fn compare(drive: &Drive, then: &Day) -> Vec<Grown> {
     let below = |place: &str, at: Option<usize>| -> Vec<(String, Option<usize>)> {
         let inside = at.map(|at| &drive.folders[at].inside[..]).unwrap_or_default();
         let mut names: Vec<(String, Option<usize>)> = inside.iter().map(|&at| (drive.folders[at].name.clone(), Some(at))).collect();
-        let known: std::collections::HashSet<String> = names.iter().map(|(name, _)| name.clone()).collect();
+        let known: HashSet<String> = names.iter().map(|(name, _)| name.clone()).collect();
         names.extend(before.get(place).into_iter().flatten().filter(|name| !known.contains(**name)).map(|name| ((*name).to_owned(), None)));
         names.into_iter().map(|(name, at)| (if place.is_empty() { name } else { format!("{place}/{name}") }, at)).collect()
     };
@@ -91,7 +96,7 @@ pub fn compare(drive: &Drive, then: &Day) -> Vec<Grown> {
         fn explain(place: String, at: Option<usize>, below: &dyn Fn(&str, Option<usize>) -> Vec<(String, Option<usize>)>, by: &dyn Fn(&str, Option<usize>) -> i64, then: &Day, drive: &Drive) -> Vec<Grown> {
             let big = |place: &str, at: Option<usize>| at.map_or(0, |at| drive.folders[at].total()).max(then.sizes.get(place).copied().unwrap_or(0)) >= WORTH;
             let parts: Vec<String> = place.split('/').map(str::to_owned).collect();
-            let (much, new) = (by(&place, at), !then.sizes.contains_key(&place));
+            let (much, new) = (by(&place, at), !then.sizes.contains_key(&*place));
             let mut deeper = vec![];
             // What's new or gone is told as a whole, and so is a game.
             if !new && at.is_some() && !crate::kinds::is_one_game(&parts) {
@@ -110,7 +115,18 @@ pub fn compare(drive: &Drive, then: &Day) -> Vec<Grown> {
 
 fn file(folder: &Path, letter: char) -> std::path::PathBuf { folder.join(format!("sizes-{letter}.json")) }
 
-pub fn load(folder: &Path, letter: char) -> Vec<Day> { disk::load(&file(folder, letter)).unwrap_or_default() }
+pub fn load(folder: &Path, letter: char) -> Vec<Day> {
+    let mut days: Vec<Day> = disk::load(&file(folder, letter)).unwrap_or_default();
+    // It's mostly the same folders every day, so each name is only kept once.
+    let mut names: HashSet<Arc<str>> = HashSet::new();
+    for day in &mut days {
+        day.sizes = std::mem::take(&mut day.sizes).into_iter().map(|(name, size)| {
+            let name = names.get(&name).cloned().unwrap_or_else(|| { names.insert(name.clone()); name });
+            (name, size)
+        }).collect();
+    }
+    days
+}
 
 pub fn save(folder: &Path, letter: char, days: &[Day]) -> Result<(), String> {
     disk::write(&file(folder, letter), &serde_json::to_vec(days).map_err(|e| e.to_string())?)

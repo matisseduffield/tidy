@@ -3,7 +3,7 @@ members = [".", "popup", "renew"]
 
 [package]
 name = "tidy"
-version = "0.8.0"
+version = "0.9.5"
 edition = "2024"
 description = "What fills the drives and what slows startup"
 license = "MIT"
@@ -12,9 +12,9 @@ repository = "https://github.com/matisseduffield/tidy"
 [dependencies]
 popup = { path = "popup" }
 renew = { path = "renew" }
-eframe = { version = "0.38", default-features = false, features = ["accesskit", "glow"] }
+eframe = { version = "0.38", default-features = false, features = ["accesskit"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
@@ -37,7 +37,40 @@ winresource = "0.1"
 [profile.dev.package."*"]
 opt-level = 2
 
+# Small, but for what draws, and what reads or writes pictures, checks and lists.
 [profile.release.package."*"]
+opt-level = "s"
+[profile.release.package.popup]
+opt-level = 3
+[profile.release.package.egui]
+opt-level = 3
+[profile.release.package.epaint]
+opt-level = 3
+[profile.release.package.emath]
+opt-level = 3
+[profile.release.package.ecolor]
+opt-level = 3
+[profile.release.package.vello_cpu]
+opt-level = 3
+[profile.release.package.vello_common]
+opt-level = 3
+[profile.release.package.image]
+opt-level = 3
+[profile.release.package.png]
+opt-level = 3
+[profile.release.package.fdeflate]
+opt-level = 3
+[profile.release.package.miniz_oxide]
+opt-level = 3
+[profile.release.package.zune-core]
+opt-level = 3
+[profile.release.package.zune-jpeg]
+opt-level = 3
+[profile.release.package.crc32fast]
+opt-level = 3
+[profile.release.package.simd-adler32]
+opt-level = 3
+[profile.release.package.serde_json]
 opt-level = 3
 
 [profile.release]
