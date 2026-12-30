@@ -93,10 +93,32 @@ pub struct Screen {
     pub own: bool,
 }
 
-/// Where the popup goes: its left side, the edge it keeps when its size changes, and whether it hangs down from that or stands on it.
+/// Where a click on the icon counts as: right in the icon's middle, if the bar says where that is, so that the popup opens in the same
+/// place whichever side of it was clicked. Other bars may not say, or say it of a bar that isn't in sight. Then it's the click itself.
+/// `window` is the one that `Shell_NotifyIconW` was given, and `number` the icon's.
+pub fn middle(window: HWND, number: u32, click: (i32, i32)) -> (i32, i32) {
+    unsafe {
+        let mut icon: NOTIFYICONIDENTIFIER = std::mem::zeroed();
+        icon.cbSize = size_of::<NOTIFYICONIDENTIFIER>() as u32;
+        icon.hWnd = window;
+        icon.uID = number;
+        let mut rect: RECT = std::mem::zeroed();
+        middle_of((Shell_NotifyIconGetRect(&icon, &mut rect) == 0).then_some(rect), click)
+    }
+}
+
+fn middle_of(icon: Option<RECT>, (x, y): (i32, i32)) -> (i32, i32) {
+    let clicked = |icon: &RECT| (icon.left..icon.right).contains(&x) && (icon.top..icon.bottom).contains(&y);
+    (icon.filter(clicked).map_or(x, |icon| (icon.left + icon.right) / 2), y)
+}
+
+/// Where the popup goes: its left side, or its middle, the edge it keeps when its size changes, and whether it hangs down from that or
+/// stands on it.
 #[derive(Debug, PartialEq)]
 pub struct Aim {
     pub x: i32,
+    /// `x` is the popup's middle, not its left side.
+    pub middle: bool,
     pub edge: i32,
     pub hangs: bool,
 }
@@ -145,23 +167,22 @@ impl Screen {
         (edge, hangs)
     }
 
-    /// What's kept of a click on the icon: the popup's left side, and the edge it keeps to.
+    /// What's kept of a click on the icon: the popup's middle, and the edge it keeps to.
     pub fn icon_at(&self, x: i32, y: i32) -> (i32, i32) {
         let half_bar = self.gap * 3;
         let y = if y < (self.whole.top + self.whole.bottom) / 2 { y + half_bar } else { y - half_bar };
-        // Not past the side: that would be the next screen.
-        ((x - half_bar).max(self.whole.left), self.bar(y).0)
+        (x, self.bar(y).0)
     }
 
-    /// At the mouse, if that's where it opens this time. Otherwise at the bar, over its icon.
+    /// At the mouse, if that's where it opens this time. Otherwise at the bar, right over the middle of its icon.
     pub fn aim(&self, mouse: Option<(i32, i32)>, icon: Option<(i32, i32)>) -> Aim {
         if let Some((x, y)) = mouse {
-            return Aim { x, edge: y, hangs: y < (self.whole.top + self.whole.bottom) / 2 };
+            return Aim { x, middle: false, edge: y, hangs: y < (self.whole.top + self.whole.bottom) / 2 };
         }
         // If nothing is known, at the end where bars have their icons.
         let (x, y) = icon.unwrap_or((self.work.right, (self.whole.top + self.whole.bottom) / 2));
         let (edge, hangs) = self.bar(y);
-        Aim { x, edge, hangs }
+        Aim { x, middle: true, edge, hangs }
     }
 
     /// The corner of a window of this size, shadow included. Whatever happens, all of the popup has to be in view.
@@ -169,7 +190,8 @@ impl Screen {
         let Self { work, gap, room, .. } = *self;
         // What's seen is smaller than the window by the shadow's room.
         let (seen_w, seen_h) = (w - 2 * room, h - 2 * room);
-        let x = aim.x.min(work.right - seen_w - gap).max(work.left + gap);
+        let left = if aim.middle { aim.x - seen_w / 2 } else { aim.x };
+        let x = left.min(work.right - seen_w - gap).max(work.left + gap);
         let y = if aim.hangs { aim.edge } else { aim.edge - seen_h };
         (x - room, y.min(work.bottom - seen_h).max(work.top) - room)
     }
@@ -340,7 +362,7 @@ mod tests {
             let top = 1440 - high;
             // Every spot on the bar, and icons in the box over the arrow.
             for y in (top..1440).chain([top - 30, top - 70, top - 200]) {
-                assert_eq!(clicked(&screen, 2000, y), [1976, top - 8 - 254, 2280, top - 8], "clicked at {y}");
+                assert_eq!(clicked(&screen, 2000, y), [1848, top - 8 - 254, 2152, top - 8], "clicked at {y}");
             }
             // By keys, before anything was clicked.
             assert_eq!(seen(&screen, None)[3], top - 8);
@@ -363,9 +385,9 @@ mod tests {
         // Along the top it hangs down.
         let top = screen(true, [0, 48, 0, 0]);
         for y in [2, 24, 47, 90] {
-            assert_eq!(clicked(&top, 2000, y), [1976, 56, 2280, 56 + 254]);
+            assert_eq!(clicked(&top, 2000, y), [1848, 56, 2152, 56 + 254]);
         }
-        assert!(top.aim(None, Some((1976, 56))).hangs);
+        assert!(top.aim(None, Some((2000, 56))).hangs);
         // At the left and the right the icons are at the lower end.
         for y in [1200, 1330, 1430] {
             assert_eq!(clicked(&screen(true, [48, 0, 0, 0]), 24, y), [56, 1432 - 254, 360, 1432]);
@@ -373,6 +395,44 @@ mod tests {
         }
         // Near the right end it stays on the screen.
         assert_eq!(clicked(&screen(true, [0, 0, 0, 48]), 2540, 1416)[2], 2552);
+    }
+
+    /// With 150% too, and on a second screen on either side, with either kind of bar.
+    #[test]
+    fn it_opens_right_above_the_icon_and_near_a_side_as_close_as_it_fits() {
+        for (scale, start, wide, high) in [(2, 0, 2560, 1440), (3, 0, 2560, 1440), (2, -1920, 1920, 1080), (3, 2560, 2560, 1440)] {
+            for (own, along_the_top) in [(true, false), (false, false), (true, true), (false, true)] {
+                let whole = RECT { left: start, top: 0, right: start + wide, bottom: high };
+                let (gap, room, bar) = (4 * scale, 14 * scale, 24 * scale);
+                let work = if along_the_top { RECT { top: bar, ..whole } } else { RECT { bottom: high - bar, ..whole } };
+                let screen = Screen { work, whole, gap, room, own };
+                let (seen_w, y) = (152 * scale, if along_the_top { bar / 2 } else { high - bar / 2 });
+                // Also with another height, as pages differ.
+                for (x, seen_h) in (start..start + wide).flat_map(|x| [(x, 100 * scale), (x, 220 * scale)]) {
+                    let (left, top) = screen.put(&screen.aim(None, Some(screen.icon_at(x, y))), (seen_w + 2 * room, seen_h + 2 * room));
+                    let (left, top) = (left + room, top + room);
+                    let (first, last) = (start + gap, start + wide - gap - seen_w);
+                    assert_eq!(left, (x - seen_w / 2).clamp(first, last), "clicked at {x}");
+                    let space = if own { gap } else { 0 };
+                    assert_eq!(if along_the_top { top - bar } else { high - bar - top - seen_h }, space, "clicked at {x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wherever_on_the_icon_it_is_clicked_it_counts_as_its_middle() {
+        let icon = RECT { left: 1660, top: 1392, right: 1700, bottom: 1440 };
+        for x in [1660, 1671, 1680, 1699] {
+            assert_eq!(middle_of(Some(icon), (x, 1410)), (1680, 1410));
+        }
+        // A bar that doesn't say, or means another one.
+        assert_eq!(middle_of(None, (1671, 1410)), (1671, 1410));
+        for click in [(1659, 1410), (1700, 1410), (1671, 1391), (1671, 1440)] {
+            assert_eq!(middle_of(Some(icon), click), click);
+        }
+        // An icon that isn't there.
+        assert_eq!(middle(ptr::null_mut(), 1, (1671, 1410)), (1671, 1410));
     }
 
     #[test]
@@ -394,12 +454,12 @@ mod tests {
     fn on_another_bar_nothing_is_different() {
         let other = screen(false, [0, 0, 0, 58]);
         for (x, y) in [(1682, 1411), (1682, 1437), (1682, 1384), (1700, 1290), (1682, 300), (1682, 5)] {
-            assert_eq!(clicked(&other, x, y), [x - 24, 1382 - 254, x + 280, 1382], "clicked at {x}, {y}");
+            assert_eq!(clicked(&other, x, y), [x - 152, 1382 - 254, x + 152, 1382], "clicked at {x}, {y}");
         }
-        // And what an earlier version has written down is put right.
-        assert_eq!(seen(&other, Some((1658, 324))), [1658, 1128, 1962, 1382]);
+        // What an earlier version has written down is put right. It kept the left side, 24 from the click: near enough until the next one.
+        assert_eq!(seen(&other, Some((1658, 324))), [1506, 1128, 1810, 1382]);
         assert_eq!(seen(&other, None), [2560 - 8 - 304, 1382 - 254, 2560 - 8, 1382]);
-        assert_eq!(clicked(&screen(false, [0, 48, 0, 0]), 1682, 24), [1658, 48, 1962, 48 + 254]);
+        assert_eq!(clicked(&screen(false, [0, 48, 0, 0]), 1682, 24), [1530, 48, 1834, 48 + 254]);
     }
 
     #[test]

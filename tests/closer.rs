@@ -97,6 +97,22 @@ fn only_ones_own_files_count_as_untouched() {
 }
 
 #[test]
+fn a_date_from_a_clock_that_was_never_set_is_no_reason_to_offer_a_photo() {
+    let made = |changed: u64| {
+        let mut drive = drive();
+        drive.folders.iter_mut().flat_map(|folder| &mut folder.files).filter(|file| file.name == "a.jpg").for_each(|file| file.changed = changed);
+        sift::untouched(&drive, NOW - 365 * DAY).into_iter().any(|(at, file)| drive.folders[at].files[file].name == "a.jpg")
+    };
+    // The first days of 1980 and 2000, and the evening before in the Americas.
+    for unset in [0, 315_532_800, 315_532_800 + 2 * DAY, 946_684_800, 946_684_800 + 3 * DAY, 946_684_800 - 5 * 3600] {
+        assert!(!made(unset), "{unset}");
+    }
+    for real in [946_684_800 + 30 * DAY, 946_684_800 - 30 * DAY, 1_100_000_000] {
+        assert!(made(real), "{real}");
+    }
+}
+
+#[test]
 fn files_are_only_the_same_if_everything_in_them_is() {
     let made = Made::new("twins");
     let long = |middle: u8| { let mut all = vec![5; 3 << 20]; all[1_500_000] = middle; all };

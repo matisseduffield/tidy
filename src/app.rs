@@ -63,7 +63,8 @@ pub enum Page {
 enum News {
     Heaps(Vec<Heap>),
     Starts(Vec<Start>),
-    Looked(char, Option<Box<Look>>),
+    /// Also which look it was, as another one may have begun since.
+    Looked(char, Arc<Progress>, Option<Box<Look>>),
     Cleared(Result<u64, String>),
     Removed(PathBuf, Taken, Result<(), String>),
     Weighed(HashMap<String, Weight>),
@@ -150,6 +151,13 @@ pub struct App {
     clearing: bool,
     looks: HashMap<char, Look>,
     looking: Option<(char, Arc<Progress>)>,
+    /// The drive that's gone through while nobody waits for it, so that it's there when someone wants to see it.
+    /// The last says whether it goes as fast as for someone who's waiting.
+    readying: Option<(char, Arc<Progress>, bool)>,
+    /// When each drive was last gone through, and how much was used then.
+    looked: HashMap<char, (Instant, u64)>,
+    /// Newer looks at a drive, for as long as someone's in the middle of the older one.
+    newer: HashMap<char, Box<Look>>,
     faces: HashMap<String, TextureHandle>,
     /// The same for what's found and kept safe. None for those without one, or while it's looked for.
     logos: HashMap<String, Option<Face>>,
@@ -244,6 +252,7 @@ impl App {
             motion::settle(app.prefs.still);
             (app.unseen, app.open) = (false, true);
             app.refresh(true);
+            app.get_ready();
             motion::begin(&cc.egui_ctx, opening());
             // Windows may have given the focus to nobody.
             platform::watch();
@@ -275,6 +284,9 @@ impl App {
             clearing: false,
             looks: HashMap::new(),
             looking: None,
+            readying: None,
+            looked: HashMap::new(),
+            newer: HashMap::new(),
             faces: HashMap::new(),
             logos: HashMap::new(),
             finder: Default::default(),
@@ -351,23 +363,59 @@ impl App {
         }
     }
 
-    /// Goes through a whole drive, unless that's being done.
+    /// Goes through a whole drive for someone who's waiting for it, unless that's being done.
     fn look_at(&mut self, letter: char) {
         if self.looking.as_ref().is_some_and(|(which, _)| *which == letter) {
             return;
         }
         self.stop_looking();
+        if !self.looks.contains_key(&letter) && self.readying.as_ref().is_some_and(|(which, _, fast)| *which == letter && *fast) {
+            // It's on its way already.
+            self.looking = self.readying.take().map(|(letter, progress, _)| (letter, progress));
+            return;
+        }
+        self.stop_readying();
         self.looks.remove(&letter);
+        self.newer.remove(&letter);
+        let progress = self.begin_look(letter, self.prefs.speed);
+        self.looking = Some((letter, progress));
+    }
+
+    /// Goes through the drives that nobody has seen yet, or that may have changed, one after the other. This is only asked when Tidy opens
+    /// or something was done, and once after signing in: in between nothing runs.
+    fn get_ready(&mut self) {
+        const OLD: Duration = Duration::from_secs(600);
+        const JUST_NOW: Duration = Duration::from_secs(60);
+        const MUCH: u64 = 256 << 20;
+        if !self.prefs.keep_maps || self.looking.is_some() || self.readying.is_some() {
+            return;
+        }
+        let is_due = |space: &&Space| match self.looked.get(&space.letter) {
+            // A stick may be another one each time.
+            _ if space.loose => false,
+            None => true,
+            Some((at, used)) => at.elapsed() > OLD || at.elapsed() > JUST_NOW && used.abs_diff(space.used()) > MUCH,
+        };
+        let Some(letter) = self.spaces.iter().find(is_due).map(|space| space.letter) else { return };
+        // With something to show already, or nobody there, it takes its time.
+        let fast = self.open && !self.looks.contains_key(&letter);
+        let progress = self.begin_look(letter, if fast { self.prefs.speed } else { Speed::Gentle });
+        self.readying = Some((letter, progress, fast));
+    }
+
+    fn begin_look(&mut self, letter: char, speed: Speed) -> Arc<Progress> {
         let progress = Arc::new(Progress::default());
-        self.looking = Some((letter, progress.clone()));
-        let speed = self.prefs.speed;
+        let looked = progress.clone();
         let (folder, now) = (self.folder.clone(), self.now());
         let (used, loose) = self.spaces.iter().find(|space| space.letter == letter).map_or((0, true), |space| (space.used(), space.loose));
+        self.looked.insert(letter, (Instant::now(), used));
+        // Pictures that are there already needn't be read again.
+        let drawn: HashSet<u32> = self.looks.get(&letter).into_iter().flat_map(|look| &look.games).filter(|game| game.texture.is_some()).filter_map(|game| Some(game.game.as_ref()?.app)).collect();
         self.aside(move |machine| {
             let found = machine.look(letter, speed, &progress);
             if found.is_none() && !progress.stop.load(Ordering::Relaxed) {
                 // It went. There's nothing to see then, and nothing to remember.
-                return News::Looked(letter, Some(Box::new(Look { days: vec![], drive: Drive::of(&[]), games: vec![] })));
+                return News::Looked(letter, progress, Some(Box::new(Look { days: vec![], drive: Drive::of(&[]), games: vec![] })));
             }
             let look = found.map(|drive| {
                 // A stick may be another one each time.
@@ -379,7 +427,9 @@ impl App {
                     let game = known.iter().find(|game| steam::same(&game.folder, &folder)).cloned();
                     let name = game.as_ref().map_or_else(|| drive.folders[at].name.clone(), |game| game.name.clone());
                     // The biggest get a tile of their own, and more of them are inside.
-                    let art = game.as_ref().filter(|_| left > 0).and_then(|game| machine.art(game.app)).map(|art| {
+                    let is_drawn = game.as_ref().is_some_and(|game| drawn.contains(&game.app));
+                    if is_drawn { left = left.saturating_sub(1) }
+                    let art = game.as_ref().filter(|_| left > 0 && !is_drawn).and_then(|game| machine.art(game.app)).map(|art| {
                         left -= 1;
                         // The smaller ones never get a big tile.
                         parts::fitting(art, if left + 10 > COVERS { 1000 } else { 620 })
@@ -388,13 +438,54 @@ impl App {
                 }).collect();
                 Box::new(Look { games, drive, days })
             });
-            News::Looked(letter, look)
+            News::Looked(letter, progress, look)
         });
+        looked
+    }
+
+    /// Shows a newer look at a drive that's shown already, once that takes nothing away from under someone's hand.
+    fn turn_to_newer(&mut self) {
+        if self.newer.is_empty() { return }
+        let held = self.ctx.input(|i| i.pointer.any_down());
+        let here = self.panel.as_ref().filter(|panel| panel.section == window::Section::Drives).map(|panel| (panel.letter, panel.is_calm()));
+        let ready: Vec<char> = self.newer.keys().copied().filter(|letter| here.is_none_or(|(shown, calm)| shown != *letter || calm && !held)).collect();
+        for letter in ready {
+            if let Some(look) = self.newer.remove(&letter) { self.take_look(letter, look) }
+        }
+    }
+
+    fn take_look(&mut self, letter: char, mut look: Box<Look>) {
+        let mut known: HashMap<u32, Face> = self.looks.remove(&letter).into_iter().flat_map(|look| look.games).filter_map(|game| Some((game.game?.app, game.texture?))).collect();
+        for game in &mut look.games {
+            let app = game.game.as_ref().map(|game| game.app);
+            game.texture = game.art.take().map(|art| Face::new(&self.ctx, &art, app)).or_else(|| known.remove(&app?));
+        }
+        self.looks.insert(letter, *look);
+        self.add_up(letter);
+        self.machine.rest();
+    }
+
+    /// Something in it went, so what's being found out about it now may be from before that.
+    fn look_later(&mut self, letter: char) {
+        self.newer.remove(&letter);
+        self.looked.remove(&letter);
+        if self.readying.as_ref().is_some_and(|(which, ..)| *which == letter) {
+            self.stop_readying();
+        }
+        self.get_ready();
+    }
+
+    fn stop_readying(&mut self) {
+        if let Some((letter, progress, _)) = self.readying.take() {
+            progress.stop.store(true, Ordering::Relaxed);
+            self.looked.remove(&letter);
+        }
     }
 
     fn stop_looking(&mut self) {
-        if let Some((_, progress)) = self.looking.take() {
+        if let Some((letter, progress)) = self.looking.take() {
             progress.stop.store(true, Ordering::Relaxed);
+            self.looked.remove(&letter);
         }
     }
 
@@ -415,19 +506,22 @@ impl App {
                     self.sort_starts();
                     self.ask_again();
                 }
-                News::Looked(letter, Some(mut look)) if self.looking.as_ref().is_some_and(|(which, _)| *which == letter) => {
-                    for game in &mut look.games {
-                        let app = game.game.as_ref().map(|game| game.app);
-                        game.texture = game.art.take().map(|art| Face::new(&self.ctx, &art, app));
-                    }
-                    self.looks.insert(letter, *look);
-                    self.add_up(letter);
-                    self.machine.rest();
+                News::Looked(letter, progress, Some(look)) if self.looking.as_ref().is_some_and(|(_, now)| Arc::ptr_eq(now, &progress)) => {
+                    self.take_look(letter, look);
                     self.looking = None;
                     // Someone may have gone on to another page meanwhile.
                     if let Some(panel) = self.panel.as_mut().filter(|panel| panel.section == window::Section::Drives) {
                         panel.start_over(&self.ctx);
                     }
+                    self.get_ready();
+                }
+                News::Looked(letter, progress, Some(look)) if self.readying.as_ref().is_some_and(|(_, now, _)| Arc::ptr_eq(now, &progress)) => {
+                    self.readying = None;
+                    // One that went, or that couldn't be read just then, takes nothing away.
+                    if !look.drive.root.as_os_str().is_empty() {
+                        self.newer.insert(letter, look);
+                    }
+                    self.get_ready();
                 }
                 // Stopped, and by now something else may be going on.
                 News::Looked(..) => {}
@@ -437,6 +531,8 @@ impl App {
                         Ok(0) => self.say("Everything’s still in use"),
                         Ok(size) => {
                             self.say(format!("Cleared {}", kinds::size(size)));
+                            // Someone's own things were only picked for this once.
+                            self.picked.retain(|junk| junk.safe());
                             self.sound(Sound::Done);
                             if self.open {
                                 motion::begin(&self.ctx, cleared());
@@ -445,6 +541,11 @@ impl App {
                         Err(why) => self.say_bad(why),
                     }
                     self.refresh(true);
+                    // What was cleared may have been on any of them.
+                    self.looked.clear();
+                    self.stop_readying();
+                    self.newer.clear();
+                    self.get_ready();
                 }
                 News::Removed(path, taken, Ok(())) => {
                     // The drive may have been gone through again since, and then that place is another folder's.
@@ -464,6 +565,7 @@ impl App {
                     self.say("In the Recycle Bin");
                     self.sound(Sound::Done);
                     self.refresh(true);
+                    self.look_later(taken.letter);
                 }
                 News::Removed(_, _, Err(why)) => self.say_bad(why),
                 News::Weighed(weights) => {
@@ -529,6 +631,7 @@ impl App {
                     (self.opened, self.had_focus) = (Instant::now(), false);
                     self.see_along();
                     self.refresh(false);
+                    self.get_ready();
                     let here = platform::anchor();
                     if self.prefs.anchor != here {
                         self.prefs.anchor = here;
@@ -548,7 +651,8 @@ impl App {
                     self.machine.is_up();
                     // It's awake now anyway, so a lost icon never stays away for long.
                     platform::check_icon();
-                    if std::mem::take(&mut self.to_weigh) {
+                    let first = std::mem::take(&mut self.to_weigh);
+                    if first {
                         self.aside(|machine| News::Weighed(machine.weigh()));
                     }
                     self.check();
@@ -558,12 +662,17 @@ impl App {
                         // So that everything's there at the first press.
                         self.gather();
                     }
+                    if first {
+                        self.see_drives();
+                        self.get_ready();
+                    }
                     self.watch();
                 }
                 Event::Middle | Event::Locked => {}
             }
         }
         self.take_news();
+        self.turn_to_newer();
     }
 
     /// Settings and choices that couldn't be opened, as another program had them, are tried again until they can be.
@@ -644,7 +753,8 @@ impl App {
         held_for(self.heaps.iter().filter(|heap| self.is_picked(heap.junk)).map(|heap| (heap.junk, heap.size)).collect::<Vec<_>>())
     }
 
-    /// Only after the button was held. The Recycle Bin comes first, so what's moved there now stays there.
+    /// Only after the button was held. The Recycle Bin is emptied before anything's moved there, so that stays there. What just goes, goes
+    /// at the same time.
     fn clear(&mut self) {
         let heaps: Vec<Heap> = self.heaps.iter().filter(|heap| self.is_picked(heap.junk)).cloned().collect();
         if self.clearing || heaps.is_empty() {
@@ -652,7 +762,12 @@ impl App {
         }
         self.clearing = true;
         self.aside(move |machine| {
-            let ends: Vec<_> = heaps.iter().map(|heap| machine.clear(heap)).collect();
+            let (safe, own): (Vec<_>, Vec<_>) = heaps.iter().partition(|heap| heap.junk.safe());
+            let mut ends: Vec<_> = std::thread::scope(|scope| {
+                let going: Vec<_> = safe.into_iter().map(|heap| scope.spawn(move || machine.clear(heap))).collect();
+                going.into_iter().map(|one| one.join().unwrap_or_else(|_| Err("That didn’t work".into()))).collect()
+            });
+            ends.extend(own.into_iter().map(|heap| machine.clear(heap)));
             let sum = ends.iter().flatten().sum();
             News::Cleared(if sum == 0 { ends.into_iter().collect::<Result<Vec<_>, _>>().map(|_| 0) } else { Ok(sum) })
         });
@@ -807,13 +922,23 @@ impl App {
     fn put_away(&mut self) {
         (self.had_focus, self.open) = (false, false);
         self.updates.seen();
-        // Nobody's waiting for it any more.
-        self.stop_looking();
+        // Nobody's waiting for it any more. It still ends what it's at, so that it's there next time.
+        if self.prefs.keep_maps {
+            if let Some((letter, progress)) = self.looking.take() {
+                self.stop_readying();
+                self.readying = Some((letter, progress, true));
+            }
+        } else {
+            self.stop_looking();
+            self.stop_readying();
+        }
         self.closer.stop();
         self.closer.leave();
         self.closer.typed.clear();
         if !self.prefs.keep_maps {
             self.looks.clear();
+            self.newer.clear();
+            self.looked.clear();
             self.closer.twins.clear();
         }
         self.machine.rest();

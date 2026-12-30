@@ -96,7 +96,7 @@ const EARLY: usize = 10;
 /// How long after the start, and after a bar says it's new, the icon is put there again, in milliseconds.
 const CHECKS: [u32; 4] = [5_000, 15_000, 45_000, 120_000];
 
-/// Where the popup belongs: x of its icon, and the y its nearest edge keeps.
+/// Where the popup belongs: the middle of its icon, and the y its nearest edge keeps.
 static ANCHOR: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 static HIDDEN_AT: AtomicU64 = AtomicU64::new(0);
 /// The settings are open: an ordinary window rather than the popup.
@@ -583,7 +583,8 @@ fn clicked(shell: &Shell, menu: bool) {
         }
         let mut at = POINT { x: 0, y: 0 };
         if GetCursorPos(&mut at) != 0 {
-            set_anchor(Some(Screen::at(at.x, at.y, ROOM).icon_at(at.x, at.y)));
+            let (x, y) = taskbar::middle(tray_window(), 1, (at.x, at.y));
+            set_anchor(Some(Screen::at(x, y, ROOM).icon_at(x, y)));
         }
     }
     open(shell, menu);

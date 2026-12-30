@@ -283,7 +283,8 @@ pub fn spinner(ui: &egui::Ui, middle: Pos2, size: f32, ink: Color32) {
     paint::circle(ui.painter(), middle, radius, size * 0.12, white(34));
     let turn = if motion::calm() { 0.0 } else { (ui.input(|i| i.time) * 1.1).fract() as f32 };
     paint::line(ui.painter(), &paint::arc(middle, radius, turn, turn + 0.3), false, size * 0.12, ink);
-    if !motion::calm() {
+    // Nobody sees it turn while the window is away, and opening draws it again.
+    if !motion::calm() && platform::is_open() {
         ui.ctx().request_repaint_after(motion::BEAT);
     }
 }

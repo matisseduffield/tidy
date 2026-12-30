@@ -110,6 +110,68 @@ fn nothing_outside_the_place_or_changed_since_is_cleared() {
     assert!(keep.exists() && changed.exists());
 }
 
+#[test]
+fn many_files_in_many_folders_all_go_and_are_counted_once() {
+    let made = Made::new("many");
+    for n in 0..600 { made.file(&format!("temp/{}/{}/{n}.tmp", n % 7, n % 31), 100 + n); }
+    let kept = made.file("beside/keep.txt", 5);
+    let temp = made.0.join("temp");
+    let pile = clean::pile(&temp, later(3), Rules::default());
+    let mut names: Vec<_> = pile.files.iter().map(|(path, _)| path.clone()).collect();
+    names.sort();
+    names.dedup();
+    let whole = (0..600).map(|n| 100 + n).sum::<u64>();
+    assert_eq!((names.len(), pile.total(), clean::size(&temp)), (600, whole, whole));
+    assert_eq!(clean::clear(&pile, later(3)), whole);
+    assert_eq!((clean::size(&temp), kept.exists(), temp.join("3").is_dir()), (0, true, true));
+    assert_eq!(clean::clear(&pile, later(3)), 0, "what's gone already frees nothing");
+}
+
+#[cfg(windows)]
+#[test]
+fn only_what_was_agreed_to_goes_whatever_its_name_or_state() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let made = Made::new("states");
+    let temp = made.0.join("temp");
+    let (locked, busy, plain) = (made.file("temp/read only.tmp", 10), made.file("temp/in use.tmp", 20), made.file("temp/note", 40));
+    let mut only_read = fs::metadata(&locked).unwrap().permissions();
+    only_read.set_readonly(true);
+    fs::set_permissions(&locked, only_read).unwrap();
+    // This one can only be made, and asked for, with its place written out in full.
+    let dotted = temp.canonicalize().unwrap().join("note.");
+    fs::File::create(&dotted).unwrap().set_len(80).unwrap();
+    let mut pile = clean::pile(&temp, later(3), Rules::default());
+    assert_eq!(pile.total(), 150);
+    // Not every drive lets go of one like that. It's the same here as anywhere.
+    let lets_go = { let other = made.file("beside/read only.tmp", 10); fs::set_permissions(&other, fs::metadata(&locked).unwrap().permissions()).unwrap(); fs::remove_file(other).is_ok() };
+    pile.files.retain(|(path, _)| *path != plain);
+    let held = fs::File::options().read(true).share_mode(1).open(&busy).unwrap();
+    assert_eq!(clean::clear(&pile, later(3)), if lets_go { 90 } else { 80 });
+    assert_eq!([locked.exists(), busy.exists(), plain.exists(), dotted.exists()], [!lets_go, true, true, false]);
+    drop(held);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_folder_that_became_a_link_since_leads_nowhere() {
+    let made = Made::new("became");
+    let (keep, inside) = (made.file("beside/same.tmp", 10), made.file("temp/a/same.tmp", 10));
+    let pile = clean::pile(&made.0.join("temp"), later(3), Rules::default());
+    assert_eq!(pile.total(), 10);
+    fs::remove_file(&inside).unwrap();
+    fs::remove_dir(made.0.join("temp/a")).unwrap();
+    let made_it = std::os::windows::fs::symlink_dir(made.0.join("beside"), made.0.join("temp/a")).is_ok()
+        || std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(made.0.join("temp").join("a")).arg(made.0.join("beside")).status().is_ok_and(|end| end.success());
+    if !(made_it && inside.exists()) {
+        // Wine can't make one.
+        assert!(std::env::var_os("WINEPREFIX").is_some(), "there's no link to try it with");
+        return;
+    }
+    assert_eq!(clean::clear(&pile, later(3)), 0);
+    assert!(keep.exists());
+    assert!(clean::pile(&made.0.join("temp"), later(3), Rules::default()).files.is_empty());
+}
+
 #[cfg(unix)]
 #[test]
 fn a_link_out_of_temp_is_left_alone() {

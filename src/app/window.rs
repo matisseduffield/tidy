@@ -57,6 +57,9 @@ impl Panel {
         Self { section, letter, path: Vec::new(), selected: None, sure: false, switching: None, view: Default::default(), close: View::Map, before: View::Map, scroll: 0.0, from: None }
     }
 
+    /// Whether it shows a whole drive with nothing pressed yet, so that another look at that drive can take its place.
+    pub(super) fn is_calm(&self) -> bool { self.path.is_empty() && self.selected.is_none() && self.close == View::Map }
+
     /// The whole drive again.
     pub(super) fn start_over(&mut self, ctx: &egui::Context) {
         self.path.clear();

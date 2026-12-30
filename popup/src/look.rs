@@ -52,7 +52,8 @@ fn has(letter: char) -> &'static [&'static str] {
         0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7FF => &["malgun.ttf"],
         0x3040..=0x30FF | 0x31F0..=0x31FF => &["YuGothM.ttc", "msgothic.ttc"],
         0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFFEF | 0x20000..=0x3FFFF => &["msyh.ttc", "YuGothM.ttc", "msgothic.ttc"],
-        _ => &["segoeui.ttf", "seguisym.ttf"],
+        0x1F000..=0x1FBFF => &["seguiemj.ttf", "seguisym.ttf"],
+        _ => &["segoeui.ttf", "seguiemj.ttf", "seguisym.ttf"],
     }
 }
 
@@ -117,6 +118,29 @@ mod tests {
         assert_eq!(wide('\u{65E5}'), [100.0; 2]);
         assert_ne!(boxed, [100.0; 2]);
         assert_eq!((wide('\u{65E6}'), wide('a')), (boxed, plain), "nobody has the first, and Inter has the other");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_emoji_keeps_its_own_colours() {
+        let folder = std::env::temp_dir().join(format!("popup-emoji-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        // It has one red square, as a face and as a star.
+        std::fs::write(folder.join("seguiemj.ttf"), include_bytes!("../one-emoji.ttf")).unwrap();
+        let ctx = egui::Context::default();
+        style(&ctx);
+        ctx.set_font_providers(Vec::new());
+        lend(&ctx, folder.clone());
+        let coloured = |words: &str| {
+            let mut all = Vec::new();
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let galley = ui.painter().layout_no_wrap(words.into(), bold(40.0), TEXT);
+                all = galley.rows.iter().flat_map(|row| row.glyphs.iter().map(|glyph| glyph.is_color)).collect();
+            });
+            out.textures_delta.clear();
+            all
+        };
+        assert_eq!(coloured("a\u{1F600}b\u{2B50}"), [false, true, false, true]);
         std::fs::remove_dir_all(folder).unwrap();
     }
 }
