@@ -1,7 +1,7 @@
 //! Find: a field, the apps that fit as tiles, and everything else below.
 
 use super::*;
-use tidy::find::{self, Hit, Index, Look as Sort, Target};
+use tidy::find::{self, Files, Hit, Index, Look as Sort, Packed, Target, Thing};
 
 const FIELD: f32 = 42.0;
 const TILES: f32 = 94.0;
@@ -21,10 +21,18 @@ pub struct Finder {
     pub at: usize,
     /// What wasn't there a moment ago, and whether that's because it has only just opened.
     new: (HashSet<String>, bool),
-    pub index: Option<Box<Index>>,
+    pub index: Index,
+    /// Whether the apps and settings are in there, and whether the files are, which take longer.
+    pub known: (bool, bool),
+    /// The files have just come: whether the lines that were there have to stay, and whether the grey ones still go.
+    landed: (bool, bool),
+    /// The same files as in there, for while Tidy is closed: then only these are kept. And whether they're being packed.
+    packed: (Option<Packed>, bool),
     played: HashMap<u32, u64>,
     since: Option<Instant>,
     making: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Which of the two are still being gathered.
+    left: [bool; 2],
     /// What's being opened. Some take a while, and may be pressed again meanwhile.
     opening: Option<String>,
 }
@@ -34,12 +42,16 @@ impl Finder {
         self.hits.0.iter().chain(&self.hits.1).nth(at)
     }
 
+    /// As it is while the files aren't there yet.
+    #[cfg(test)]
+    pub fn without_files(&mut self) { (self.index.files, self.packed.0, self.known.1, self.shown) = (Default::default(), None, false, None) }
+
     /// Something about it was changed in the settings.
     pub fn forget(&mut self) {
         if let Some(stop) = self.making.take() {
             stop.store(true, Ordering::Relaxed);
         }
-        (self.index, self.since, self.shown) = (None, None, None);
+        (self.index, self.packed.0, self.known, self.since, self.shown) = (Index::default(), None, (false, false), None, None);
     }
 }
 
@@ -63,6 +75,27 @@ fn look_of(hit: &Hit) -> (Icon, Color32) {
             Sort::Other => (Icon::File, GREY),
         },
         _ => (Icon::Apps, BLUE),
+    }
+}
+
+/// Where files are about to be.
+fn soon(ui: &egui::Ui, place: Rect, from: usize, seen: f32) {
+    let many = (place.height() / ROW).round() as usize;
+    let mut painter = ui.painter().clone();
+    painter.multiply_opacity(seen);
+    let time = if motion::calm() { 0.0 } else { ui.input(|i| i.time) as f32 };
+    for n in 0..many {
+        let row = Rect::from_min_size(pos2(place.left(), place.top() + n as f32 * ROW), vec2(place.width(), ROW));
+        // A wave of light that goes down.
+        let lit = if motion::calm() { 0.5 } else { ((time * 3.2 - n as f32 * 0.7).sin() + 1.0) / 2.0 };
+        let fill = white((13.0 + 15.0 * lit) as u8);
+        painter.rect_filled(Rect::from_center_size(row.left_center() + vec2(26.0, 0.0), Vec2::splat(32.0)), round(9.0), fill);
+        let (one, two) = ([152.0, 116.0, 174.0, 134.0, 160.0, 108.0][(n + from) % 6], [74.0, 96.0, 62.0, 84.0, 70.0, 90.0][(n + from) % 6]);
+        painter.rect_filled(Rect::from_min_size(row.left_center() + vec2(54.0, -13.0), vec2(one, 9.0)), round(4.5), fill);
+        painter.rect_filled(Rect::from_min_size(row.left_center() + vec2(54.0, 5.0), vec2(two, 8.0)), round(4.0), fill);
+    }
+    if !motion::calm() && platform::is_open() {
+        ui.ctx().request_repaint_after(motion::BEAT);
     }
 }
 
@@ -140,6 +173,7 @@ impl App {
         self.page = Page::Find;
         (self.finder.typed, self.finder.shown, self.finder.at) = (String::new(), None, 0);
         self.finder.hits = Default::default();
+        self.finder.landed = (false, false);
         self.finder.opening = None;
         self.gather();
     }
@@ -150,36 +184,112 @@ impl App {
             return;
         }
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.finder.making = Some(stop.clone());
+        (self.finder.making, self.finder.left) = (Some(stop.clone()), [true; 2]);
         let everywhere = self.prefs.everywhere;
+        // Both at the same time, as someone may be waiting for it: asking Windows what its apps are called takes a while too.
+        let halt = stop.clone();
         self.aside(move |machine| {
-            let index = Box::new(machine.index(everywhere, &stop));
+            let things = machine.things();
             let played = machine.games().into_iter().map(|game| (game.app, game.last)).collect();
-            News::Gathered(stop, (index, played))
+            News::Things(halt, (things, played))
+        });
+        self.aside(move |machine| {
+            let files = Box::new(machine.files(everywhere, &stop));
+            News::Files(stop, files)
         });
     }
 
-    pub(super) fn gathered(&mut self, stop: &std::sync::atomic::AtomicBool, (index, played): (Box<Index>, HashMap<u32, u64>)) {
-        // One that was stopped belongs to a choice that isn't there any more, also if it was done just before.
+    pub(super) fn found_things(&mut self, stop: &std::sync::atomic::AtomicBool, (things, played): (Vec<Thing>, HashMap<u32, u64>)) {
+        // Those that were stopped belong to a choice that isn't there any more, also if they were done just before.
         if stop.load(Ordering::Relaxed) { return }
-        (self.finder.index, self.finder.played, self.finder.making, self.finder.since, self.finder.shown) = (Some(index), played, None, Some(Instant::now()), None);
-        self.machine.rest();
+        (self.finder.index.things, self.finder.played, self.finder.known.0) = (things, played, true);
+        self.gathered(0);
+    }
+
+    pub(super) fn found_files(&mut self, stop: &std::sync::atomic::AtomicBool, files: Files) {
+        if stop.load(Ordering::Relaxed) { return }
+        let first = self.waits_for_files() && self.finder.known.0;
+        (self.finder.index.files, self.finder.packed.0, self.finder.known.1, self.finder.landed) = (files.into(), None, true, (first, first));
+        self.gathered(1);
+        if !self.open { self.pack_files() }
+    }
+
+    /// Nobody looks for any now, so they can take less room. Finding them again would take seconds, and unpacking takes a blink.
+    pub(super) fn pack_files(&mut self) {
+        if self.finder.packed.0.is_some() {
+            self.finder.index.files = Default::default();
+        } else if !self.finder.index.files.is_empty() && !std::mem::replace(&mut self.finder.packed.1, true) {
+            let files = self.finder.index.files.clone();
+            self.aside(move |_| {
+                let packed = Packed::of(&files);
+                News::Packed(files, packed)
+            });
+        }
+    }
+
+    pub(super) fn packed_files(&mut self, files: Arc<Files>, packed: Packed) {
+        self.finder.packed.1 = false;
+        // Others may have come meanwhile.
+        if Arc::ptr_eq(&files, &self.finder.index.files) { self.finder.packed.0 = Some(packed) }
+        drop(files);
+        if !self.open {
+            self.pack_files();
+            self.machine.rest();
+        }
+    }
+
+    fn unpack_files(&mut self) {
+        let Some(packed) = self.finder.packed.0.as_ref().filter(|_| self.finder.index.files.is_empty()) else { return };
+        match packed.open() {
+            Some(files) => self.finder.index.files = files.into(),
+            None => {
+                (self.finder.packed.0, self.finder.known.1, self.finder.since) = (None, false, None);
+                self.gather();
+            }
+        }
+    }
+
+    /// One of the two is there. What was chosen stays chosen, wherever it is now.
+    fn gathered(&mut self, part: usize) {
+        self.finder.shown = None;
+        self.finder.left[part] = false;
+        if self.finder.left == [false; 2] {
+            (self.finder.making, self.finder.since) = (None, Some(Instant::now()));
+            self.machine.rest();
+        }
+    }
+
+    /// Whether files are looked for, but aren't there yet.
+    fn waits_for_files(&self) -> bool {
+        !self.finder.known.1 && self.prefs.finds().contains(&find::Part::Files) && !(self.prefs.only_apps && self.finder.typed.trim().is_empty())
     }
 
     fn look_up(&mut self) {
         if self.finder.shown.as_ref() == Some(&self.finder.typed) {
             return;
         }
+        self.unpack_files();
         let (parts, now) = (self.prefs.finds(), self.now());
         let only_apps = self.prefs.only_apps || !parts.contains(&find::Part::Files);
         let ctx = self.ctx.clone();
+        let waits = self.waits_for_files();
         let finder = &mut self.finder;
         let opening = finder.hits.0.is_empty() && finder.typed.is_empty();
         let before: HashSet<String> = finder.hits.0.iter().chain(&finder.hits.1).map(|hit| hit.target.id()).collect();
-        if let Some(index) = &finder.index {
-            // Without a tile there's room for two more rows.
+        let chosen = finder.hit(finder.at).map(|hit| hit.target.id());
+        // The apps come first. Files that are there sooner wait for them, or everything would jump.
+        if finder.known.0 {
+            let index = &finder.index;
+            let kept = if std::mem::take(&mut finder.landed.0) { std::mem::take(&mut finder.hits.1) } else { vec![] };
+            // Without a tile there's room for two more rows. Some of it is kept free for files that are still to come,
+            // and those then go below what's there already: someone may be about to press it.
             let trim = |(apps, mut rest): (Vec<Hit>, Vec<Hit>)| {
-                rest.truncate(if apps.is_empty() { 6 } else { 4 });
+                let room = if apps.is_empty() { 6 } else { 4 };
+                if !kept.is_empty() {
+                    rest.retain(|hit| kept.iter().all(|known| known.target.id() != hit.target.id()));
+                    rest.splice(0..0, kept);
+                }
+                rest.truncate(if waits { room / 2 } else { room });
                 (apps, rest)
             };
             finder.hits = trim(if finder.typed.trim().is_empty() {
@@ -193,9 +303,10 @@ impl App {
             }
         }
         if finder.shown.is_none() {
-            finder.at = finder.at.min((finder.hits.0.len() + finder.hits.1.len()).saturating_sub(1));
+            let now = chosen.and_then(|id| finder.hits.0.iter().chain(&finder.hits.1).position(|hit| hit.target.id() == id));
+            finder.at = now.unwrap_or(finder.at.min((finder.hits.0.len() + finder.hits.1.len()).saturating_sub(1)));
         } else {
-            finder.at = 0;
+            (finder.at, finder.landed.1) = (0, false);
         }
         finder.shown = Some(finder.typed.clone());
     }
@@ -294,13 +405,14 @@ impl App {
         self.look_up();
 
         let place = Rect::from_min_max(pos2(area.left(), field.bottom() + GAP), area.max);
-        if self.finder.index.is_none() {
+        let waits = self.waits_for_files();
+        if !self.finder.known.0 {
             spinner(ui, place.center() - vec2(0.0, 14.0), 30.0, TEXT);
             write_mid(ui.painter(), place.center() + vec2(0.0, 22.0), "Looking", medium(13.0), 200.0, QUIET);
             return;
         }
         let (apps, rest) = self.finder.hits.clone();
-        if apps.is_empty() && rest.is_empty() {
+        if apps.is_empty() && rest.is_empty() && !waits {
             badge(ui.painter(), place.center() - vec2(0.0, 26.0), Icon::Search, GREY, 48.0);
             write_mid(ui.painter(), place.center() + vec2(0.0, 18.0), "Nothing found", bold(15.0), 250.0, TEXT);
             write_mid(ui.painter(), place.center() + vec2(0.0, 38.0), "Try a part of the name", medium(13.0), 250.0, QUIET);
@@ -340,6 +452,12 @@ impl App {
             }
         }
         let top = place.top() + if apps.is_empty() { 0.0 } else { TILES + 6.0 };
+        // Where the files will be. Once they come, the grey goes while they appear.
+        let seen = if waits { 1.0 } else if self.finder.landed.1 { gone.map_or(0.0, |gone| 1.0 - motion::ease(gone / motion::QUICK)) } else { 0.0 };
+        if seen > 0.0 {
+            let from = rest.iter().filter(|hit| waits || !new.0.contains(&hit.target.id())).count();
+            soon(ui, Rect::from_min_max(pos2(area.left(), top + from as f32 * ROW), area.max), from, seen);
+        }
         let mut show = None;
         for (n, hit) in rest.iter().enumerate() {
             let at = apps.len() + n;

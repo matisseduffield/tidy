@@ -4,7 +4,7 @@ use crate::{
     apart,
     apps::{self, App, Ended, Kind, Left, Raw, Running, Trace, Uninstaller, Wait},
     backup::{self, Copy, Done, Item, Offer, To, Trouble},
-    find::{self, Files, Index, Target, Thing},
+    find::{self, Files, Target, Thing},
     saves::{self, Places},
     clean::{self, Pile, Rules},
     machine::{Heap, Junk, Machine, Space},
@@ -984,7 +984,17 @@ impl Machine for Real {
 
     fn may_start_along(&self) -> bool { true }
 
-    fn index(&self, everywhere: bool, stop: &AtomicBool) -> Index {
+    fn things(&self) -> Vec<Thing> {
+        let _com = Com::new();
+        let mut things: Vec<Thing> = self.games().into_iter().map(|game| Thing::new(game.name, "Game", Target::Game(game.app))).collect();
+        for more in shortcuts().into_iter().chain(store_things()) {
+            if !things.iter().any(|known| known.name.eq_ignore_ascii_case(&more.name)) { things.push(more) }
+        }
+        things.extend(find::settings());
+        things
+    }
+
+    fn files(&self, everywhere: bool, stop: &AtomicBool) -> Files {
         let mut roots: Vec<PathBuf> = folder("USERPROFILE").into_iter().collect();
         // Folders that were moved somewhere else.
         for (name, usual) in [("Personal", "Documents"), ("Desktop", "Desktop"), ("My Pictures", "Pictures"), ("My Video", "Videos"), ("My Music", "Music")] {
@@ -992,17 +1002,7 @@ impl Machine for Real {
         }
         roots.extend(downloads().filter(|path| !roots.iter().any(|root| path.starts_with(root))));
         if everywhere { roots.extend(self.drives(false).iter().map(|space| PathBuf::from(format!("{}:\\", space.letter)))) }
-        // Both at the same time, as someone may be waiting for it: asking Windows what its apps are called takes a while too.
-        std::thread::scope(|scope| {
-            let files = scope.spawn(|| -> Files { find::files(&roots, if everywhere { 2_000_000 } else { 1_000_000 }, stop) });
-            let _com = Com::new();
-            let mut things: Vec<Thing> = self.games().into_iter().map(|game| Thing::new(game.name, "Game", Target::Game(game.app))).collect();
-            for more in shortcuts().into_iter().chain(store_things()) {
-                if !things.iter().any(|known| known.name.eq_ignore_ascii_case(&more.name)) { things.push(more) }
-            }
-            things.extend(find::settings());
-            Index { things, files: files.join().expect("only looks") }
-        })
+        find::files(&roots, if everywhere { 2_000_000 } else { 1_000_000 }, stop)
     }
 
     fn face(&self, target: &Target) -> Option<image::RgbaImage> {

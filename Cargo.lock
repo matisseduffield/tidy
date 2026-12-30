@@ -2533,10 +2533,11 @@ dependencies = [
 
 [[package]]
 name = "tidy"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "eframe",
  "image",
+ "miniz_oxide 0.8.9",
  "popup",
  "renew",
  "serde",

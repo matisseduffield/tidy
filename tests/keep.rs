@@ -211,7 +211,7 @@ fn home() -> Made {
 fn index(files: Files) -> Index {
     let mut things = vec![Thing::new("Orbiter", "Game", Target::Game(102)), Thing::new("Orb Editor", "App", Target::Store("x".into())), Thing::new("Visual Studio Code", "App", Target::Store("code".into())), Thing::new("Discord", "App", Target::Store("discord".into()))];
     things.extend(find::settings());
-    Index { things, files }
+    Index { things, files: files.into() }
 }
 
 #[test]
@@ -252,7 +252,7 @@ fn a_file_that_is_opened_a_lot_comes_first() {
     let list: Vec<(String, u64)> = (0..30).map(|n| (format!("Notes {n}/Übung 1.PDF"), 5)).collect();
     let files = Files::of("C:/Users/sam", &list.iter().map(|(place, at)| (place.as_str(), *at)).collect::<Vec<_>>());
     let often = files.path((0..files.len()).find(|&at| files.path(at).ends_with("Notes 23/Übung 1.PDF")).unwrap());
-    let index = Index { things: vec![], files };
+    let index = Index { things: vec![], files: files.into() };
     let opened = HashMap::from([(often.to_string_lossy().into_owned(), (3, 1)), ("C:/Users/sam/Else/Übung 1.PDF".into(), (9, 1))]);
     for typed in ["u", "ubung", "Übung 1.pdf", "u1p"] {
         let hits = index.search(typed, &ALL, &opened, NOW as u64, (3, 6)).1;

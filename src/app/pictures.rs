@@ -181,6 +181,14 @@ fn pictures() {
             screen.app.begin_find();
             screen.wait(0.1);
             save("h6 coming in", &screen);
+            for (typed, name) in [("", "h7 before files"), ("or", "h8 before files typed"), ("tram", "h9 before files only")] {
+                let mut screen = popup(false);
+                screen.keys();
+                screen.write(typed);
+                screen.app.finder.without_files();
+                screen.wait(0.7);
+                save(name, &screen);
+            }
         });
         s.spawn(|| {
             let mut screen = window(Section::Backup);

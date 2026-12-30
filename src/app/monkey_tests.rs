@@ -6,7 +6,7 @@ use super::tests::Screen;
 use super::*;
 use eframe::egui::Event as E;
 use std::sync::{Mutex, atomic::{AtomicBool, AtomicU64}};
-use tidy::{apps::{self, Ended, Left, Trace}, backup::{Copy, Done, Item, Kept, Offer, To, Trouble}, clean::Rules, find::{Index, Target, Thing}, machine::MadeUp, startup::Place};
+use tidy::{apps::{self, Ended, Left, Trace}, backup::{Copy, Done, Item, Kept, Offer, To, Trouble}, clean::Rules, find::{Files, Target, Thing}, machine::MadeUp, startup::Place};
 use window::Section;
 
 /// Quit is pressed as well, and would end the test itself.
@@ -179,11 +179,16 @@ impl Machine for Wild {
     fn show(&self, _: &Path) {}
     fn pretends(&self) -> bool { true }
 
-    fn index(&self, everywhere: bool, stop: &AtomicBool) -> Index {
+    fn things(&self) -> Vec<Thing> {
         self.slowly();
-        let mut index = self.base.index(everywhere, stop);
-        index.things.extend(ODD.iter().map(|name| Thing::new(*name, "App", Target::Store((*name).into()))));
-        index
+        let mut things = self.base.things();
+        things.extend(ODD.iter().map(|name| Thing::new(*name, "App", Target::Store((*name).into()))));
+        things
+    }
+
+    fn files(&self, everywhere: bool, stop: &AtomicBool) -> Files {
+        self.slowly();
+        self.base.files(everywhere, stop)
     }
 
     fn face(&self, target: &Target) -> Option<image::RgbaImage> { if let Target::Game(app) = target { self.art(*app) } else { None } }

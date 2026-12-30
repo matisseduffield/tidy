@@ -57,15 +57,39 @@ fn one(what: &str, root: PathBuf) {
     let kept: Box<dyn std::any::Any> = if what == "names" {
         let files = tidy::find::files(&[root], 2_000_000, &Default::default());
         println!("{} names", files.len());
+        let begin = Instant::now();
+        let packed = tidy::find::Packed::of(&files);
+        print!("packed in {:.0} ms, takes {} KB, open again in", begin.elapsed().as_secs_f32() * 1000.0, packed.takes() >> 10);
+        for _ in 0..5 {
+            let begin = Instant::now();
+            assert_eq!(packed.open().unwrap().len(), files.len());
+            print!(" {:.0}", begin.elapsed().as_secs_f32() * 1000.0);
+        }
+        println!(" ms");
         Box::new(files)
     } else if what == "heaps" {
         let heaps = tidy::machine::find().heaps(Default::default());
         println!("{} files that can go", heaps.iter().flat_map(|heap| &heap.piles).map(|pile| pile.files.len()).sum::<usize>());
         Box::new(heaps)
     } else if what == "index" {
-        let index = tidy::machine::find().index(false, &Default::default());
-        println!("{} names, {} things", index.files.len(), index.things.len());
-        Box::new(index)
+        // Both at once, as the app does it.
+        let machine = tidy::machine::find();
+        let (things, files) = std::thread::scope(|s| {
+            let things = s.spawn(|| (machine.things(), begin.elapsed()));
+            let files = (machine.files(false, &Default::default()), begin.elapsed());
+            (things.join().unwrap(), files)
+        });
+        println!("{} things after {:.2} s, {} names after {:.2} s", things.0.len(), things.1.as_secs_f32(), files.0.len(), files.1.as_secs_f32());
+        let begin = Instant::now();
+        let packed = tidy::find::Packed::of(&files.0);
+        print!("packed in {:.0} ms, takes {} KB, open again in", begin.elapsed().as_secs_f32() * 1000.0, packed.takes() >> 10);
+        for _ in 0..5 {
+            let begin = Instant::now();
+            assert_eq!(packed.open().unwrap().len(), files.0.len());
+            print!(" {:.0}", begin.elapsed().as_secs_f32() * 1000.0);
+        }
+        println!(" ms");
+        Box::new((things.0, files.0))
     } else if what == "starts" {
         Box::new(tidy::machine::find().starts(&Default::default()))
     } else {

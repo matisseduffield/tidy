@@ -150,7 +150,10 @@ fn every_name_is_found_and_leads_back() {
         assert_eq!(known.len(), wanted.len());
         assert_eq!(known.iter().cloned().collect::<BTreeSet<_>>(), wanted);
         // Whatever part of a name is typed, in whichever letters: something with that in its name comes up, and nothing without.
-        let index = find::Index { things: vec![], files };
+        // Also after they were packed for a while.
+        let again = find::Packed::of(&files).open().unwrap();
+        assert_eq!(format!("{again:?}"), format!("{files:?}"));
+        let index = find::Index { things: vec![], files: again.into() };
         for path in known.iter().step_by(1 + known.len() / 40) {
             let name: Vec<char> = path.file_name().unwrap().to_string_lossy().chars().collect();
             let from = dice.below(name.len());
@@ -164,6 +167,19 @@ fn every_name_is_found_and_leads_back() {
                 for hit in &hits { assert!(!find::marks(&hit.name, &typed).is_empty() || asked.chars().count() > 1, "{typed:?} in {hit:?}") }
             }
         }
+    }
+}
+
+#[test]
+fn any_number_of_names_can_be_packed() {
+    let list: Vec<(String, u64)> = (0..90_000).map(|n| (format!("Folder {}/{}/Ünder {n} the Name.txt", n % 300, n % 7), n * 37_777 % 1_800_000_000)).collect();
+    for many in [0, 1, 7, list.len()] {
+        let list: Vec<(&str, u64)> = list[..many].iter().map(|(place, changed)| (&**place, *changed)).collect();
+        let files = find::Files::of("C:\\Users\\sam", &list);
+        let packed = find::Packed::of(&files);
+        let again = packed.open().unwrap();
+        assert!(again.len() >= many && format!("{again:?}") == format!("{files:?}"), "{many}");
+        assert!(packed.takes() < 100 + many * 12, "{many} take {}", packed.takes());
     }
 }
 

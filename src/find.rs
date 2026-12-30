@@ -4,7 +4,7 @@ use crate::listing;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}},
 };
 
 /// What opening something does.
@@ -100,7 +100,7 @@ pub struct Files {
     /// Which letters of those are big ones. With that a plain name needn't be kept twice.
     big: Vec<u64>,
     /// The names that say more than that, and whose they are.
-    odd: Vec<(u32, Box<str>)>,
+    odd: Arc<Vec<(u32, Box<str>)>>,
     all: Vec<One>,
     roots: Vec<PathBuf>,
     /// Whether there were more than fit.
@@ -129,7 +129,7 @@ impl Files {
             }
         } else {
             self.low.extend(name.chars().map(plain));
-            self.odd.push((at, name.into()));
+            Arc::make_mut(&mut self.odd).push((at, name.into()));
         }
         at
     }
@@ -138,7 +138,7 @@ impl Files {
     fn settle(&mut self) {
         self.low.shrink_to_fit();
         self.big.shrink_to_fit();
-        self.odd.shrink_to_fit();
+        Arc::make_mut(&mut self.odd).shrink_to_fit();
         self.all.shrink_to_fit();
     }
 
@@ -213,6 +213,73 @@ impl Files {
     }
 }
 
+/// The names while nobody looks for any: there can be hundreds of thousands, and this takes a quarter of the room.
+pub struct Packed { names: Pieces, big: Pieces, all: Pieces, many: usize, odd: Arc<Vec<(u32, Box<str>)>>, roots: Vec<PathBuf>, cut: bool }
+
+/// Bytes in pieces that don't need each other, so that several can be unpacked at once.
+struct Pieces(Vec<(usize, Box<[u8]>)>);
+
+impl Pieces {
+    const LONG: usize = 1 << 20;
+
+    fn of(bytes: &[u8]) -> Self {
+        Self(bytes.chunks(Self::LONG).map(|piece| (piece.len(), miniz_oxide::deflate::compress_to_vec(piece, 4).into_boxed_slice())).collect())
+    }
+
+    /// None if it isn't what it was, which would take broken memory.
+    fn open(&self) -> Option<Vec<u8>> {
+        let mut bytes = vec![0; self.0.iter().map(|(long, _)| long).sum()];
+        let whole = std::sync::atomic::AtomicBool::new(true);
+        let left = std::sync::Mutex::new(bytes.chunks_mut(Self::LONG).zip(&self.0));
+        let work = || while let Some((room, (long, packed))) = { let mut left = left.lock().unwrap(); left.next() } {
+            if miniz_oxide::inflate::decompress_slice_iter_to_slice(room, std::iter::once(&**packed), false, true) != Ok(*long) { whole.store(false, Relaxed) }
+        };
+        // Someone's waiting for it.
+        let helpers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8)).min(self.0.len());
+        std::thread::scope(|s| {
+            for _ in 1..helpers { s.spawn(work); }
+            work();
+        });
+        whole.into_inner().then_some(bytes)
+    }
+
+    fn takes(&self) -> usize { self.0.iter().map(|(_, packed)| packed.len()).sum() }
+}
+
+impl Packed {
+    pub fn of(files: &Files) -> Self {
+        // Numbers next to each other are much alike when only what changed is written down, the same byte of each together.
+        let (mut before, mut columns) = ([0u32; 3], vec![0u8; files.all.len() * 12]);
+        let many = files.all.len();
+        for (at, one) in files.all.iter().enumerate() {
+            let now = [one.from, one.inside, one.changed];
+            for (n, (now, before)) in now.iter().zip(&before).enumerate() {
+                for (byte, value) in now.wrapping_sub(*before).to_le_bytes().into_iter().enumerate() { columns[(n * 4 + byte) * many + at] = value }
+            }
+            before = now;
+        }
+        let big: Vec<u8> = files.big.iter().flat_map(|big| big.to_le_bytes()).collect();
+        Self { names: Pieces::of(files.low.as_bytes()), big: Pieces::of(&big), all: Pieces::of(&columns), many, odd: files.odd.clone(), roots: files.roots.clone(), cut: files.cut }
+    }
+
+    pub fn open(&self) -> Option<Files> {
+        let (low, big, columns) = (String::from_utf8(self.names.open()?).ok()?, self.big.open()?, self.all.open()?);
+        let mut before = [0u32; 3];
+        let mut all = Vec::with_capacity(self.many);
+        for at in 0..self.many {
+            for (n, before) in before.iter_mut().enumerate() {
+                *before = before.wrapping_add(u32::from_le_bytes([0, 1, 2, 3].map(|byte| columns[(n * 4 + byte) * self.many + at])));
+            }
+            all.push(One { from: before[0], inside: before[1], changed: before[2] });
+        }
+        let big = big.chunks_exact(8).map(|big| u64::from_le_bytes(big.try_into().unwrap())).collect();
+        Some(Files { low, big, odd: self.odd.clone(), all, roots: self.roots.clone(), cut: self.cut })
+    }
+
+    /// How much room it takes.
+    pub fn takes(&self) -> usize { self.names.takes() + self.big.takes() + self.all.takes() }
+}
+
 /// Folders that hold what programs need, not what someone made.
 fn is_inner(name: &str, on_top: bool) -> bool {
     const INNER: [&str; 6] = ["appdata", "node_modules", "__pycache__", "steamapps", "windowsapps", "tidy backup"];
@@ -267,7 +334,7 @@ pub enum Part { Apps, Files, Settings }
 
 /// Everything that can be found.
 #[derive(Debug, Default)]
-pub struct Index { pub things: Vec<Thing>, pub files: Files }
+pub struct Index { pub things: Vec<Thing>, pub files: Arc<Files> }
 
 /// How well a name fits, or None if it doesn't. `name` and `asked` are folded, and `words` are those of `asked`.
 fn fits(name: &str, asked: &str, words: &[&str]) -> Option<i32> {

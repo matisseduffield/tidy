@@ -1,7 +1,7 @@
 //! The PC, as far as the app needs it. There's the real one, one that's made up for tests and pictures, and the real one with its
 //! hands tied, for trying the app without changing a thing.
 
-use crate::{apps::{self, App, Ended, Kind, Left, Trace}, backup::{self, Copy, Done, Item, Kept, Offer, To, Trouble}, clean::{Pile, Rules}, find::{self, Files, Index, Target, Thing}, grew::{self, Day}, listing::Entry, prefs::Speed, scan::{Drive, Progress}, sift, startup::{self, Place, Start, Weight}, steam::Game, twins};
+use crate::{apps::{self, App, Ended, Kind, Left, Trace}, backup::{self, Copy, Done, Item, Kept, Offer, To, Trouble}, clean::{Pile, Rules}, find::{self, Files, Target, Thing}, grew::{self, Day}, listing::Entry, prefs::Speed, scan::{Drive, Progress}, sift, startup::{self, Place, Start, Weight}, steam::Game, twins};
 use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}}};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -69,8 +69,10 @@ pub trait Machine: Send + Sync {
     /// Gives back memory that isn't needed any more.
     fn rest(&self) {}
 
-    /// The names of all that can be found: in someone's own folder, or on every drive.
-    fn index(&self, everywhere: bool, stop: &AtomicBool) -> Index;
+    /// The apps, games and settings that can be found.
+    fn things(&self) -> Vec<Thing>;
+    /// The names of the files that can be found: in someone's own folder, or on every drive. Takes much longer.
+    fn files(&self, everywhere: bool, stop: &AtomicBool) -> Files;
     /// The logo of an app or a game.
     fn face(&self, target: &Target) -> Option<image::RgbaImage>;
     fn open(&self, target: &Target) -> Result<(), String>;
@@ -153,7 +155,8 @@ impl<M: Machine> Machine for OnlyLooking<M> {
     fn show(&self, path: &Path) { self.0.show(path) }
     fn rest(&self) { self.0.rest() }
     fn windows_page(&self, address: &str) { self.0.windows_page(address) }
-    fn index(&self, everywhere: bool, stop: &AtomicBool) -> Index { self.0.index(everywhere, stop) }
+    fn things(&self) -> Vec<Thing> { self.0.things() }
+    fn files(&self, everywhere: bool, stop: &AtomicBool) -> Files { self.0.files(everywhere, stop) }
     fn face(&self, target: &Target) -> Option<image::RgbaImage> { self.0.face(target) }
     fn open(&self, _: &Target) -> Result<(), String> { Err(LOOKING.into()) }
     fn own_drive(&self) -> char { self.0.own_drive() }
@@ -323,16 +326,19 @@ impl Machine for MadeUp {
         all.into_iter().filter(|start| !cleared.contains(&(start.key.clone(), Kind::Startup))).collect()
     }
 
-    fn index(&self, _: bool, _: &AtomicBool) -> Index {
+    fn things(&self) -> Vec<Thing> {
         let mut things: Vec<Thing> = self.games().into_iter().map(|game| Thing::new(game.name, "Game", Target::Game(game.app))).collect();
         things.extend(["Orb Editor", "Studio", "Harbour Chat", "Night Recorder", "Notepad", "Calculator"].map(|name| Thing::new(name, "App", Target::Store(name.into()))));
         things.extend(find::settings());
+        things
+    }
+
+    fn files(&self, _: bool, _: &AtomicBool) -> Files {
         let ago = |days: u64| self.now - days * 86_400;
-        let files = Files::of("C:/Users/sam", &[
+        Files::of("C:/Users/sam", &[
             ("Documents/Orbit notes.pdf", ago(1)), ("Pictures/orb-wallpaper.png", ago(170)), ("Downloads/Orbiter mods/readme.txt", ago(200)), ("Videos/Orbiter finals.mp4", ago(60)),
             ("Videos/Beach day.mp4", ago(0)), ("Documents/Holiday plan.docx", ago(1) + 9), ("Pictures/Lisbon/tram.jpg", ago(2)), ("Documents/Budget.xlsx", ago(3)), ("Music/Evening mix.mp3", ago(5)),
-        ]);
-        Index { things, files }
+        ])
     }
 
     fn face(&self, target: &Target) -> Option<image::RgbaImage> {

@@ -491,6 +491,128 @@ fn a_right_click_opens_the_menu_also_while_the_window_is_open() {
     assert!(screen.app.panel.is_none() && screen.words().iter().any(|word| word.starts_with("Quit")), "{:?}", screen.words());
 }
 
+/// Find while the files aren't there yet, and how they come.
+fn before_files(typed: &str) -> Screen {
+    let mut screen = popup();
+    screen.keys();
+    screen.write(typed);
+    screen.app.finder.without_files();
+    screen.wait(0.6);
+    screen
+}
+
+fn files_come(screen: &mut Screen) {
+    let still = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let files = screen.app.machine.files(false, &still);
+    screen.app.tell.send(News::Files(still, Box::new(files))).unwrap();
+    screen.wait(0.6);
+}
+
+#[test]
+fn apps_do_not_wait_for_the_files() {
+    let mut screen = before_files("");
+    assert!(screen.has("Orbiter") && !screen.has("Looking") && !screen.has("Nothing found"));
+    assert_eq!((screen.app.finder.hits.0.len(), screen.app.finder.hits.1.len()), (3, 0));
+    files_come(&mut screen);
+    assert_eq!((screen.app.finder.hits.0.len(), screen.app.finder.hits.1.len()), (3, 4));
+    assert!(screen.delay > Duration::from_secs(5), "and then it's still: {:?}", screen.delay);
+    screen.write("orb");
+    screen.key(Key::Enter);
+    screen.settle();
+    assert_eq!(screen.pc.opened.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn what_is_there_already_stays_where_it_is_when_the_files_come() {
+    let mut screen = before_files("or");
+    let ids = |screen: &Screen| screen.app.finder.hits.0.iter().chain(&screen.app.finder.hits.1).map(|hit| hit.target.id()).collect::<Vec<_>>();
+    let before = ids(&screen);
+    assert_eq!(before.len(), 5, "there's room for files: {before:?}");
+    screen.key(Key::ArrowDown);
+    screen.key(Key::ArrowDown);
+    assert_eq!(screen.app.finder.at, 4);
+    files_come(&mut screen);
+    let after = ids(&screen);
+    assert!(after.len() == 7 && after[..5] == before, "{before:?} {after:?}");
+    assert!(screen.app.finder.hits.1[2..].iter().all(|hit| hit.target.path().is_some()), "{after:?}");
+    screen.key(Key::Enter);
+    screen.settle();
+    assert_eq!(screen.pc.opened.lock().unwrap()[0].id(), before[4]);
+    // The next letters sort everything as always.
+    screen.keys();
+    screen.write("or");
+    assert_ne!(ids(&screen)[3..5], before[3..]);
+}
+
+#[test]
+fn it_only_says_that_nothing_is_found_once_the_files_are_there() {
+    for only_apps in [false, true] {
+        for (typed, there) in [("tram", true), ("zzqq", false)] {
+            let mut screen = popup();
+            screen.app.prefs.only_apps = only_apps;
+            screen.keys();
+            screen.write(typed);
+            screen.app.finder.without_files();
+            screen.wait(0.6);
+            assert!(!screen.has("Nothing found"), "{typed}");
+            screen.key(Key::Enter);
+            screen.settle();
+            assert!(screen.pc.opened.lock().unwrap().is_empty() && screen.app.open);
+            files_come(&mut screen);
+            assert_eq!((screen.has("Nothing found"), !screen.app.finder.hits.1.is_empty()), (!there, there), "{typed}");
+        }
+    }
+}
+
+#[test]
+fn the_files_are_packed_while_it_is_closed() {
+    let mut screen = popup();
+    screen.keys();
+    screen.write("or");
+    let found = |screen: &Screen| screen.app.finder.hits.1.iter().map(|hit| (hit.name.clone(), hit.target.id())).collect::<Vec<_>>();
+    let before = found(&screen);
+    assert!(before.iter().any(|(name, _)| name == "Orbit notes.pdf"));
+    for _ in 0..3 {
+        screen.app.close();
+        screen.settle();
+        assert!(screen.app.finder.index.files.is_empty() && screen.app.finder.known == (true, true));
+        screen.keys();
+        screen.write("or");
+        assert_eq!(found(&screen), before);
+    }
+    // Closed and opened again before they were packed.
+    screen.app.finder.without_files();
+    files_come(&mut screen);
+    screen.app.close();
+    screen.keys();
+    screen.write("or");
+    screen.settle();
+    assert_eq!(found(&screen), before);
+    // Ones that come while it's closed.
+    screen.app.close();
+    screen.settle();
+    screen.app.finder.without_files();
+    files_come(&mut screen);
+    screen.settle();
+    assert!(screen.app.finder.index.files.is_empty());
+    screen.keys();
+    screen.write("or");
+    assert_eq!(found(&screen), before);
+}
+
+#[test]
+fn files_that_are_there_before_the_apps_wait_for_them() {
+    let mut screen = popup();
+    screen.keys();
+    screen.app.finder.known.0 = false;
+    screen.app.begin_find();
+    screen.write("or");
+    assert!(screen.has("Looking") && screen.app.finder.hits.1.is_empty());
+    screen.key(Key::Enter);
+    screen.settle();
+    assert!(screen.pc.opened.lock().unwrap().is_empty());
+}
+
 #[test]
 fn find_is_still_while_nothing_is_typed() {
     let mut screen = popup();
@@ -1776,10 +1898,10 @@ fn names_gathered_for_another_choice_do_not_count() {
     while screen.app.busy.load(Ordering::Relaxed) > 0 { std::thread::sleep(Duration::from_millis(5)) }
     screen.app.finder.forget();
     screen.frame(Vec::new());
-    assert!(screen.app.finder.index.is_none(), "those are from where it looked before");
+    assert!(screen.app.finder.known == (false, false) && screen.app.finder.index.things.is_empty() && screen.app.finder.index.files.is_empty(), "those are from where it looked before");
     screen.app.begin_find();
     screen.settle();
-    assert!(screen.app.finder.index.is_some());
+    assert!(screen.app.finder.known == (true, true) && !screen.app.finder.index.files.is_empty());
 }
 
 #[test]

@@ -72,8 +72,12 @@ enum News {
     Removed(PathBuf, Taken, Result<(), String>),
     Weighed(HashMap<String, Weight>),
     Checked(settings::Found),
-    /// The names of everything that can be found, and when each game was last played. Also whether it was stopped.
-    Gathered(Arc<std::sync::atomic::AtomicBool>, (Box<tidy::find::Index>, HashMap<u32, u64>)),
+    /// The apps and settings that can be found, and when each game was last played. Also whether it was stopped.
+    Things(Arc<std::sync::atomic::AtomicBool>, (Vec<tidy::find::Thing>, HashMap<u32, u64>)),
+    /// The names of the files that can be found.
+    Files(Arc<std::sync::atomic::AtomicBool>, Box<tidy::find::Files>),
+    /// The same names, for while nobody looks for any.
+    Packed(Arc<tidy::find::Files>, tidy::find::Packed),
     Face(String, Option<u32>, Option<image::RgbaImage>),
     Opened(String, Result<(), String>),
     Offers(Vec<tidy::backup::Offer>),
@@ -621,7 +625,9 @@ impl App {
                     self.keep_prefs();
                     self.fresh = None;
                 }
-                News::Gathered(stop, found) => self.gathered(&stop, found),
+                News::Things(stop, found) => self.found_things(&stop, found),
+                News::Files(stop, files) => self.found_files(&stop, *files),
+                News::Packed(files, packed) => self.packed_files(files, packed),
                 News::Face(id, app, face) => {
                     let texture = face.map(|face| Face::new(&self.ctx, &face, app));
                     self.logos.insert(id, texture);
@@ -1010,6 +1016,7 @@ impl App {
             self.looked.clear();
             self.closer.twins.clear();
         }
+        self.pack_files();
         self.machine.rest();
     }
 
