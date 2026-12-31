@@ -68,6 +68,16 @@ pub fn draw(painter: &Painter, at: Pos2, icon: Icon, size: f32, width: f32, ink:
     }
 }
 
+/// What the settings have before their words.
+pub type Sign = Icon;
+
+/// The one colour of every icon. Only logos have their own, and what says how something is.
+pub const ICON: Color32 = QUIET;
+
+pub fn sign(painter: &Painter, middle: Pos2, icon: Sign, size: f32, ink: Color32) {
+    draw(painter, middle, icon, size * 0.92, 1.6, ink);
+}
+
 /// A drawing on a coloured tile.
 pub fn badge(painter: &Painter, middle: Pos2, icon: Icon, colour: Color32, size: f32) {
     painter.rect_filled(Rect::from_center_size(middle, Vec2::splat(size)), round(size * 0.27), colour);

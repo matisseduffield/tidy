@@ -596,7 +596,7 @@ impl Run {
     fn mean_it(&mut self) -> String {
         const LEADS: [&str; 37] = [
             "Look inside", "Go back", "Stop copying", "Stop", "Add", "Start", "Copy now", "Another folder", "Turn off", "Turn on", "Biggest", "Saved twice", "Untouched", "Grew", "Pick the sure ones", "Keep all", "All apps", "Reset", "Month", "2 years",
-            "Everything, by folder", "Advanced options", "Drives always ready", "Forget", "Look again", "Old downloads", "Recycle Bin", "Temporary files", "Back", "D:", "E:", "Cancel", "USB drives", "100 MB", "Every day", "By hand", "Name",
+            "Everything, by folder", "Reset settings", "Always ready", "Forget", "Look again", "Old downloads", "Recycle Bin", "Temporary files", "Back", "D:", "E:", "Cancel", "USB drives", "100 MB", "Every day", "By hand", "Name",
         ];
         if self.dice.roll(6) == 0 && self.screen.app.panel.as_ref().is_some_and(|panel| panel.section == Section::Drives && self.screen.app.looks.contains_key(&panel.letter)) {
             use closer_page::View;
@@ -708,7 +708,8 @@ impl Run {
         let (app, w) = (&self.screen.app, self.pc.w());
         let spaces: Vec<Space> = w.spaces.iter().filter(|space| app.prefs.usb || !space.loose).cloned().collect();
         assert_eq!(app.spaces, spaces);
-        for junk in Junk::ALL { assert_eq!(app.heaps[junk as usize].items().collect::<Vec<_>>(), w.heaps(app.prefs.rules())[junk as usize].items().collect::<Vec<_>>(), "{junk:?}") }
+        let lists = app.lists();
+        for junk in Junk::ALL { assert_eq!(lists[junk as usize].items().collect::<Vec<_>>(), w.heaps(app.prefs.rules())[junk as usize].items().collect::<Vec<_>>(), "{junk:?}") }
         let on = |starts: &[Start]| { let mut all: Vec<(String, bool)> = starts.iter().map(|start| (start.id(), start.on)).collect(); all.sort(); all };
         assert_eq!(on(&app.starts), on(&w.starts));
         if app.installed.known {

@@ -59,22 +59,22 @@ pub(super) fn high() -> f32 {
     FIELD + GAP + 6.0 * ROW
 }
 
-fn look_of(hit: &Hit) -> (Icon, Color32) {
+fn look_of(hit: &Hit) -> Icon {
     match &hit.target {
-        Target::Page(_) => (Icon::Gear, GREY),
-        Target::Folder(_) => (Icon::Folder, ORANGE),
+        Target::Page(_) => Icon::Gear,
+        Target::Folder(_) => Icon::Folder,
         Target::File(_) => match find::look(&hit.name) {
-            Sort::Pdf => (Icon::Text, RED),
-            Sort::Text => (Icon::Text, BLUE),
-            Sort::Sheet => (Icon::Text, GREEN),
-            Sort::Picture => (Icon::Photo, LEAF),
-            Sort::Video => (Icon::Video, Color32::from_rgb(0xF2, 0x74, 0x50)),
-            Sort::Music => (Icon::Music, PINK),
-            Sort::Zip => (Icon::Zip, ORANGE),
-            Sort::Program => (Icon::Apps, VIOLET),
-            Sort::Other => (Icon::File, GREY),
+            Sort::Pdf => Icon::Text,
+            Sort::Text => Icon::Text,
+            Sort::Sheet => Icon::Text,
+            Sort::Picture => Icon::Photo,
+            Sort::Video => Icon::Video,
+            Sort::Music => Icon::Music,
+            Sort::Zip => Icon::Zip,
+            Sort::Program => Icon::Apps,
+            Sort::Other => Icon::File,
         },
-        _ => (Icon::Apps, BLUE),
+        _ => Icon::Apps,
     }
 }
 
@@ -413,7 +413,7 @@ impl App {
         }
         let (apps, rest) = self.finder.hits.clone();
         if apps.is_empty() && rest.is_empty() && !waits {
-            badge(ui.painter(), place.center() - vec2(0.0, 26.0), Icon::Search, GREY, 48.0);
+            sign(ui.painter(), place.center() - vec2(0.0, 26.0), Icon::Search, 26.0, ICON);
             write_mid(ui.painter(), place.center() + vec2(0.0, 18.0), "Nothing found", bold(15.0), 250.0, TEXT);
             write_mid(ui.painter(), place.center() + vec2(0.0, 38.0), "Try a part of the name", medium(13.0), 250.0, QUIET);
             return;
@@ -472,8 +472,8 @@ impl App {
             let over = ui.rect_contains_pointer(rect);
             glow(painter, rect.shrink2(vec2(0.0, 1.0)), 10.0, 26, on.max(if over { 0.45 } else { 0.45 * near(&ctx, &answer) }));
             let rect = rect.translate(vec2(0.0, motion::near(&ctx, 8.0 * (1.0 - come))));
-            let (icon, colour) = look_of(hit);
-            badge(painter, rect.left_center() + vec2(26.0, 0.0), icon, colour, 32.0);
+            let icon = look_of(hit);
+            sign(painter, rect.left_center() + vec2(26.0, 0.0), icon, 21.0, ICON);
             let path = hit.target.path().filter(|_| over || at == self.finder.at);
             let wide = rect.width() - 54.0 - if path.is_some() { 40.0 } else { 12.0 };
             marked(painter, rect.left_center() + vec2(54.0, -8.5), hit, &typed, 13.5, wide, false);

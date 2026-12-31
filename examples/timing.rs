@@ -70,6 +70,15 @@ fn one(what: &str, root: PathBuf) {
     } else if what == "heaps" {
         let heaps = tidy::machine::find().heaps(Default::default());
         println!("{} files that can go", heaps.iter().flat_map(|heap| &heap.piles).map(|pile| pile.files.len()).sum::<usize>());
+        let begin = Instant::now();
+        let packed = tidy::clean::Packed::of(heaps.iter().flat_map(|heap| &heap.piles)).unwrap();
+        print!("packed in {:.0} ms, takes {} KB, open again in", begin.elapsed().as_secs_f32() * 1000.0, packed.takes() >> 10);
+        for _ in 0..5 {
+            let begin = Instant::now();
+            assert!(packed.open().is_some());
+            print!(" {:.0}", begin.elapsed().as_secs_f32() * 1000.0);
+        }
+        println!(" ms");
         Box::new(heaps)
     } else if what == "index" {
         // Both at once, as the app does it.

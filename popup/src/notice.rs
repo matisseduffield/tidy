@@ -337,11 +337,10 @@ pub fn switch(ui: &egui::Ui, rect: Rect, updates: &Updates) -> bool {
     if answer.has_focus() {
         painter.rect_stroke(inner, CornerRadius::same(9), Stroke::new(1.5, BLUE), StrokeKind::Inside);
     }
-    let tile = Rect::from_center_size(rect.left_center() + vec2(26.0, 0.0), Vec2::splat(26.0));
-    painter.rect_filled(tile, CornerRadius::same(7), BLUE);
-    mark(painter, tile.center(), Mark::Down, 16.0, Color32::WHITE);
-    let left = rect.left_center() + vec2(51.0, 0.0);
-    write(painter, left - vec2(0.0, 9.5), SAYS, medium(14.0), rect.width() - 110.0, TEXT);
+    // Where it is on every other row, and in the same colour.
+    mark(painter, rect.left_center() + vec2(23.0, 0.0), Mark::Down, 16.0, QUIET);
+    let left = rect.left_center() + vec2(41.0, 0.0);
+    write(painter, left - vec2(0.0, 9.5), SAYS, medium(14.0), rect.width() - 100.0, TEXT);
     let under = match updates.looked() {
         _ if !on => "Asks GitHub once a day when it’s on".to_owned(),
         None if updates.failed() => "Couldn’t reach GitHub. Tries again every hour".into(),
@@ -351,7 +350,7 @@ pub fn switch(ui: &egui::Ui, rect: Rect, updates: &Updates) -> bool {
         Some(ago) if ago < 48 * 3600 => format!("You have the newest. Checked {} h ago", ago / 3600),
         Some(_) => "Couldn’t reach GitHub for days".into(),
     };
-    write(painter, left + vec2(0.0, 9.5), &under, medium(12.0), rect.width() - 110.0, QUIET);
+    write(painter, left + vec2(0.0, 9.5), &under, medium(12.0), rect.width() - 100.0, QUIET);
     let at = motion::turn(ctx, answer.id.with("on"), on, motion::QUICK);
     let track = Rect::from_center_size(rect.right_center() - vec2(30.0, 0.0), vec2(34.0, 20.0));
     painter.rect_filled(track, CornerRadius::same(10), white(38).lerp_to_gamma(BLUE, at));

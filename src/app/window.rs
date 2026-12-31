@@ -237,27 +237,28 @@ impl App {
         let painter = ui.painter();
         painter.rect_filled(side, 0.0, BAR);
         painter.vline(side.right() - 0.5, side.y_range(), Stroke::new(1.0, white(14)));
-        write(painter, pos2(18.0, 33.0), NAME, bold(16.0), 100.0, TEXT);
+        mark(painter, pos2(33.0, 33.0), 28.0);
+        write(painter, pos2(56.0, 33.0), NAME, bold(16.0), 100.0, TEXT);
         let place = |top: f32| Rect::from_min_size(pos2(10.0, top), vec2(SIDE - 21.0, 34.0));
         let now = self.panel.as_ref().map(|panel| panel.section);
         let size = self.picked_size();
         let on = self.starts.iter().filter(|start| start.on).count();
         let rows = [
-            (Section::Drives, 61.0, Icon::Drive, VIOLET, "Drives", String::new()),
-            (Section::Clean, 97.0, Icon::Sparkles, LEAF, "Clean up", if size > 0 { kinds::size(size) } else { String::new() }),
-            (Section::Apps, 133.0, Icon::Apps, PINK, "Apps", self.installed.many()),
-            (Section::Startup, 169.0, Icon::Rocket, ORANGE, "Startup", if on > 0 { on.to_string() } else { String::new() }),
-            (Section::Backup, 205.0, Icon::Shield, TEAL, "Backup", if self.keeping.kept.items.is_empty() { String::new() } else { self.keeping.kept.items.len().to_string() }),
-            (Section::Settings, 500.0, Icon::Sliders, BLUE, "Settings", String::new()),
-            (Section::About, 536.0, Icon::Info, GREY, "About", String::new()),
+            (Section::Drives, 61.0, Icon::Drive, "Drives", String::new()),
+            (Section::Clean, 97.0, Icon::Sparkles, "Clean up", if size > 0 { kinds::size(size) } else { String::new() }),
+            (Section::Apps, 133.0, Icon::Apps, "Apps", self.installed.many()),
+            (Section::Startup, 169.0, Icon::Rocket, "Startup", if on > 0 { on.to_string() } else { String::new() }),
+            (Section::Backup, 205.0, Icon::Shield, "Backup", if self.keeping.kept.items.is_empty() { String::new() } else { self.keeping.kept.items.len().to_string() }),
+            (Section::Settings, 500.0, Icon::Sliders, "Settings", String::new()),
+            (Section::About, 536.0, Icon::Info, "About", String::new()),
         ];
-        for (section, top, icon, colour, words, end) in rows {
+        for (section, top, icon, words, end) in rows {
             let rect = place(top);
             let answer = press(ui, rect, Id::unique(("section", section)), words);
             let on = motion::turn(&ctx, answer.id.with("on"), now == Some(section), motion::QUICK);
             glow(painter, rect, 9.0, 26, on.max(0.45 * near(&ctx, &answer)));
             focused(painter, rect, 9.0, &answer);
-            badge(painter, rect.left_center() + vec2(20.0, 0.0), icon, colour, 22.0);
+            sign(painter, rect.left_center() + vec2(20.0, 0.0), icon, 18.0, ICON.lerp_to_gamma(TEXT, on));
             write(painter, rect.left_center() + vec2(41.0, 0.0), words, medium(14.0), 100.0, TEXT);
             write_to(painter, rect.right_center() - vec2(10.0, 0.0), &end, medium(12.5), 60.0, QUIET);
             if section == Section::About {
@@ -525,12 +526,12 @@ impl App {
             _ => return None,
         };
         let removal = self.removal(tile, look, &path);
-        let (icon, colour) = sort_look(tile.kind);
+        let icon = sort_look(tile.kind).0;
         let painter = ui.painter();
         let picture = Rect::from_center_size(rect.left_center() + vec2(31.0, 0.0), Vec2::splat(38.0));
         match game.and_then(|game| game.texture.as_ref()) {
             Some(art) => game_cover(painter, picture, picture.size(), round(10.0), art, 1.0, 0.0),
-            None => badge(painter, picture.center(), inside_icon(tile, icon), colour, 38.0),
+            None => sign(painter, picture.center(), inside_icon(tile, icon), 26.0, ICON),
         }
         let end = rect.right_center() - vec2(14.0, 0.0);
         let left = rect.left_center() + vec2(62.0, 0.0);
@@ -712,9 +713,9 @@ impl App {
         let free: u64 = self.spaces.iter().map(|space| space.free).sum();
         let on = self.starts.iter().filter(|start| start.on).count();
         let tiles = [
-            (Icon::Drive, VIOLET, kinds::size(free), "Free"),
-            (Icon::Sparkles, LEAF, kinds::size(self.heaps.iter().map(|heap| heap.size).sum()), "Can go"),
-            (Icon::Rocket, ORANGE, on.to_string(), "At startup"),
+            (Icon::Drive, kinds::size(free), "Free"),
+            (Icon::Sparkles, kinds::size(self.heaps.iter().map(|heap| heap.size).sum()), "Can go"),
+            (Icon::Rocket, on.to_string(), "At startup"),
         ];
         let top = middle.y + 130.0;
         const WIDE: f32 = 132.0;
@@ -722,10 +723,10 @@ impl App {
         if notice::has_card(&self.updates) {
             notice::card(ui, Rect::from_min_size(pos2(left, top), vec2(3.0 * WIDE + 20.0, 104.0)), &self.updates, NAME);
         } else {
-            for (at, (icon, colour, number, words)) in tiles.into_iter().enumerate() {
+            for (at, (icon, number, words)) in tiles.into_iter().enumerate() {
                 let rect = Rect::from_min_size(pos2(left + at as f32 * (WIDE + 10.0), top), vec2(WIDE, 104.0));
                 card(painter, rect);
-                badge(painter, rect.min + vec2(27.0, 27.0), icon, colour, 26.0);
+                sign(painter, rect.min + vec2(27.0, 27.0), icon, 18.0, ICON);
                 write(painter, rect.min + vec2(14.0, 62.0), &number, bold(17.0), WIDE - 28.0, TEXT);
                 write(painter, rect.min + vec2(14.0, 83.0), words, medium(12.5), WIDE - 28.0, QUIET);
             }

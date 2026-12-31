@@ -313,7 +313,7 @@ fn how_long_the_bin_keeps_things_can_be_changed() {
     let mut screen = window(Section::Settings);
     let bin = |screen: &Screen| { let share = screen.app.share(Junk::Bin); (share.offered == share.whole, share.going == share.whole) };
     assert_eq!(bin(&screen), (false, false));
-    screen.app.panel.as_mut().unwrap().scroll = 560.0;
+    screen.app.panel.as_mut().unwrap().scroll = 250.0;
     screen.wait(0.6);
     screen.press("Not at all");
     assert_eq!((screen.app.prefs.bin_days, bin(&screen)), (0, (true, true)));
@@ -456,7 +456,7 @@ fn settings_do_what_they_say_and_are_kept() {
     let mut screen = window(Section::Settings);
     screen.press("Used");
     screen.press("USB drives");
-    screen.app.panel.as_mut().unwrap().scroll = 560.0;
+    screen.app.panel.as_mut().unwrap().scroll = 250.0;
     screen.wait(0.6);
     screen.press("1 week");
     screen.press("Reports");
@@ -487,17 +487,17 @@ fn nothing_on_a_stick_can_be_removed() {
 #[test]
 fn resetting_is_asked_about() {
     let mut screen = window(Section::Settings);
-    (screen.app.prefs.advanced, screen.app.prefs.still, screen.app.prefs.full_at, screen.app.prefs.twins_from) = (true, true, 10, 100);
+    (screen.app.prefs.still, screen.app.prefs.full_at, screen.app.prefs.twins_from) = (true, 10, 100);
     screen.app.closer.twins.insert('C', vec![]);
     for _ in 0..2 {
         screen.app.panel.as_mut().unwrap().scroll = 9999.0;
         screen.wait(0.5);
     }
-    screen.press("Reset");
+    screen.press("Reset settings");
     assert!(screen.has("Reset all settings?"));
     screen.press("Cancel");
     assert_eq!(screen.app.prefs.full_at, 10);
-    screen.press("Reset");
+    screen.press("Reset settings");
     screen.press("Reset");
     assert_eq!((screen.app.prefs.full_at, screen.app.prefs.still), (0, false));
     assert!(screen.app.closer.twins.is_empty(), "those are only the ones over 100 MB");
@@ -690,6 +690,42 @@ fn it_only_says_that_nothing_is_found_once_the_files_are_there() {
 }
 
 #[test]
+fn what_can_go_is_packed_while_it_is_closed() {
+    let mut screen = window(Section::Clean);
+    screen.press("Temporary files");
+    screen.press("kart-install.exe");
+    let look = |screen: &Screen| (screen.app.going().iter().map(|heap| (heap.junk, heap.items().map(|(item, fresh)| (item.clone(), fresh)).collect::<Vec<_>>())).collect::<Vec<_>>(), Junk::ALL.map(|junk| screen.app.share(junk)), screen.app.held_heaps());
+    let before = look(&screen);
+    let many = screen.app.heaps.iter().flat_map(Heap::items).count();
+    let hollow = |screen: &Screen| screen.app.heaps.iter().flat_map(Heap::items).count() == 0;
+    for round in 0..3 {
+        screen.app.close();
+        screen.settle();
+        assert!(hollow(&screen) && screen.app.sweep.packed.0.as_ref().unwrap().takes() < 4000);
+        assert_eq!(look(&screen), before);
+        // Something about what goes changed while nobody looked.
+        if round == 1 {
+            screen.app.weigh_up();
+            screen.settle();
+            assert!(hollow(&screen));
+        }
+        screen.app.open_window(Section::Clean, None);
+        screen.settle();
+        assert_eq!(look(&screen), before);
+        screen.press("Temporary files");
+        assert!(screen.has("preview.tmp") && screen.app.heaps.iter().flat_map(Heap::items).count() == many);
+    }
+    // Straight from being packed to being cleared.
+    screen.app.close();
+    screen.settle();
+    assert!(hollow(&screen));
+    screen.app.clear();
+    screen.settle();
+    assert_eq!(screen.app.share(Junk::Temporary).going, 0);
+    assert_eq!(*screen.pc.cleared.lock().unwrap(), before.0.iter().flat_map(|(_, items)| items.iter().map(|(item, _)| (item.path.clone(), item.size))).collect::<HashMap<_, _>>());
+}
+
+#[test]
 fn the_files_are_packed_while_it_is_closed() {
     let mut screen = popup();
     screen.keys();
@@ -697,10 +733,20 @@ fn the_files_are_packed_while_it_is_closed() {
     let found = |screen: &Screen| screen.app.finder.hits.1.iter().map(|hit| (hit.name.clone(), hit.target.id())).collect::<Vec<_>>();
     let before = found(&screen);
     assert!(before.iter().any(|(name, _)| name == "Orbit notes.pdf"));
+    // They're packed beside everything else, so that's waited for by the clock.
+    let packed = |screen: &mut Screen| {
+        screen.settle();
+        let since = Instant::now();
+        while !screen.app.finder.index.files.is_empty() {
+            assert!(since.elapsed() < Duration::from_secs(60), "they're never packed");
+            std::thread::sleep(Duration::from_millis(5));
+            screen.wait(0.1);
+        }
+    };
     for _ in 0..3 {
         screen.app.close();
-        screen.settle();
-        assert!(screen.app.finder.index.files.is_empty() && screen.app.finder.known == (true, true));
+        packed(&mut screen);
+        assert!(screen.app.finder.known == (true, true));
         screen.keys();
         screen.write("or");
         assert_eq!(found(&screen), before);
@@ -718,8 +764,7 @@ fn the_files_are_packed_while_it_is_closed() {
     screen.settle();
     screen.app.finder.without_files();
     files_come(&mut screen);
-    screen.settle();
-    assert!(screen.app.finder.index.files.is_empty());
+    packed(&mut screen);
     screen.keys();
     screen.write("or");
     assert_eq!(found(&screen), before);
@@ -910,7 +955,7 @@ fn a_folder_that_went_while_the_drive_was_gone_through_again() {
 #[test]
 fn nothing_goes_by_rules_that_were_just_changed() {
     let mut screen = window(Section::Settings);
-    screen.app.panel.as_mut().unwrap().scroll = 560.0;
+    screen.app.panel.as_mut().unwrap().scroll = 250.0;
     screen.wait(0.6);
     // Answers for the old rules are still on their way.
     (screen.app.asked, screen.app.fresh) = (2, Some(Instant::now()));
@@ -1277,12 +1322,11 @@ fn looking_for_versions_is_off_until_its_switched_on() {
     // Putting everything back switches it off too.
     s.press("Tell me about new versions");
     s.app.open_window(Section::Settings, None);
-    s.app.prefs.advanced = true;
     for _ in 0..2 {
         s.app.panel.as_mut().unwrap().scroll = 9999.0;
         s.settle();
     }
-    s.press("Reset");
+    s.press("Reset settings");
     s.press("Reset");
     assert!(!s.app.updates.on());
 }
