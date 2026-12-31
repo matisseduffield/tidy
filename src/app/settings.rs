@@ -126,7 +126,7 @@ impl App {
         let sure = self.panel.as_ref().is_some_and(|panel| panel.sure);
         const MORE: f32 = 10.0;
         let shown = motion::turn(&ctx, Id::unique("advanced shown"), self.prefs.advanced, motion::SMOOTH);
-        let highs = [5.0, 4.0, 4.0, 4.0, 3.0, 3.0].map(|rows| rows * ROW + 8.0);
+        let highs = [5.0, 4.0, 4.0, 4.0, 4.0, 3.0].map(|rows| rows * ROW + 8.0);
         let last = ROW + 8.0 + MORE * ROW * shown;
         let all = highs.iter().sum::<f32>() + 6.0 * GAP + last;
         let list = Rect::from_min_max(pos2(room.left(), TOP), pos2(room.right(), WINDOW.y - EDGE));
@@ -252,6 +252,10 @@ impl App {
                 self.prefs.unpicked.retain(|other| *other != junk);
                 self.picked.insert(junk);
             }
+            self.weigh_up();
+        }
+        if let Some(days) = rows.choose(Icon::Trash, GREY, "Keep deleted things for", &[(0, "Not at all"), (7, "1 week"), (30, "1 month"), (90, "3 months")], self.prefs.bin_days) {
+            self.prefs.bin_days = days;
         }
         if let Some(days) = rows.choose(Icon::Clock, BLUE, "Leave temporary files for", &[(2, "2 days"), (7, "1 week"), (30, "1 month")], self.prefs.rest_days) {
             self.prefs.rest_days = days;
@@ -340,6 +344,7 @@ impl App {
                     platform::listen_for(self.prefs.keys.codes());
                     self.finder.forget();
                     self.picked = Junk::ALL.into_iter().filter(|junk| self.prefs.picks(*junk)).collect();
+                    self.weigh_up();
                     self.sort_starts();
                     motion::settle(false);
                     self.say("As it came");
@@ -364,11 +369,12 @@ impl App {
             if self.prefs.untouched_days != before.untouched_days || self.prefs.twins_from != before.twins_from {
                 for letter in self.looks.keys().copied().collect::<Vec<_>>() { self.add_up(letter) }
             }
-            let counts = |prefs: &Prefs| (prefs.usb, prefs.rest_days, prefs.old_days);
+            let counts = |prefs: &Prefs| (prefs.usb, prefs.rest_days, prefs.old_days, prefs.bin_days);
             if counts(&self.prefs) != counts(&before) {
                 if self.prefs.rules() != before.rules() {
                     // Until it's known, nothing can be cleared that the new ones would leave alone.
                     self.heaps.clear();
+                    self.weigh_up();
                     self.known.0 = false;
                 }
                 self.recount();
@@ -421,11 +427,12 @@ impl App {
         if count {
             self.prefs.counted = now;
         }
+        let stays = if count { self.prefs.stays.clone() } else { HashSet::new() };
         self.aside(move |machine| {
             News::Checked(Found {
                 spaces: machine.drives(usb),
                 starts: starts.then(|| machine.starts(&HashMap::new())),
-                can_go: count.then(|| machine.heaps(rules).iter().filter(|heap| heap.junk.safe()).map(|heap| heap.size).sum()),
+                can_go: count.then(|| machine.heaps(rules).iter().filter(|heap| heap.junk.safe()).flat_map(Heap::items).filter(|(item, fresh)| !fresh && !stays.contains(&item.path)).map(|(item, _)| item.size).sum()),
             })
         });
     }

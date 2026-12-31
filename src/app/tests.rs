@@ -117,6 +117,18 @@ impl Screen {
         self.texts.iter().rfind(|(t, _)| t == words).unwrap_or_else(|| panic!("{words} isn't in {:?}", self.words())).1.center()
     }
 
+    /// The tick on the big tile with this name.
+    pub fn press_tick(&mut self, name: &str) {
+        let tile = self.texts.iter().rfind(|(words, _)| words == name).unwrap().1;
+        self.click(pos2(tile.left() - 16.0 + 170.0, tile.center().y - 118.0));
+    }
+
+    /// The tick on the small one.
+    pub fn press_small(&mut self, name: &str) {
+        let tile = self.texts.iter().rfind(|(words, _)| words == name).unwrap().1;
+        self.click(pos2(tile.left() - 12.0 + 75.0, tile.center().y - 30.0));
+    }
+
     pub fn press(&mut self, words: &str) {
         self.click(self.place(words));
     }
@@ -239,8 +251,121 @@ fn personal_files_are_never_picked_for_anyone() {
     let mut screen = window(Section::Clean);
     assert!(screen.has("14.9 GB picked"));
     assert!([Junk::Leftovers, Junk::Downloads, Junk::Zips].iter().all(|junk| !screen.app.is_picked(*junk)));
-    screen.press("Old downloads");
+    screen.press_tick("Old downloads");
     assert!(screen.has("Your own files go to the Recycle Bin") && screen.has("19.3 GB picked"));
+}
+
+/// The names of what was cleared.
+fn cleared(screen: &Screen) -> Vec<String> {
+    let mut all: Vec<String> = screen.pc.cleared.lock().unwrap().keys().map(|path| path.to_string_lossy().replace("C:/Users/sam/", "")).collect();
+    all.sort();
+    all
+}
+
+#[test]
+fn a_tile_shows_its_files_and_only_the_ticked_ones_go() {
+    let mut screen = window(Section::Clean);
+    screen.press("Old downloads");
+    assert!(screen.has("photos-2019.7z") && screen.has("ticket Lisbon.pdf") && screen.has("14.9 GB picked"), "looking picks nothing: {:?}", screen.words());
+    // One by one, while the rest stays as it is.
+    screen.press("photos-2019.7z");
+    screen.press("Orbiter soundtrack.flac");
+    screen.press("photos-2019.7z");
+    assert!(screen.app.share(Junk::Downloads).going == 640 << 20 && screen.app.share(Junk::Downloads).part);
+    // The same the other way around, for a kind that's picked as a whole.
+    screen.press("Temporary");
+    screen.press("preview.tmp");
+    let share = screen.app.share(Junk::Temporary);
+    assert!(share.part && share.going > 0 && share.going < share.offered);
+    screen.hold("Hold to clear");
+    let gone = cleared(&screen);
+    assert!(gone.contains(&"Downloads/Orbiter soundtrack.flac".into()) && gone.contains(&"AppData/Local/Temp/kart-install.exe".into()), "{gone:?}");
+    assert!(!gone.iter().any(|name| name.ends_with("photos-2019.7z") || name.ends_with("preview.tmp")), "{gone:?}");
+    // It's still unpicked, also after a new start, and says so.
+    assert!(screen.has("preview.tmp") && !screen.app.is_picked(Junk::Temporary) && !screen.app.is_picked(Junk::Downloads));
+    assert_eq!(Prefs::load(&screen.folder.join("settings.json")).stays, screen.app.prefs.stays);
+    assert_eq!(screen.app.prefs.stays.len(), 1);
+    screen.press("preview.tmp");
+    assert!(screen.app.is_picked(Junk::Temporary) && screen.app.prefs.stays.is_empty());
+}
+
+#[test]
+fn what_was_just_thrown_away_stays_in_the_bin() {
+    let mut screen = window(Section::Clean);
+    assert!(screen.has("9.2 GB, over 1 month old"), "{:?}", screen.words());
+    screen.press("Recycle Bin");
+    assert!(screen.has("Over 1 month ago") && screen.has("lisbon raw.mkv"), "{:?}", screen.words());
+    screen.hold("Hold to clear");
+    assert_eq!(cleared(&screen).iter().filter(|name| name.contains("$Recycle.Bin")).count(), 5);
+    // What's new is still there and can only go by hand, one by one.
+    assert!(screen.has("Newer than 1 month, stays") && screen.has("birthday raw.mov") && screen.has("shopping.txt"), "{:?}", screen.words());
+    assert_eq!((screen.app.share(Junk::Bin).offered, screen.app.picked_size()), (0, 0));
+    screen.press_small("Bin");
+    assert_eq!(screen.app.picked_size(), 0, "not all at once");
+    screen.press("birthday raw.mov");
+    assert_eq!(screen.app.picked_size(), 5940 << 20);
+    screen.hold("Hold to clear");
+    assert!(!screen.has("birthday raw.mov") && screen.has("shopping.txt"));
+}
+
+#[test]
+fn how_long_the_bin_keeps_things_can_be_changed() {
+    let mut screen = window(Section::Settings);
+    let bin = |screen: &Screen| { let share = screen.app.share(Junk::Bin); (share.offered == share.whole, share.going == share.whole) };
+    assert_eq!(bin(&screen), (false, false));
+    screen.app.panel.as_mut().unwrap().scroll = 560.0;
+    screen.wait(0.6);
+    screen.press("Not at all");
+    assert_eq!((screen.app.prefs.bin_days, bin(&screen)), (0, (true, true)));
+    screen.app.open_window(Section::Clean, Some('C'));
+    screen.settle();
+    screen.press("Recycle Bin");
+    assert!(!screen.words().iter().any(|words| words.starts_with("Newer") || words.starts_with("Over ")) && screen.has("birthday raw.mov"));
+}
+
+#[test]
+fn a_tick_picks_all_or_none_and_remembers_what_stays() {
+    let mut screen = window(Section::Clean);
+    let whole = screen.app.share(Junk::Temporary);
+    screen.press("Temporary files");
+    screen.press("kart-install.exe");
+    let part = screen.app.share(Junk::Temporary);
+    screen.press_small("Temporary");
+    assert_eq!(screen.app.share(Junk::Temporary).going, 0);
+    screen.press_small("Temporary");
+    assert_eq!(screen.app.share(Junk::Temporary), part, "what was unpicked by hand stays that way");
+    // Nothing's left of it: another press picks all of it.
+    for name in ["preview.tmp", "orbiter-update.pak", "undo-7731.tmp", "clip-19.mp4", "setup_8841.log", "a81f.png"] {
+        let at = screen.app.heaps[1].items().position(|(item, _)| item.path.ends_with(name)).unwrap();
+        let path = screen.app.heaps[1].piles[0].files[at].path.clone();
+        screen.app.prefs.stays.insert(path);
+    }
+    screen.app.weigh_up();
+    screen.settle();
+    assert_eq!(screen.app.share(Junk::Temporary).going, 0);
+    screen.press_small("Temporary");
+    assert_eq!(screen.app.share(Junk::Temporary), whole);
+}
+
+#[test]
+fn escape_and_back_put_the_files_away() {
+    let mut screen = window(Section::Clean);
+    for way in 0..3 {
+        screen.press("Crash reports");
+        assert!(screen.has("Ridgeline.exe.4120.dmp") && !screen.has("Game leftovers"));
+        match way { 0 => screen.key(Key::Escape), 1 => screen.click(pos2(226.0, 33.0)), _ => screen.press("Reports") }
+        screen.wait(0.5);
+        assert!(!screen.has("Ridgeline.exe.4120.dmp") && screen.has("Game leftovers") && screen.app.open, "way {way}: {:?}", screen.words());
+    }
+}
+
+#[test]
+fn the_popup_leads_to_the_files() {
+    let mut screen = popup();
+    screen.press("Clean up");
+    let at = pos2(ROOM + WIDTH - 8.0 - 4.0 - 13.0, ROOM + 8.0 + 4.0 + 13.0);
+    screen.click(at);
+    assert!(screen.app.panel.is_some() && screen.has("lisbon raw.mkv"), "{:?}", screen.words());
 }
 
 #[test]
@@ -331,7 +456,7 @@ fn settings_do_what_they_say_and_are_kept() {
     let mut screen = window(Section::Settings);
     screen.press("Used");
     screen.press("USB drives");
-    screen.app.panel.as_mut().unwrap().scroll = 512.0;
+    screen.app.panel.as_mut().unwrap().scroll = 560.0;
     screen.wait(0.6);
     screen.press("1 week");
     screen.press("Reports");
@@ -399,10 +524,10 @@ fn it_tells_once() {
 #[test]
 fn sounds_are_off_until_they_are_wanted() {
     let mut screen = window(Section::Clean);
-    screen.press("Old downloads");
+    screen.press_tick("Old downloads");
     assert!(screen.app.heard.borrow().is_empty());
     screen.app.prefs.sounds = 35;
-    screen.press("Old downloads");
+    screen.press_tick("Old downloads");
     screen.hold("Hold to clear");
     screen.press("Startup");
     assert_eq!(*screen.app.heard.borrow(), [Sound::Tick, Sound::Done, Sound::Page]);
@@ -785,7 +910,7 @@ fn a_folder_that_went_while_the_drive_was_gone_through_again() {
 #[test]
 fn nothing_goes_by_rules_that_were_just_changed() {
     let mut screen = window(Section::Settings);
-    screen.app.panel.as_mut().unwrap().scroll = 512.0;
+    screen.app.panel.as_mut().unwrap().scroll = 560.0;
     screen.wait(0.6);
     // Answers for the old rules are still on their way.
     (screen.app.asked, screen.app.fresh) = (2, Some(Instant::now()));
@@ -1371,6 +1496,7 @@ fn only_a_whole_hold_clears() {
     screen.button(at, true);
     screen.wait(HOLD - 0.2);
     screen.app.picked.insert(Junk::Downloads);
+    screen.app.weigh_up();
     screen.wait(HOLD + 0.5);
     screen.button(at, false);
     screen.settle();
@@ -2066,5 +2192,18 @@ fn what_is_held_is_what_is_uninstalled() {
         s.button(at, false);
         s.settle();
         assert!(!s.pc.gone.lock().unwrap().contains(&other), "{before}: nobody held that one");
+    }
+}
+
+#[test]
+fn the_bar_beside_a_very_long_list_can_be_seen() {
+    let ctx = egui::Context::default();
+    for (all, at, long) in [(3e6, 0.0, 24.0), (3e6, 3e6 - 300.0, 24.0), (600.0, 300.0, 144.0)] {
+        let area = Rect::from_min_size(pos2(100.0, 100.0), vec2(400.0, 300.0));
+        let mut out = ctx.run_ui(RawInput::default(), |ui| scroll_bar(ui.painter(), area, all, at));
+        out.textures_delta.clear();
+        let bar = out.shapes.iter().find_map(|clipped| if let Shape::Rect(bar) = &clipped.shape { Some(bar.rect) } else { None }).unwrap();
+        assert_eq!(bar.height().round(), long);
+        assert!(bar.top() >= 105.9 && bar.bottom() <= 394.1, "{bar:?}");
     }
 }

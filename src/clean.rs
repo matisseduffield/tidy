@@ -7,12 +7,20 @@ const DAY: Duration = Duration::from_secs(24 * 3600);
 
 /// How long things are left alone.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Rules { rest: Duration, forgotten: Duration }
+pub struct Rules { rest: Duration, forgotten: Duration, bin: Duration }
 
 impl Rules {
     /// Something being installed right now may still need what it just put there, so it's never less than two days.
     pub fn days(rest: u32, forgotten: u32) -> Self {
-        Self { rest: DAY * rest.clamp(2, 3650), forgotten: DAY * forgotten.clamp(30, 3650) }
+        Self { rest: DAY * rest.clamp(2, 3650), forgotten: DAY * forgotten.clamp(30, 3650), bin: DAY * 30 }
+    }
+
+    /// What was thrown away less than this many days ago stays in the Recycle Bin. 0 for none of it.
+    pub fn bin(self, days: u32) -> Self { Self { bin: DAY * days.min(3650), ..self } }
+
+    /// Whether something was thrown away too lately to go by itself. A time that's still to come says nothing, so that stays too.
+    pub fn is_fresh(&self, thrown: u64, now: SystemTime) -> bool {
+        self.bin > Duration::ZERO && seconds(now).checked_sub(thrown).is_none_or(|age| age < self.bin.as_secs())
     }
 }
 
@@ -20,23 +28,50 @@ impl Default for Rules {
     fn default() -> Self { Self::days(2, 90) }
 }
 
-/// The files in a place that nothing touched for a while. This is the list a person says yes to.
-#[derive(Debug, Default, Clone)]
-pub struct Pile { pub place: PathBuf, pub files: Vec<(PathBuf, u64)>, pub rules: Rules }
-
-impl Pile {
-    pub fn total(&self) -> u64 { self.files.iter().map(|(_, size)| size).sum() }
+/// Something that can go: a file, or a folder that goes as a whole.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
+pub struct Item {
+    pub path: PathBuf,
+    pub size: u64,
+    /// When it was changed, or thrown away. In seconds since 1970, and 0 if nobody knows.
+    pub at: u64,
+    pub folder: bool,
+    /// Where something in the Recycle Bin was before.
+    pub was: Option<PathBuf>,
 }
 
+impl Item {
+    /// The place someone knows it by.
+    pub fn known(&self) -> &Path { self.was.as_ref().unwrap_or(&self.path) }
+}
+
+/// What can go in a place. This is the list a person says yes to.
+#[derive(Debug, Default, Clone)]
+pub struct Pile {
+    pub place: PathBuf,
+    pub files: Vec<Item>,
+    pub rules: Rules,
+    /// Whether it's too new to go by itself. It only does if someone picks it by hand.
+    pub fresh: bool,
+}
+
+impl Pile {
+    pub fn total(&self) -> u64 { self.files.iter().map(|item| item.size).sum() }
+}
+
+fn seconds(at: SystemTime) -> u64 { at.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs() }
+
+fn newest(about: &fs::Metadata) -> Option<SystemTime> { [about.modified().ok(), about.created().ok()].into_iter().flatten().max() }
+
 pub fn pile(place: &Path, now: SystemTime, rules: Rules) -> Pile {
-    let now = now.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let now = seconds(now);
     // Only whole seconds are known here, so it's a second later rather than one too early. A name that isn't quite letters can't be asked
     // for again, and then it couldn't go either.
     let files = through(place, |folder, entry| {
         let old = now.checked_sub(entry.changed).is_some_and(|age| age > rules.rest.as_secs());
-        (old && !entry.name.contains(char::REPLACEMENT_CHARACTER)).then(|| (folder.join(&entry.name), entry.size))
+        (old && !entry.name.contains(char::REPLACEMENT_CHARACTER)).then(|| Item { path: folder.join(&entry.name), size: entry.size, at: entry.changed, ..Item::default() })
     });
-    Pile { place: place.to_owned(), files, rules }
+    Pile { place: place.to_owned(), files, rules, fresh: false }
 }
 
 /// How many go at it together. Most of the time goes into waiting for Windows, which can do several of these at once.
@@ -81,8 +116,7 @@ fn is_old(about: &fs::Metadata, now: SystemTime, rules: Rules) -> bool {
 
 fn age(about: &fs::Metadata, now: SystemTime) -> Option<Duration> {
     // Newest of the two: a copied file keeps its old change date but was made just now.
-    let newest = [about.modified().ok(), about.created().ok()].into_iter().flatten().max();
-    now.duration_since(newest?).ok()
+    now.duration_since(newest(about)?).ok()
 }
 
 /// Clears exactly what was agreed to, and returns what that freed. Files in use stay; so does anything touched since.
@@ -91,7 +125,7 @@ pub fn clear(pile: &Pile, now: SystemTime) -> u64 {
     let (next, freed) = (AtomicUsize::new(0), AtomicU64::new(0));
     std::thread::scope(|scope| {
         for _ in 0..helpers().min(pile.files.len()) {
-            scope.spawn(|| while let Some((file, size)) = pile.files.get(next.fetch_add(1, Relaxed)) {
+            scope.spawn(|| while let Some(Item { path: file, size, .. }) = pile.files.get(next.fetch_add(1, Relaxed)) {
                 let agreed = |about: &fs::Metadata| about.is_file() && about.len() == *size && is_old(about, now, pile.rules);
                 if remove(&pile.place, &place, file, agreed) { freed.fetch_add(*size, Relaxed); }
             });
@@ -139,8 +173,8 @@ fn remove(_: &Path, real: &Path, file: &Path, agreed: impl Fn(&fs::Metadata) -> 
 
 /// What was agreed to and would be offered again right now, for what goes to the Recycle Bin. An old download may have been used since, and
 /// a game may be back in its folder.
-pub fn still(agreed: &[Pile], now: &[Pile]) -> Vec<(PathBuf, u64)> {
-    let now: HashSet<&(PathBuf, u64)> = now.iter().flat_map(|pile| &pile.files).collect();
+pub fn still(agreed: &[Pile], now: &[Pile]) -> Vec<Item> {
+    let now: HashSet<&Item> = now.iter().flat_map(|pile| &pile.files).collect();
     agreed.iter().flat_map(|pile| &pile.files).filter(|file| now.contains(file)).cloned().collect()
 }
 
@@ -149,17 +183,18 @@ pub fn is_meant(path: &Path) -> bool { !path.iter().any(|part| part.to_string_lo
 
 /// In the Downloads folder itself: files nobody touched for a long time, and zips that have been opened already.
 pub fn downloads(folder: &Path, now: SystemTime, rules: Rules) -> (Pile, Pile) {
-    let empty = Pile { place: folder.to_owned(), files: vec![], rules };
+    let empty = Pile { place: folder.to_owned(), files: vec![], rules, fresh: false };
     let (mut old, mut zips) = (empty.clone(), empty);
     for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
         let (Ok(about), path) = (entry.metadata(), entry.path()) else { continue };
         // One that's only online takes no room here, and would go from everywhere.
         if !about.is_file() || elsewhere(&about) || path.extension().is_some_and(|e| e == "ini") { continue }
         let packed = path.extension().is_some_and(|e| ["zip", "rar", "7z"].iter().any(|z| e.eq_ignore_ascii_case(z)));
+        let item = |path: PathBuf| Item { path, size: about.len(), at: newest(&about).map_or(0, seconds), ..Item::default() };
         if packed && is_opened(&path.with_extension(""), &about) {
-            zips.files.push((path, about.len()));
+            zips.files.push(item(path));
         } else if age(&about, now).is_some_and(|age| age >= rules.forgotten) {
-            old.files.push((path, about.len()));
+            old.files.push(item(path));
         }
     }
     (old, zips)
@@ -168,7 +203,6 @@ pub fn downloads(folder: &Path, now: SystemTime, rules: Rules) -> (Pile, Pile) {
 /// Whether that folder is what was in a zip. An empty one is from when it couldn't be opened, and one that nothing came to since the zip got
 /// here was there before.
 fn is_opened(folder: &Path, zip: &fs::Metadata) -> bool {
-    let newest = |about: &fs::Metadata| [about.modified().ok(), about.created().ok()].into_iter().flatten().max();
     fs::read_dir(folder).is_ok_and(|mut all| all.next().is_some()) && fs::metadata(folder).is_ok_and(|about| newest(&about) >= newest(zip))
 }
 

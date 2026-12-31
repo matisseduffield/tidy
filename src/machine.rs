@@ -1,7 +1,7 @@
 //! The PC, as far as the app needs it. There's the real one, one that's made up for tests and pictures, and the real one with its
 //! hands tied, for trying the app without changing a thing.
 
-use crate::{apps::{self, App, Ended, Kind, Left, Trace}, backup::{self, Copy, Done, Item, Kept, Offer, To, Trouble}, clean::{Pile, Rules}, find::{self, Files, Target, Thing}, grew::{self, Day}, listing::Entry, prefs::Speed, scan::{Drive, Progress}, sift, startup::{self, Place, Start, Weight}, steam::Game, twins};
+use crate::{apps::{self, App, Ended, Kind, Left, Trace}, backup::{self, Copy, Done, Item, Kept, Offer, To, Trouble}, clean::{self, Pile, Rules}, find::{self, Files, Target, Thing}, grew::{self, Day}, listing::Entry, prefs::Speed, scan::{Drive, Progress}, sift, startup::{self, Place, Start, Weight}, steam::Game, twins};
 use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}}};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -32,9 +32,18 @@ impl Junk {
     pub fn safe(self) -> bool { (self as usize) < 3 }
 }
 
-/// How much there is of one kind, and what exactly.
+/// How much there is of one kind, and what exactly. What's too new to go by itself isn't in the size.
 #[derive(Clone, Debug)]
 pub struct Heap { pub junk: Junk, pub size: u64, pub piles: Vec<Pile> }
+
+impl Heap {
+    pub fn of(junk: Junk, piles: Vec<Pile>) -> Self {
+        Self { junk, size: piles.iter().filter(|pile| !pile.fresh).map(Pile::total).sum(), piles }
+    }
+
+    /// Everything in it, and whether that's too new to go by itself.
+    pub fn items(&self) -> impl Iterator<Item = (&clean::Item, bool)> { self.piles.iter().flat_map(|pile| pile.files.iter().map(|item| (item, pile.fresh))) }
+}
 
 const LOOKING: &str = "Only looking";
 
@@ -51,6 +60,7 @@ pub trait Machine: Send + Sync {
     fn games(&self) -> Vec<Game>;
     /// A game's picture: a very wide one without any words in it, or else one with its title.
     fn art(&self, app: u32) -> Option<image::RgbaImage>;
+    /// What can go, by these rules. What's too new to go by itself may be told about too, as such.
     fn heaps(&self, rules: Rules) -> Vec<Heap>;
     fn starts(&self, weights: &HashMap<String, Weight>) -> Vec<Start>;
     /// Every app that can be uninstalled, in the order of their names.
@@ -101,7 +111,7 @@ pub trait Machine: Send + Sync {
 
     // These change something, and are only asked for after a yes.
 
-    /// How much that freed.
+    /// Clears exactly what's in there and nothing else, and says how much that freed.
     fn clear(&self, heap: &Heap) -> Result<u64, String>;
     fn recycle(&self, path: &Path) -> Result<(), String>;
     /// Several, and what came of each. Windows does many together a lot faster than one by one.
@@ -179,7 +189,7 @@ impl<M: Machine> Machine for OnlyLooking<M> {
 const GB: u64 = 1 << 30;
 
 /// A PC that isn't there. Nothing in here goes near a disk.
-pub struct MadeUp { cleared: Mutex<Vec<Junk>>, off: Mutex<Vec<String>>, pub removed: Mutex<Vec<PathBuf>>, pub opened: Mutex<Vec<Target>>, pub went_back: Mutex<Vec<i64>>, more: Mutex<Vec<(String, i64)>>, pub kit: Mutex<Option<To>>, pub went: AtomicBool, pub now: u64, pub gone: Mutex<Vec<String>>, pub cleared_left: Mutex<Vec<(String, Kind)>>, pub refuses: AtomicBool, pub copied: Mutex<Vec<String>>, pub gate: Mutex<()>, slow: bool }
+pub struct MadeUp { pub cleared: Mutex<HashMap<PathBuf, u64>>, off: Mutex<Vec<String>>, pub removed: Mutex<Vec<PathBuf>>, pub opened: Mutex<Vec<Target>>, pub went_back: Mutex<Vec<i64>>, more: Mutex<Vec<(String, i64)>>, pub kit: Mutex<Option<To>>, pub went: AtomicBool, pub now: u64, pub gone: Mutex<Vec<String>>, pub cleared_left: Mutex<Vec<(String, Kind)>>, pub refuses: AtomicBool, pub copied: Mutex<Vec<String>>, pub gate: Mutex<()>, slow: bool }
 
 impl Default for MadeUp {
     fn default() -> Self {
@@ -190,15 +200,36 @@ impl Default for MadeUp {
 const STEAM: &str = "Program Files (x86)/Steam/steamapps/common";
 
 impl MadeUp {
-    fn heap(junk: Junk) -> u64 {
-        let tenths = [92, 48, 9, 27, 44, 31][junk as usize];
-        tenths * GB / 10
+    /// What can go: where it is, how many MB, and how many days ago it was changed or thrown away. The first one takes what's left of the
+    /// whole, so that it adds up.
+    fn heap(&self, junk: Junk, rules: Rules) -> Heap {
+        let (tenths, list): (u64, &[(&str, u64, u64)]) = match junk {
+            Junk::Bin => (92, &[("Videos/Holidays/lisbon raw.mkv", 0, 64), ("Documents/Old project", 1640, 95), ("Downloads/setup-4.2.exe", 310, 38), ("Pictures/Lisbon/tram.jpg", 12, 44), ("Music/demo take 3.wav", 88, 51),
+                ("Videos/birthday raw.mov", 5940, 1), ("Documents/Budget 2025.xlsx", 1, 4), ("Desktop/shopping.txt", 1, 9)]),
+            Junk::Temporary => (48, &[("AppData/Local/Temp/studio-render/preview.tmp", 0, 12), ("AppData/Local/Temp/orbiter-update.pak", 1310, 33), ("AppData/Local/Temp/editor/undo-7731.tmp", 420, 5), ("AppData/Local/Temp/chat-media/clip-19.mp4", 96, 19),
+                ("AppData/Local/Temp/setup_8841.log", 9, 60), ("AppData/Local/Temp/thumbs/a81f.png", 3, 8), ("AppData/Local/Temp/kart-install.exe", 214, 71)]),
+            Junk::Reports => (9, &[("AppData/Local/CrashDumps/Ridgeline.exe.4120.dmp", 0, 23), ("AppData/Local/CrashDumps/studio.exe.9032.dmp", 214, 90), ("AppData/Local/Microsoft/Windows/WER/ReportArchive/Report.wer", 1, 90)]),
+            Junk::Leftovers => (27, &[("Snowdrift", 0, 210), ("Tin Friend Demo", 412, 330)]),
+            Junk::Downloads => (44, &[("Downloads/photos-2019.7z", 0, 580), ("Downloads/Orbiter soundtrack.flac", 640, 410), ("Downloads/printer-driver.exe", 182, 700), ("Downloads/ticket Lisbon.pdf", 2, 300)]),
+            Junk::Zips => (31, &[("Downloads/mods.zip", 0, 299), ("Downloads/fonts.zip", 38, 120)]),
+        };
+        let cleared = self.cleared.lock().unwrap();
+        let old: u64 = list.iter().filter(|(.., days)| junk != Junk::Bin || *days >= 30).map(|(_, mb, _)| mb << 20).sum();
+        let all = list.iter().enumerate().map(|(nth, (name, mb, days))| {
+            let known = PathBuf::from(if junk == Junk::Leftovers { format!("C:/{STEAM}/{name}") } else { format!("C:/Users/sam/{name}") });
+            let (path, was) = if junk == Junk::Bin { (format!("C:/$Recycle.Bin/sam/$R{nth}").into(), Some(known)) } else { (known, None) };
+            let folder = junk == Junk::Leftovers || !name.rsplit('/').next().is_some_and(|name| name.contains('.'));
+            clean::Item { path, size: if nth == 0 { tenths * GB / 10 - old } else { mb << 20 }, at: self.now - days * 86_400 - 60, folder, was }
+        });
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(self.now);
+        let (fresh, old): (Vec<_>, Vec<_>) = all.filter(|item| !cleared.contains_key(&item.path)).partition(|item| junk == Junk::Bin && rules.is_fresh(item.at, now));
+        Heap::of(junk, [(old, false), (fresh, true)].map(|(files, fresh)| Pile { place: "C:/".into(), files, rules, fresh }).into())
     }
 }
 
 impl Machine for MadeUp {
     fn drives(&self, usb: bool) -> Vec<Space> {
-        let gone: u64 = self.cleared.lock().unwrap().iter().map(|junk| Self::heap(*junk)).sum();
+        let gone: u64 = self.cleared.lock().unwrap().values().sum();
         let mut all = vec![
             Space { letter: 'C', name: "Windows".into(), free: 189 * GB + gone, total: 931 * GB, loose: false },
             Space { letter: 'D', name: "Games".into(), free: 809 * GB, total: 1863 * GB, loose: false },
@@ -312,10 +343,7 @@ impl Machine for MadeUp {
         image::load_from_memory(bytes).ok().map(image::DynamicImage::into_rgba8)
     }
 
-    fn heaps(&self, _: Rules) -> Vec<Heap> {
-        let cleared = self.cleared.lock().unwrap();
-        Junk::ALL.map(|junk| Heap { junk, size: if cleared.contains(&junk) { 0 } else { Self::heap(junk) }, piles: vec![] }).into()
-    }
+    fn heaps(&self, rules: Rules) -> Vec<Heap> { Junk::ALL.map(|junk| self.heap(junk, rules)).into() }
 
     fn starts(&self, _: &HashMap<String, Weight>) -> Vec<Start> {
         let off = self.off.lock().unwrap();
@@ -400,8 +428,8 @@ impl Machine for MadeUp {
     fn show(&self, _: &Path) {}
 
     fn clear(&self, heap: &Heap) -> Result<u64, String> {
-        self.cleared.lock().unwrap().push(heap.junk);
-        Ok(heap.size)
+        let mut cleared = self.cleared.lock().unwrap();
+        Ok(heap.items().map(|(item, _)| if cleared.insert(item.path.clone(), item.size).is_none() { item.size } else { 0 }).sum())
     }
 
     fn recycle(&self, path: &Path) -> Result<(), String> {

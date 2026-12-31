@@ -151,7 +151,7 @@ pub(super) fn ago(at: u64, now: u64) -> String {
 }
 
 /// The folders something is in, without what everyone's are in.
-fn place(parts: &[String]) -> String {
+pub(super) fn place(parts: &[String]) -> String {
     // In a game, its name says it all.
     if let Some(end) = (1..=parts.len()).find(|&end| kinds::is_one_game(&parts[..end])) {
         return match &parts[end..] { [] => parts[end - 1].clone(), [last] => format!("{} / {last}", parts[end - 1]), [.., last] => format!("{} / … / {last}", parts[end - 1]) };
@@ -170,7 +170,7 @@ fn parts_of(path: &Path, root: &Path) -> Vec<String> {
     path.strip_prefix(root).map(|rest| rest.components().map(|part| part.as_os_str().to_string_lossy().into_owned()).collect()).unwrap_or_default()
 }
 
-fn file_look(name: &str, kind: Sort) -> (Icon, Color32) {
+pub(super) fn file_look(name: &str, kind: Sort) -> (Icon, Color32) {
     let ending = kinds::ending(name);
     match kind {
         Sort::Other if ZIPS.contains(&ending.as_str()) => (Icon::Zip, ORANGE),

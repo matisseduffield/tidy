@@ -2,7 +2,7 @@
 
 use crate::{backup::To, clean::Rules, disk, find::Part, machine::Junk, startup::Weight};
 use serde::{Deserialize, Serialize};
-use std::{collections::{HashMap, HashSet}, path::Path};
+use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}};
 
 /// Which page the window opens on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +65,10 @@ pub struct Prefs {
     pub rest_days: u32,
     /// After how many days a download is old.
     pub old_days: u32,
+    /// What was thrown away less than this many days ago stays in the Recycle Bin. 0 for none of it.
+    pub bin_days: u32,
+    /// What someone unpicked by hand, of what can go. It stays that way until they pick it again.
+    pub stays: HashSet<PathBuf>,
 
     /// Tells when less than this many percent of a drive is free. 0 for never.
     pub full_at: u32,
@@ -123,7 +127,7 @@ impl Default for Prefs {
     fn default() -> Self {
         Self {
             anchor: None, weights: HashMap::new(),
-            first: First::Drives, used: false, usb: false, sounds: 0, unpicked: vec![], rest_days: 2, old_days: 90,
+            first: First::Drives, used: false, usb: false, sounds: 0, unpicked: vec![], rest_days: 2, old_days: 90, bin_days: 30, stays: HashSet::new(),
             full_at: 0, tell_starts: false, clear_at: 0,
             keys: Keys::default(), unfound: vec![], everywhere: false, only_apps: false, opened: HashMap::new(),
             often: Often::Hourly, copy_to: None, copy_kit: None, copy_days: 90, tell_copies: true, told_copies: false,
@@ -141,7 +145,7 @@ impl Prefs {
 
     /// Whatever the file says, a temporary file always gets its two days and a download its month.
     pub fn rules(&self) -> Rules {
-        Rules::days(self.rest_days, self.old_days)
+        Rules::days(self.rest_days, self.old_days).bin(self.bin_days)
     }
 
     pub fn picks(&self, junk: Junk) -> bool {
@@ -170,8 +174,8 @@ impl Prefs {
 
     /// The way it came. What was measured and where the icon is aren't settings.
     pub fn reset(&mut self) {
-        // Nor is what was opened, or where the copies are already.
-        *self = Self { anchor: self.anchor, weights: std::mem::take(&mut self.weights), opened: std::mem::take(&mut self.opened), copy_to: self.copy_to, copy_kit: self.copy_kit.take(), ..Self::default() };
+        // Nor is what was opened, what should stay, or where the copies are already.
+        *self = Self { anchor: self.anchor, weights: std::mem::take(&mut self.weights), opened: std::mem::take(&mut self.opened), stays: std::mem::take(&mut self.stays), copy_to: self.copy_to, copy_kit: self.copy_kit.take(), ..Self::default() };
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {

@@ -258,7 +258,7 @@ fn only_what_was_agreed_to_and_did_not_change_goes() {
         let seconds = |at: SystemTime| at.duration_since(UNIX_EPOCH).unwrap().as_secs();
         let old: BTreeMap<PathBuf, u64> = every(&made.0).into_iter().filter(|(path, _)| seconds(later(10)) - seconds(fs::metadata(path).unwrap().modified().unwrap()) > 3 * 86_400).collect();
         let pile = clean::pile(&made.0, later(10), rules);
-        assert_eq!(pile.files.iter().cloned().collect::<BTreeMap<_, _>>(), old);
+        assert_eq!(pile.files.iter().map(|item| (item.path.clone(), item.size)).collect::<BTreeMap<_, _>>(), old);
         assert_eq!(pile.total(), old.values().sum::<u64>());
         // And something happens to some of them before the yes.
         let mut stays = every(&made.0);

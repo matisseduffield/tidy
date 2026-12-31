@@ -6,7 +6,7 @@ use super::tests::Screen;
 use super::*;
 use eframe::egui::Event as E;
 use std::sync::{Mutex, atomic::{AtomicBool, AtomicU64}};
-use tidy::{apps::{self, Ended, Left, Trace}, backup::{Copy, Done, Item, Kept, Offer, To, Trouble}, clean::Rules, find::{Files, Target, Thing}, machine::MadeUp, startup::Place};
+use tidy::{apps::{self, Ended, Left, Trace}, backup::{Copy, Done, Item, Kept, Offer, To, Trouble}, clean::{Item as Junked, Rules}, find::{Files, Target, Thing}, machine::MadeUp, startup::Place};
 use window::Section;
 
 /// Quit is pressed as well, and would end the test itself.
@@ -39,7 +39,7 @@ impl Drop for Diary {
 
 /// What was really done to the PC.
 #[derive(Clone, Debug, PartialEq)]
-enum Did { Cleared(Junk), Binned(PathBuf), Steam(u32), Uninstalled(String), Left(Vec<apps::Kind>), Switched(String, bool), Back(i64) }
+enum Did { Cleared(Junk, Vec<PathBuf>), Binned(PathBuf), Steam(u32), Uninstalled(String), Left(Vec<apps::Kind>), Switched(String, bool), Back(i64) }
 
 const GB: u64 = 1 << 30;
 const ODD: [&str; 12] = [
@@ -47,13 +47,29 @@ const ODD: [&str; 12] = [
     "夜のゲーム 夜のゲーム 夜のゲーム", "מחשבון", "برنامج النسخ الاحتياطي للصور والملفات", "Zoë’s e\u{301}ditör", "👩‍👩‍👧‍👦 Family 🔧", "...", "ẞTRAßE İstanbul ŉ", "a\tb\nc", "-", "กำลังค้นหาไฟล์ทั้งหมด", "\u{200b}",
 ];
 
+fn paths(heap: &Heap) -> Vec<PathBuf> {
+    let mut all: Vec<PathBuf> = heap.items().map(|(item, _)| item.path.clone()).collect();
+    all.sort();
+    all
+}
+
+impl World {
+    fn heaps(&self, rules: Rules) -> Vec<Heap> {
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(self.now);
+        Junk::ALL.map(|junk| {
+            let (fresh, old): (Vec<_>, Vec<_>) = self.heaps[junk as usize].iter().cloned().partition(|item| junk == Junk::Bin && rules.is_fresh(item.at, now));
+            Heap::of(junk, [(old, false), (fresh, true)].map(|(files, fresh)| tidy::clean::Pile { files, rules, fresh, ..Default::default() }).into())
+        }).into()
+    }
+}
+
 struct World {
     spaces: Vec<Space>,
     /// Place, size and when it was changed.
     files: HashMap<char, Vec<(String, u64, u64)>>,
     /// Drives that can't be read just now.
     shut: HashSet<char>,
-    heaps: [u64; 6],
+    heaps: Vec<Vec<Junked>>,
     starts: Vec<Start>,
     apps: Vec<apps::App>,
     copies: HashMap<(String, String), Vec<Copy>>,
@@ -96,7 +112,7 @@ impl Wild {
         }
         let odd = dice.roll(4);
         let w = World {
-            spaces: base.drives(false), files, shut: HashSet::new(), heaps: Junk::ALL.map(|junk| base.heaps(Rules::default())[junk as usize].size), starts, apps, copies: HashMap::new(), kit: None,
+            spaces: base.drives(false), files, shut: HashSet::new(), heaps: base.heaps(Rules::default()).iter().map(|heap| heap.items().map(|(item, _)| item.clone()).collect()).collect(), starts, apps, copies: HashMap::new(), kit: None,
             slow: 0, refuses: false, trouble: None, ends: 0, picks: Some("C:/Users/sam/Projects".into()), now: base.now, did: vec![],
         };
         let wild = Self { base, w: Mutex::new(w), days: (odd > 0).into() };
@@ -157,10 +173,10 @@ impl Machine for Wild {
         match app % 3 { 0 => None, 1 => Some(image::RgbaImage::from_pixel(96, 31, image::Rgba([90, 40, 160, 255]))), _ => Some(image::RgbaImage::from_pixel(92, 43, image::Rgba([20, 140, 160, 255]))) }
     }
 
-    fn heaps(&self, _: Rules) -> Vec<Heap> {
-        let heaps = self.w().heaps;
+    fn heaps(&self, rules: Rules) -> Vec<Heap> {
+        let all = self.w().heaps(rules);
         self.slowly();
-        Junk::ALL.map(|junk| Heap { junk, size: heaps[junk as usize], piles: vec![] }).into()
+        all
     }
 
     fn starts(&self, _: &HashMap<String, Weight>) -> Vec<Start> {
@@ -230,10 +246,15 @@ impl Machine for Wild {
 
     fn clear(&self, heap: &Heap) -> Result<u64, String> {
         self.slowly();
-        self.did(Did::Cleared(heap.junk))?;
+        self.did(Did::Cleared(heap.junk, paths(heap)))?;
         let mut w = self.w();
-        let size = std::mem::take(&mut w.heaps[heap.junk as usize]);
-        if !heap.junk.safe() { w.heaps[0] += size }
+        let (mut size, now) = (0, w.now);
+        for (agreed, _) in heap.items() {
+            let Some(at) = w.heaps[heap.junk as usize].iter().position(|item| item == agreed) else { continue };
+            let item = w.heaps[heap.junk as usize].remove(at);
+            size += item.size;
+            if !heap.junk.safe() { w.heaps[0].push(Junked { path: Path::new("C:/$Recycle.Bin").join(item.path.file_name().unwrap()), at: now, was: Some(item.path), ..item }) }
+        }
         Ok(size)
     }
 
@@ -345,7 +366,7 @@ impl Run {
     /// Everything that a whole hold would do right now, read off what's shown.
     fn asked(&self) -> Vec<Did> {
         let app = &self.screen.app;
-        let cleared = || Junk::ALL.into_iter().filter(|junk| app.is_picked(*junk)).map(Did::Cleared).collect::<Vec<_>>();
+        let cleared = || app.going().iter().map(|heap| Did::Cleared(heap.junk, paths(heap))).collect::<Vec<_>>();
         let Some(panel) = &app.panel else { return if app.page == Page::Ask { cleared() } else { vec![] } };
         match panel.section {
             Section::Clean => cleared(),
@@ -465,7 +486,13 @@ impl Run {
             10 => w.ends = which % 4,
             11 => w.picks = [None, Some("D:/"), Some("C:/Users/sam/Projects"), Some("D:/Tidy Backup"), Some("C:/Users/sam/夜 夜 夜 夜 夜 夜 夜 夜 夜 夜 夜"), Some("C:/Users/sam/Documents")][which % 6].map(PathBuf::from),
             12 => w.kit = [None, Some(To::Drive('D')), Some(To::Folder { name: "Google Drive".into(), path: "/My Drive".into() }), Some(To::Folder { name: ODD[0].into(), path: "/x".into() })][which % 4].clone(),
-            13 => w.heaps[which % 6] = [0, 1, 700 << 20, 40 * GB, 1 << 50][which / 6 % 5],
+            13 => {
+                let (junk, now) = (which % 6, w.now);
+                let name = ["new.tmp", "夜のゲーム", "a b.zip"][which % 3];
+                let was = (junk == 0).then(|| PathBuf::from(format!("C:/Users/sam/{}/{name}", ODD[which % ODD.len()].replace(['\t', '\n'], " "))));
+                let new = Junked { path: format!("C:/there/{junk}/{which}/{name}").into(), size: [0, 1, 700 << 20, 40 * GB, 1 << 50][which / 6 % 5], at: now.saturating_sub([0, 86_400 * 5, 86_400 * 45][which % 3]), folder: which % 2 == 0, was };
+                match which % 4 { 0 => w.heaps[junk].clear(), 1 => { w.heaps[junk].pop(); } _ => { w.heaps[junk].retain(|item| item.path != new.path); w.heaps[junk].push(new) } }
+            }
             14 => { let files = w.files.get_mut(&['C', 'D', 'E'][which % 3]).unwrap(); if !files.is_empty() { let at = which % files.len(); files.remove(at); } }
             15 => w.files.get_mut(&['C', 'D', 'E'][which % 3]).unwrap().push((format!("Users/sam/Videos/new {which}/film.mkv"), (which as u64 % 40) * GB / 3, 1_798_300_012)),
             _ => {
@@ -567,9 +594,9 @@ impl Run {
 
     /// Something that leads somewhere, or a place in the page beside the sidebar.
     fn mean_it(&mut self) -> String {
-        const LEADS: [&str; 34] = [
+        const LEADS: [&str; 37] = [
             "Look inside", "Go back", "Stop copying", "Stop", "Add", "Start", "Copy now", "Another folder", "Turn off", "Turn on", "Biggest", "Saved twice", "Untouched", "Grew", "Pick the sure ones", "Keep all", "All apps", "Reset", "Month", "2 years",
-            "Everything, by folder", "Advanced options", "Drives always ready", "Forget", "Look again", "Old downloads", "D:", "E:", "Cancel", "USB drives", "100 MB", "Every day", "By hand", "Name",
+            "Everything, by folder", "Advanced options", "Drives always ready", "Forget", "Look again", "Old downloads", "Recycle Bin", "Temporary files", "Back", "D:", "E:", "Cancel", "USB drives", "100 MB", "Every day", "By hand", "Name",
         ];
         if self.dice.roll(6) == 0 && self.screen.app.panel.as_ref().is_some_and(|panel| panel.section == Section::Drives && self.screen.app.looks.contains_key(&panel.letter)) {
             use closer_page::View;
@@ -681,7 +708,7 @@ impl Run {
         let (app, w) = (&self.screen.app, self.pc.w());
         let spaces: Vec<Space> = w.spaces.iter().filter(|space| app.prefs.usb || !space.loose).cloned().collect();
         assert_eq!(app.spaces, spaces);
-        for junk in Junk::ALL { assert_eq!(app.heap(junk), w.heaps[junk as usize], "{junk:?}") }
+        for junk in Junk::ALL { assert_eq!(app.heaps[junk as usize].items().collect::<Vec<_>>(), w.heaps(app.prefs.rules())[junk as usize].items().collect::<Vec<_>>(), "{junk:?}") }
         let on = |starts: &[Start]| { let mut all: Vec<(String, bool)> = starts.iter().map(|start| (start.id(), start.on)).collect(); all.sort(); all };
         assert_eq!(on(&app.starts), on(&w.starts));
         if app.installed.known {

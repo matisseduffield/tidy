@@ -37,6 +37,8 @@ pub struct Panel {
     /// How the drive is looked at, and how it was before going to one of the lists.
     pub(super) close: View,
     pub(super) before: View,
+    /// Of which kind that can go the list is shown.
+    pub(super) junk: Option<Junk>,
     pub(super) scroll: f32,
     /// Where the map was gone into, or come out of: its tiles grow from there.
     from: Option<Rect>,
@@ -55,7 +57,7 @@ pub(super) fn rolled() -> Id {
 
 impl Panel {
     pub fn at(section: Section, letter: char) -> Self {
-        Self { section, letter, path: Vec::new(), selected: None, sure: false, switching: None, view: Default::default(), close: View::Map, before: View::Map, scroll: 0.0, from: None }
+        Self { section, letter, path: Vec::new(), selected: None, sure: false, switching: None, view: Default::default(), close: View::Map, before: View::Map, junk: None, scroll: 0.0, from: None }
     }
 
     /// Whether it shows a whole drive with nothing pressed yet, so that another look at that drive can take its place.
@@ -69,7 +71,7 @@ impl Panel {
     }
 
     pub(super) fn turn(&mut self, ctx: &egui::Context) {
-        (self.selected, self.sure, self.switching, self.scroll, self.from) = (None, false, None, 0.0, None);
+        (self.selected, self.sure, self.switching, self.scroll, self.from, self.junk) = (None, false, None, 0.0, None, None);
         motion::jump(ctx, rolled(), 0.0);
         motion::begin(ctx, turned());
     }
@@ -201,6 +203,10 @@ impl App {
         }
         if panel.section == Section::Apps {
             return self.leave_app();
+        }
+        if panel.section == Section::Clean && panel.junk.is_some() {
+            self.see_junk(None);
+            return true;
         }
         if panel.section == Section::Drives && !panel.close.is_whole() {
             if panel.close == View::Biggest && !self.closer.typed.is_empty() {
@@ -583,84 +589,6 @@ impl App {
                 (!loose && tiles::may_remove(&parts)).then(|| Removal::Bin(path.to_owned(), Taken { letter, at, file: Some(tile.name.clone()) }))
             }
             _ => None,
-        }
-    }
-
-    // ------------------------------------------------------------ clean up
-
-    fn clean_page(&mut self, ui: &egui::Ui, room: Rect) {
-        let ctx = ui.ctx().clone();
-        title(ui, room, "Clean up");
-        let size = self.picked_size();
-        let own = Junk::ALL.into_iter().any(|junk| !junk.safe() && self.is_picked(junk));
-        let (words, below) = match () {
-            () if self.clearing => ("Clearing".to_owned(), "This can take a moment"),
-            () if !self.known.0 => ("Looking".into(), "This can take a moment"),
-            () if size > 0 => (format!("{} picked", kinds::size(counting(&ctx, "picked", size))), if own { "Your own files go to the Recycle Bin" } else { "This can’t be undone" }),
-            () if self.heaps.iter().all(|heap| heap.size == 0) => ("All clean".into(), "Nothing to clear"),
-            () => ("Nothing picked".into(), "Press what can go"),
-        };
-        let card = hero(ui, room, Icon::Sparkles, LEAF, &words, below);
-        if let Some(gone) = motion::run(&ctx, cleared(), 0.75) {
-            sparks(ui.painter(), pos2(card.left() + 42.0, card.center().y), gone / 0.75);
-        }
-        let end = card.right_center() - vec2(18.0, 0.0);
-        if self.clearing || !self.known.0 {
-            spinner(ui, end - vec2(12.0, 0.0), 24.0, TEXT);
-        } else if size > 0 {
-            let wide = button_width(ui, CLEAR, false);
-            if hold(ui, Rect::from_min_size(end - vec2(wide, 17.0), vec2(wide, 34.0)), Id::unique("clear"), CLEAR, Kind::Main, self.held_heaps(), true).0 {
-                self.clear();
-            }
-        } else {
-            let wide = button_width(ui, "Look again", true);
-            if button(ui, Rect::from_min_size(end - vec2(wide, 17.0), vec2(wide, 34.0)), Id::unique("look again"), "Look again", Some(Icon::Again), Kind::Main, true) {
-                self.refresh(true);
-            }
-        }
-        const GAP: f32 = 12.0;
-        let wide = (room.width() - 2.0 * GAP) / 3.0;
-        let top = card.bottom() + GAP;
-        let high = (WINDOW.y - EDGE - top - GAP) / 2.0;
-        for (at, junk) in Junk::ALL.into_iter().enumerate() {
-            let rect = Rect::from_min_size(pos2(room.left() + (at % 3) as f32 * (wide + GAP), top + (at / 3) as f32 * (high + GAP)), vec2(wide, high));
-            let size = self.heap(junk);
-            let answer = press(ui, rect, Id::unique(("junk", junk)), junk.name());
-            let there = enter(self.entering, at + 1);
-            let rect = Rect::from_center_size(rect.center(), rect.size() * (0.93 + 0.07 * there));
-            let mut painter = ui.painter().clone();
-            painter.multiply_opacity(there);
-            let painter = &painter;
-            painter.rect_filled(rect, round(14.0), CARD);
-            let on = self.is_picked(junk);
-            // What's picked lights up in its own colour.
-            let mut light = painter.clone();
-            light.multiply_opacity(0.42 * motion::turn(&ctx, answer.id.with("light"), on, motion::SMOOTH));
-            coloured(&light, rect, 14.0, junk_look(junk).1);
-            if size > 0 {
-                glow(painter, rect, 14.0, 13, near(&ctx, &answer));
-            }
-            focused(painter, rect, 14.0, &answer);
-            let (icon, colour) = junk_look(junk);
-            let bright = motion::turn(&ctx, answer.id.with("on"), size > 0, motion::SMOOTH);
-            let mut inside = painter.clone();
-            inside.multiply_opacity(0.45 + 0.55 * bright);
-            badge(&inside, rect.min + vec2(37.0, 37.0), icon, colour, 42.0);
-            write(&inside, rect.left_bottom() + vec2(16.0, -43.0), junk.name(), bold(14.5), wide - 30.0, TEXT);
-            let words = if !self.known.0 { String::new() } else if size == 0 { "Nothing".into() } else if junk == Junk::Temporary {
-                // The folder itself holds more, but what's new may still be needed.
-                format!("{}, over {} old", kinds::size(counting(&ctx, junk.name(), size)), settings::days(self.prefs.rest_days.max(2)))
-            } else { kinds::size(counting(&ctx, junk.name(), size)) };
-            write(&inside, rect.left_bottom() + vec2(16.0, -22.0), &words, medium(13.0), wide - 30.0, QUIET);
-            if size > 0 {
-                tick(&ctx, painter, pos2(rect.right() - 26.0, rect.top() + 27.0), 22.0, answer.id, on);
-            }
-            if answer.clicked() && size > 0 && !self.clearing {
-                if !self.picked.remove(&junk) {
-                    self.picked.insert(junk);
-                }
-                self.sound(Sound::Tick);
-            }
         }
     }
 

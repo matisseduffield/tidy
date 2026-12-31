@@ -1,5 +1,5 @@
 use std::{fs, path::{Path, PathBuf}, time::{Duration, SystemTime}};
-use tidy::{clean::{self, Rules}, kinds::{self, Kind}, scan::{self, Progress}, startup::{self, Weight}};
+use tidy::{clean::{self, Item, Rules}, kinds::{self, Kind}, scan::{self, Progress}, startup::{self, Weight}};
 
 struct Made(PathBuf);
 impl Made {
@@ -104,7 +104,7 @@ fn nothing_outside_the_place_or_changed_since_is_cleared() {
     let temp = made.0.join("temp");
     let sly = temp.join("../beside/keep.txt");
     let mut pile = clean::pile(&temp, later(3), Rules::default());
-    pile.files.push((sly, 5));
+    pile.files.push(Item { path: sly, size: 5, ..Item::default() });
     fs::write(&changed, "now it is longer than it was").unwrap();
     assert_eq!(clean::clear(&pile, later(3)), 0);
     assert!(keep.exists() && changed.exists());
@@ -117,7 +117,7 @@ fn many_files_in_many_folders_all_go_and_are_counted_once() {
     let kept = made.file("beside/keep.txt", 5);
     let temp = made.0.join("temp");
     let pile = clean::pile(&temp, later(3), Rules::default());
-    let mut names: Vec<_> = pile.files.iter().map(|(path, _)| path.clone()).collect();
+    let mut names: Vec<_> = pile.files.iter().map(|item| item.path.clone()).collect();
     names.sort();
     names.dedup();
     let whole = (0..600).map(|n| 100 + n).sum::<u64>();
@@ -144,7 +144,7 @@ fn only_what_was_agreed_to_goes_whatever_its_name_or_state() {
     assert_eq!(pile.total(), 150);
     // Not every drive lets go of one like that. It's the same here as anywhere.
     let lets_go = { let other = made.file("beside/read only.tmp", 10); fs::set_permissions(&other, fs::metadata(&locked).unwrap().permissions()).unwrap(); fs::remove_file(other).is_ok() };
-    pile.files.retain(|(path, _)| *path != plain);
+    pile.files.retain(|item| item.path != plain);
     let held = fs::File::options().read(true).share_mode(1).open(&busy).unwrap();
     assert_eq!(clean::clear(&pile, later(3)), if lets_go { 90 } else { 80 });
     assert_eq!([locked.exists(), busy.exists(), plain.exists(), dotted.exists()], [!lets_go, true, true, false]);
@@ -267,8 +267,9 @@ fn a_zip_counts_as_opened_when_its_folder_is_beside_it() {
     made.file("one/a.txt", 1);
     let other = made.file("two.zip", 100);
     let (old, zips) = clean::downloads(&made.0, later(200), Rules::default());
-    assert_eq!(zips.files, [(zip, 100)]);
-    assert_eq!(old.files, [(other, 100)], "a folder is left alone");
+    let plain = |pile: &clean::Pile| pile.files.iter().map(|item| (item.path.clone(), item.size)).collect::<Vec<_>>();
+    assert_eq!(plain(&zips), [(zip, 100)]);
+    assert_eq!(plain(&old), [(other, 100)], "a folder is left alone");
     assert!(clean::downloads(&made.0, later(30), Rules::default()).0.files.is_empty());
 }
 
@@ -282,7 +283,7 @@ fn a_zip_that_was_never_opened_is_no_opened_one() {
     made.file("two/a.txt", 1);
     std::thread::sleep(Duration::from_millis(1100));
     made.file("two.zip", 100);
-    let zips = || clean::downloads(&made.0, later(1), Rules::default()).1.files;
+    let zips = || clean::downloads(&made.0, later(1), Rules::default()).1.files.into_iter().map(|item| (item.path, item.size)).collect::<Vec<_>>();
     assert_eq!(zips(), []);
     std::thread::sleep(Duration::from_millis(50));
     made.file("one/b.txt", 1);
@@ -390,7 +391,7 @@ fn what_changed_since_it_was_agreed_to_stays() {
     let (old, other) = (made.file("old.iso", 70), made.file("other.iso", 70));
     let look = || { let (old, zips) = clean::downloads(&made.0, later(200), Rules::default()); [[old], [zips]] };
     let agreed = look();
-    let still = || { let now = look(); [0, 1].map(|kind| clean::still(&agreed[kind], &now[kind])) };
+    let still = || { let now = look(); [0, 1].map(|kind| clean::still(&agreed[kind], &now[kind]).into_iter().map(|item| (item.path, item.size)).collect::<Vec<_>>()) };
     assert_eq!(still(), [vec![(old.clone(), 70), (other.clone(), 70)], vec![(zip, 100)]]);
     // The folder that made the zip one too many is gone, and one of the old ones was written to.
     fs::remove_dir_all(made.0.join("one")).unwrap();

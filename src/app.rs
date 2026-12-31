@@ -26,6 +26,7 @@ use tidy::{
 
 mod apps_page;
 mod backup_page;
+mod clean_page;
 mod closer_page;
 mod find_page;
 mod map_art;
@@ -166,6 +167,7 @@ pub struct App {
     asked: usize,
     fresh: Option<Instant>,
     picked: HashSet<Junk>,
+    sweep: clean_page::Sweep,
     clearing: bool,
     looks: HashMap<char, Look>,
     looking: Option<(char, Arc<Progress>)>,
@@ -302,6 +304,7 @@ impl App {
             known: (false, false),
             asked: 0,
             fresh: None,
+            sweep: Default::default(),
             clearing: false,
             looks: HashMap::new(),
             looking: None,
@@ -546,7 +549,8 @@ impl App {
                     self.asked = self.asked.saturating_sub(1);
                     // Without this it's asked again anyway, as these are for other rules or from before something went.
                     if self.fresh.is_some() {
-                        (self.heaps, self.known.0) = (heaps, true);
+                        self.take_heaps(heaps);
+                        self.known.0 = true;
                     }
                     self.ask_again();
                 }
@@ -589,6 +593,8 @@ impl App {
                             self.say(format!("Cleared {}", kinds::size(size)));
                             // Someone's own things were only picked for this once.
                             self.picked.retain(|junk| junk.safe());
+                            self.sweep.also.clear();
+                            self.weigh_up();
                             self.sound(Sound::Done);
                             if self.open {
                                 motion::begin(&self.ctx, cleared());
@@ -753,6 +759,7 @@ impl App {
                 if !disk::is_shut(&prefs) {
                     self.prefs = found;
                     self.picked = Junk::ALL.into_iter().filter(|junk| self.prefs.picks(*junk)).collect();
+                    self.weigh_up();
                     motion::settle(self.prefs.still);
                     platform::set_anchor(self.prefs.anchor);
                     platform::listen_for(self.prefs.keys.codes());
@@ -801,27 +808,24 @@ impl App {
 
     // ------------------------------------------------------------ clearing
 
+    /// How much of it is old enough to go by itself.
     fn heap(&self, junk: Junk) -> u64 {
         self.heaps.iter().find(|heap| heap.junk == junk).map_or(0, |heap| heap.size)
     }
 
+    /// Whether any of it goes.
     fn is_picked(&self, junk: Junk) -> bool {
-        self.picked.contains(&junk) && self.heap(junk) > 0
+        self.share(junk).going > 0
     }
 
     fn picked_size(&self) -> u64 {
-        Junk::ALL.into_iter().filter(|junk| self.is_picked(*junk)).map(|junk| self.heap(junk)).sum()
-    }
-
-    /// What's picked right now, for the button that's held to clear it.
-    fn held_heaps(&self) -> u64 {
-        held_for(self.heaps.iter().filter(|heap| self.is_picked(heap.junk)).map(|heap| (heap.junk, heap.size)).collect::<Vec<_>>())
+        Junk::ALL.into_iter().map(|junk| self.share(junk).going).sum()
     }
 
     /// Only after the button was held. The Recycle Bin is emptied before anything's moved there, so that stays there. What just goes, goes
     /// at the same time.
     fn clear(&mut self) {
-        let heaps: Vec<Heap> = self.heaps.iter().filter(|heap| self.is_picked(heap.junk)).cloned().collect();
+        let heaps = self.going();
         if self.clearing || heaps.is_empty() {
             return;
         }
@@ -1151,7 +1155,8 @@ fn scroll_bar(painter: &Painter, area: Rect, all: f32, at: f32) {
     let more = all - area.height();
     if more > 0.5 {
         let track = Rect::from_min_max(pos2(area.right() - 6.0, area.top() + 6.0), pos2(area.right() - 3.0, area.bottom() - 6.0));
-        let long = track.height() * area.height() / all;
+        // Of a very long list it would be too short to see.
+        let long = (track.height() * area.height() / all).max(24.0).min(track.height());
         painter.rect_filled(Rect::from_min_size(track.min + vec2(0.0, (track.height() - long) * at / more), vec2(3.0, long)), round(2.0), white(46));
     }
 }

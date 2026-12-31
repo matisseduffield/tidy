@@ -6,12 +6,13 @@ use crate::{
     backup::{self, Copy, Done, Item, Offer, To, Trouble},
     find::{self, Files, Target, Thing},
     saves::{self, Places},
-    clean::{self, Pile, Rules},
+    clean::{self, Item as Clear, Pile, Rules},
     machine::{Heap, Junk, Machine, Space},
     prefs::Speed,
     scan::{self, Drive, Progress},
     startup::{self, Place, Start, Weight},
     steam::{self, Game},
+    thrown,
 };
 use std::{
     collections::HashMap,
@@ -22,8 +23,9 @@ use std::{
     time::SystemTime,
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE},
+    Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE, LocalFree},
     Graphics::Gdi::*,
+    Security::{Authorization::ConvertSidToStringSidW, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser},
     Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileVersionInfoSizeW, GetFileVersionInfoW, GetLogicalDrives, GetVolumeInformationW, VerQueryValueW},
     System::{
         Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize},
@@ -32,7 +34,7 @@ use windows_sys::Win32::{
         Memory::{GetProcessHeap, HeapOptimizeResources, HeapSetInformation},
         ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
         Registry::*,
-        Threading::{GetCurrentProcess, GetCurrentThread, GetProcessId, GetProcessTimes, OpenProcess, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
+        Threading::{GetCurrentProcess, GetCurrentThread, GetProcessId, GetProcessTimes, OpenProcess, OpenProcessToken, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
     },
     UI::{Controls::{ILD_NORMAL, ImageList_GetIcon}, Shell::*, WindowsAndMessaging::{DestroyIcon, GetForegroundWindow, GetIconInfo, ICONINFO, SW_SHOWNORMAL}},
 };
@@ -113,28 +115,58 @@ fn heap(junk: Junk, rules: Rules) -> Heap {
     let old = |places: Vec<PathBuf>| places.iter().map(|place| clean::pile(place, now, rules)).collect::<Vec<Pile>>();
     let local = folder("LOCALAPPDATA");
     let piles = match junk {
-        Junk::Bin => vec![],
+        Junk::Bin => bins().into_iter().flat_map(|place| {
+            let (fresh, old) = thrown::list(&place).into_iter().partition(|item| rules.is_fresh(item.at, now));
+            [(old, false), (fresh, true)].map(|(files, fresh)| Pile { place: place.clone(), files, rules, fresh })
+        }).collect(),
         Junk::Temporary => old(local.iter().map(|at| at.join("Temp")).collect()),
         Junk::Reports => old(local.iter().flat_map(|at| [at.join("CrashDumps"), at.join("Microsoft\\Windows\\WER")]).collect()),
         Junk::Leftovers => {
             let steam = steam_folder();
             let found = steam.iter().flat_map(|steam| steam::libraries(steam)).flat_map(|library| {
-                let files = steam::leftovers(&library).into_iter().map(|at| (clean::size(&at), at)).filter(|(size, _)| *size > 0).map(|(size, at)| (at, size)).collect();
-                Some(Pile { place: library, files, rules })
+                let files = steam::leftovers(&library).into_iter().map(|at| (clean::size(&at), at)).filter(|(size, _)| *size > 0);
+                let changed = |at: &Path| std::fs::metadata(at).ok()?.modified().ok()?.duration_since(SystemTime::UNIX_EPOCH).ok();
+                let files = files.map(|(size, at)| Clear { at: changed(&at).map_or(0, |at| at.as_secs()), path: at, size, folder: true, was: None }).collect();
+                Some(Pile { place: library, files, rules, fresh: false })
             });
             found.collect()
         }
         Junk::Downloads => downloads().map(|at| clean::downloads(&at, now, rules).0).into_iter().collect(),
         Junk::Zips => downloads().map(|at| clean::downloads(&at, now, rules).1).into_iter().collect(),
     };
-    let size = if junk == Junk::Bin { recycle_bin() } else { piles.iter().map(Pile::total).sum() };
-    Heap { junk, size, piles }
+    Heap::of(junk, piles)
 }
 
-fn recycle_bin() -> u64 {
-    let mut about: SHQUERYRBINFO = unsafe { std::mem::zeroed() };
-    about.cbSize = size_of::<SHQUERYRBINFO>() as u32;
-    if unsafe { SHQueryRecycleBinW(null(), &mut about) } == 0 { about.i64Size.max(0) as u64 } else { 0 }
+/// How Windows writes down who's signed in.
+fn own_number() -> Option<String> {
+    unsafe {
+        let mut token = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 { return None }
+        // What's asked for begins with a pointer, so it has to be where one may be.
+        let (mut room, mut long) = ([0u64; 64], 0);
+        let known = GetTokenInformation(token, TokenUser, room.as_mut_ptr().cast(), size_of_val(&room) as u32, &mut long) != 0;
+        CloseHandle(token);
+        let mut words = null_mut();
+        if !known || ConvertSidToStringSidW((*room.as_ptr().cast::<TOKEN_USER>()).User.Sid, &mut words) == 0 { return None }
+        let end = (0..).take_while(|at| *words.add(*at) != 0).count();
+        let number = String::from_utf16(std::slice::from_raw_parts(words, end)).ok();
+        LocalFree(words.cast());
+        number
+    }
+}
+
+/// Where each drive keeps what this person threw away. What others threw away is none of our business.
+fn bins() -> Vec<PathBuf> {
+    let Some(number) = own_number() else { return vec![] };
+    // Written this way there's room for the longest names.
+    let places = Real.drives(true).into_iter().map(|space| PathBuf::from(format!(r"\\?\{}:\$Recycle.Bin\{number}", space.letter)));
+    places.filter(|place| std::fs::symlink_metadata(place).is_ok_and(|about| about.is_dir())).collect()
+}
+
+#[link(name = "shell32", kind = "raw-dylib")]
+unsafe extern "system" {
+    /// Lets the Recycle Bin on the desktop look full or empty again.
+    fn SHUpdateRecycleBinIcon();
 }
 
 /// Whether it can go to the Recycle Bin at all.
@@ -1115,16 +1147,17 @@ impl Machine for Real {
     fn clear(&self, heap: &Heap) -> Result<u64, String> {
         match heap.junk {
             Junk::Bin => {
+                // One by one, as Windows itself can only empty all of it.
+                let places = bins();
+                let freed = heap.piles.iter().filter(|pile| places.contains(&pile.place)).map(|pile| pile.files.iter().map(|item| thrown::remove(&pile.place, item)).sum::<u64>()).sum();
                 let _com = Com::new();
-                // How much there was is known already, and adding it up again takes long with a lot in there. It says no if it was empty.
-                let done = unsafe { SHEmptyRecycleBinW(null_mut(), null(), SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND) } >= 0;
-                let left = recycle_bin();
-                Ok(if done || left > 0 { heap.size.saturating_sub(left) } else { 0 })
+                unsafe { SHUpdateRecycleBinIcon() };
+                Ok(freed)
             }
             junk if junk.safe() => Ok(heap.piles.iter().map(|pile| clean::clear(pile, SystemTime::now())).sum()),
             junk => {
                 let rules = heap.piles.first().map(|pile| pile.rules).unwrap_or_default();
-                let (paths, sizes): (Vec<_>, Vec<_>) = clean::still(&heap.piles, &self::heap(junk, rules).piles).into_iter().unzip();
+                let (paths, sizes): (Vec<_>, Vec<_>) = clean::still(&heap.piles, &self::heap(junk, rules).piles).into_iter().map(|item| (item.path, item.size)).unzip();
                 Ok(all_to_recycle_bin(&paths).iter().zip(sizes).filter(|(end, _)| end.is_ok()).map(|(_, size)| size).sum())
             }
         }
@@ -1235,6 +1268,35 @@ mod tests {
         let there = home.join("note").exists();
         let _ = std::fs::remove_dir_all(&home);
         assert!(there);
+    }
+
+    /// It throws away three things of its own, takes two of them out for good, and then the third. Only on GitHub's machines:
+    /// nobody's own Recycle Bin is for trying things out, and Wine keeps its own somewhere else.
+    #[test]
+    fn only_what_was_picked_leaves_the_real_bin() {
+        if std::env::var_os("CI").is_none() || std::env::var_os("WINEPREFIX").is_some() { return println!("left out, it needs a Windows that's nobody's own") }
+        let home = std::env::temp_dir().join(format!("tidy-own-bin-{}", std::process::id()));
+        std::fs::create_dir_all(home.join("Old project").join("in")).unwrap();
+        std::fs::write(home.join("Old project").join("in").join("x.txt"), "made up").unwrap();
+        for name in ["goes.txt", "stays 日本.txt"] { std::fs::write(home.join(name), "made up").unwrap() }
+        // The way Windows writes it, not with the short names that a temporary folder may have.
+        let home = PathBuf::from(home.canonicalize().unwrap().to_string_lossy().trim_start_matches(r"\\?\").to_owned());
+        let paths = ["goes.txt", "Old project", "stays 日本.txt"].map(|name| home.join(name));
+        for path in &paths { to_recycle_bin(path).unwrap() }
+        let look = |rules: Rules| heap(Junk::Bin, rules);
+        let is_own = |item: &Clear| item.was.as_ref().is_some_and(|was| was.starts_with(&home));
+        let before = look(Rules::default());
+        let others = |heap: &Heap| { let mut all: Vec<PathBuf> = heap.items().filter(|(item, _)| !is_own(item)).map(|(item, _)| item.path.clone()).collect(); all.sort(); all };
+        let own = |heap: &Heap| { let mut all: Vec<Clear> = heap.items().filter(|(item, _)| is_own(item)).map(|(item, fresh)| { assert!(fresh, "it was thrown away just now"); item.clone() }).collect(); all.sort_by(|a, b| a.was.cmp(&b.was)); all };
+        let mine = own(&before);
+        assert_eq!(mine.iter().map(|item| (item.was.clone().unwrap(), item.size, item.folder)).collect::<Vec<_>>(), [(paths[1].clone(), 7, true), (paths[0].clone(), 7, false), (paths[2].clone(), 7, false)]);
+        let only = |items: &[Clear]| Heap::of(Junk::Bin, before.piles.iter().map(|pile| Pile { files: pile.files.iter().filter(|item| items.contains(item)).cloned().collect(), place: pile.place.clone(), ..*pile }).collect());
+        assert_eq!(Real.clear(&only(&mine[..2])), Ok(14));
+        let after = look(Rules::default());
+        assert_eq!((own(&after), others(&after)), (mine[2..].to_vec(), others(&before)));
+        assert_eq!(Real.clear(&only(&mine[2..])), Ok(7));
+        assert!(own(&look(Rules::default())).is_empty());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// Puts made-up files in the real Recycle Bin, so it's only run when that's all right.

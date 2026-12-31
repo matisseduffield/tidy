@@ -56,7 +56,7 @@ impl App {
 
     /// What's worth asking about here. The rest is in the window.
     fn asked_about(&self) -> Vec<Junk> {
-        Junk::ALL.into_iter().filter(|junk| self.heap(*junk) > 0 && (junk.safe() || self.picked.contains(junk))).collect()
+        Junk::ALL.into_iter().filter(|junk| self.is_picked(*junk) || self.heap(*junk) > 0 && junk.safe()).collect()
     }
 
     pub(super) fn main(&mut self, ui: &mut egui::Ui, sheet: Rect) {
@@ -136,6 +136,12 @@ impl App {
         let words = if size == 0 { "Clear nothing?".into() } else { format!("Clear {}?", kinds::size(counting(&ctx, "ask", size))) };
         write_mid(ui.painter(), pos2(area.center().x, area.top() + 78.0), &words, bold(16.5), area.width(), TEXT);
         let about = self.asked_about();
+        if icon_button(ui, pos2(area.right() - 13.0, area.top() + 13.0), 30.0, Icon::Files, "See the files").clicked() {
+            let first = about.iter().copied().find(|junk| self.is_picked(*junk)).or(about.first().copied());
+            self.open_window(window::Section::Clean, None);
+            if let Some(panel) = &mut self.panel { panel.junk = first }
+            return;
+        }
         let list = Rect::from_min_size(area.min + vec2(0.0, 100.0), vec2(area.width(), about.len() as f32 * LINE + 8.0));
         card(ui.painter(), list);
         for (at, junk) in about.into_iter().enumerate() {
@@ -147,14 +153,10 @@ impl App {
             let (icon, colour) = junk_look(junk);
             badge(painter, rect.left_center() + vec2(24.0, 0.0), icon, colour, 26.0);
             write(painter, rect.left_center() + vec2(48.0, 0.0), junk.name(), bold(14.0), 130.0, TEXT);
-            tick(&ctx, painter, rect.right_center() - vec2(20.0, 0.0), 18.0, answer.id, self.picked.contains(&junk));
-            write_to(painter, rect.right_center() - vec2(38.0, 0.0), &kinds::size(self.heap(junk)), medium(13.0), 80.0, QUIET);
-            if answer.clicked() {
-                if !self.picked.remove(&junk) {
-                    self.picked.insert(junk);
-                }
-                self.sound(Sound::Tick);
-            }
+            let share = self.share(junk);
+            clean_page::some_tick(&ctx, painter, rect.right_center() - vec2(20.0, 0.0), 18.0, answer.id, share.going > 0, share.part);
+            write_to(painter, rect.right_center() - vec2(38.0, 0.0), &kinds::size(if share.going > 0 { share.going } else { share.offered }), medium(13.0), 80.0, QUIET);
+            if answer.clicked() { self.flip_junk(junk); }
         }
         let wide = (area.width() - GAP) / 2.0;
         let place = |at: usize| Rect::from_min_size(pos2(area.left() + at as f32 * (wide + GAP), area.bottom() - 36.0), vec2(wide, 36.0));

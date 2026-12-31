@@ -102,8 +102,8 @@ pub fn compare(drive: &Drive, then: &Day) -> Vec<Grown> {
             if !new && at.is_some() && !crate::kinds::is_one_game(&parts) {
                 for (place, at) in below(&place, at).into_iter().filter(|(place, at)| big(place, *at)) { deeper.extend(explain(place, at, below, by, then, drive)) }
             }
-            let known: i64 = deeper.iter().map(|grown: &Grown| grown.by.abs()).sum();
-            if much >= WORTH as i64 && known * 10 < much * 8 { vec![Grown { parts, at, by: much, new }] } else { deeper }
+            let known: i64 = deeper.iter().fold(0, |sum: i64, grown: &Grown| sum.saturating_add(grown.by.saturating_abs()));
+            if much >= WORTH as i64 && known.saturating_mul(10) < much.saturating_mul(8) { vec![Grown { parts, at, by: much, new }] } else { deeper }
         }
         for (place, at) in below("", Some(0)) {
             found.extend(explain(place, at, &below, &by, then, drive).into_iter().map(|grown| Grown { by: way * grown.by, ..grown }));

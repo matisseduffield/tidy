@@ -314,6 +314,39 @@ fn pictures() {
             save("e3 about", &screen);
         });
         s.spawn(|| {
+            let mut screen = window(Section::Clean);
+            screen.press("Recycle Bin");
+            screen.press("tram.jpg");
+            save("e5 bin", &screen);
+            screen.app.panel.as_mut().unwrap().scroll = 9999.0;
+            screen.wait(0.5);
+            save("e6 bin below", &screen);
+            screen.press("Temporary");
+            screen.point(screen.place("clip-19.mp4"));
+            save("e7 temporary", &screen);
+            screen.press("Leftovers");
+            screen.press("Snowdrift");
+            save("e8 leftovers", &screen);
+            screen.press_small("Zips");
+            save("e8b zips picked", &screen);
+            screen.key(Key::Escape);
+            save("e9 some of it", &screen);
+            let at = screen.place("Crash reports");
+            for pressed in [true, false] { screen.button(at, pressed) }
+            let at = screen.texts.iter().find(|(words, _)| words == "Crash reports").unwrap().1.center();
+            screen.frame(vec![eframe::egui::Event::PointerMoved(at)]);
+            for pressed in [true, false] { screen.button(at, pressed) }
+            for (frames, name) in [(4, "e10a"), (3, "e10b"), (3, "e10c")] { screen.wait(frames as f32 / 60.0); save(name, &screen) }
+            let mut screen = window(Section::Clean);
+            screen.hold("Hold to clear");
+            screen.app.toast = None;
+            screen.wait(0.5);
+            save("e11 after", &screen);
+            let mut screen = popup(false);
+            screen.press("Clean up");
+            save("e12 ask", &screen);
+        });
+        s.spawn(|| {
             let mut screen = window(Section::Settings);
             save("f1 settings", &screen);
             for (at, name) in [(300.0, "f4 settings"), (700.0, "f5 settings")] {

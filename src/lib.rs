@@ -20,6 +20,7 @@ pub mod scan;
 pub mod sift;
 pub mod startup;
 pub mod steam;
+pub mod thrown;
 pub mod tiles;
 pub mod twins;
 pub mod vdf;

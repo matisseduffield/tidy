@@ -5,13 +5,13 @@
 
 - **See what's big** on a map of each drive, by folder or by kind.
 - **Make room**: the biggest files, files saved twice, things you haven't touched in a year, and what grew this week.
-- **Clean up** what can go. You pick, then hold the button, so nothing goes by accident. Personal files go to the Recycle Bin.
+- **Clean up** what can go. See every file first and untick what should stay, then hold the button. Personal files go to the Recycle Bin, and what you deleted in the last month stays in there.
 - **Uninstall apps**, then clear away the files they leave behind.
 - **Speed up startup** by switching off what you don't need.
 - **Find** any app, file or setting with Win+Alt+Space.
 - **Back up** game saves and folders to another drive, with older versions kept.
 
-<p align="center"><img src="docs/moving.webp" width="100%" align="top" alt="Tidy moving: every drive, any file, and what can be cleared"><img src="docs/drives.webp" width="100%" align="top" alt="What fills your drives: Bigger tile, bigger folder. Click to go in"><img src="docs/twice.webp" width="100%" align="top" alt="Saved twice: Finds copies of the same file. One of each always stays"><img src="docs/grew.webp" width="100%" align="top" alt="What grew: Where the room went, this week or this month"><img src="docs/apps.webp" width="100%" align="top" alt="Uninstall apps: Open one to see what it takes up, or to keep it from starting with Windows"><img src="docs/left.webp" width="100%" align="top" alt="What stayed behind: Only what was surely its own. Your settings and data stay, unless you pick them"><img src="docs/clean.webp" width="100%" align="top" alt="Clean up: Nothing goes until you say so"><img src="docs/startup.webp" width="100%" align="top" alt="Startup: What slows it, and a switch for each"><img src="docs/backup.webp" width="100%" align="top" alt="Backup: Game saves and folders, copied to another drive"></p>
+<p align="center"><img src="docs/moving.webp" width="100%" align="top" alt="Tidy moving: every drive, any file, and what can be cleared"><img src="docs/drives.webp" width="100%" align="top" alt="What fills your drives: Bigger tile, bigger folder. Click to go in"><img src="docs/twice.webp" width="100%" align="top" alt="Saved twice: Finds copies of the same file. One of each always stays"><img src="docs/grew.webp" width="100%" align="top" alt="What grew: Where the room went, this week or this month"><img src="docs/apps.webp" width="100%" align="top" alt="Uninstall apps: Open one to see what it takes up, or to keep it from starting with Windows"><img src="docs/left.webp" width="100%" align="top" alt="What stayed behind: Only what was surely its own. Your settings and data stay, unless you pick them"><img src="docs/clean.webp" width="100%" align="top" alt="Clean up: See every file before it goes"><img src="docs/startup.webp" width="100%" align="top" alt="Startup: What slows it, and a switch for each"><img src="docs/backup.webp" width="100%" align="top" alt="Backup: Game saves and folders, copied to another drive"></p>
 
 Windows may warn the first time, because the program isn't signed: choose **More info**, then **Run anyway**.
 

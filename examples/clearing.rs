@@ -10,7 +10,7 @@ const FILES: usize = 6000;
 fn before(pile: &Pile) -> u64 {
     let place = pile.place.canonicalize().unwrap();
     let mut freed = 0;
-    for (file, size) in &pile.files {
+    for clean::Item { path: file, size, .. } in &pile.files {
         let inside = file.parent().and_then(|p| p.canonicalize().ok()).is_some_and(|p| p.starts_with(&place));
         if inside && fs::symlink_metadata(file).is_ok_and(|about| about.is_file() && about.len() == *size) && fs::remove_file(file).is_ok() { freed += size }
     }
@@ -46,7 +46,11 @@ fn main() {
             let since = Instant::now();
             let heaps = machine::find().heaps(Rules::default());
             println!("looking for all that can go: {:.2?}", since.elapsed());
-            for heap in heaps { println!("  {:?}: {} MB in {} things", heap.junk, heap.size >> 20, heap.piles.iter().map(|pile| pile.files.len()).sum::<usize>()) }
+            for heap in heaps {
+                let count = |new: bool| heap.items().filter(|(_, fresh)| *fresh == new).fold((0, 0), |(many, size), (item, _)| (many + 1, size + item.size));
+                let ((old, size), (new, more)) = (count(false), count(true));
+                println!("  {:?}: {} MB in {old} things, and {} MB in {new} that are too new", heap.junk, size >> 20, more >> 20);
+            }
         }
     }
 }
