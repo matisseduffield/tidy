@@ -15,9 +15,9 @@ mod win;
 
 pub use place::{Place, Start, put};
 pub use release::{Release, Version, newer, open, seal};
-pub use updates::{Stage, Updates};
+pub use updates::{Answer, Stage, Updates, sees_to_itself};
 #[cfg(windows)]
-pub use win::{Key, close, started};
+pub use win::{Key, close, is_busy, started};
 
 use std::{
     path::{Path, PathBuf},
@@ -174,3 +174,9 @@ fn verify(_: &[u8; 64], _: &[u8; 32], _: &[u8; 64]) -> bool {
 /// See the other one.
 #[cfg(not(windows))]
 pub fn started(_: &str) {}
+
+/// See the other one.
+#[cfg(not(windows))]
+pub fn is_busy() -> bool {
+    false
+}

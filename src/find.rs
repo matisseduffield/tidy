@@ -554,6 +554,16 @@ pub fn settings() -> Vec<Thing> {
     PAGES.iter().map(|(name, page, more)| Thing { more, ..Thing::new(*name, "Windows settings", Target::Page(page)) }).collect()
 }
 
+/// Three of those pages are new in Windows 11. Asked for them, Windows 10 does nothing, so there it's the page that has the same switches.
+pub fn before_windows_11(page: &str) -> &str {
+    match page {
+        "ms-settings:display-hdr" => "ms-settings:display",
+        "ms-settings:camera" => "ms-settings:privacy-webcam",
+        "ms-settings:easeofaccess-visualeffects" => "ms-settings:easeofaccess-display",
+        page => page,
+    }
+}
+
 /// Every app in a Store package that shows in the Start menu, from the list the package comes with.
 pub fn store_apps(manifest: &str) -> Vec<String> {
     let mut all = vec![];

@@ -9,10 +9,11 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
+    Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow},
     Networking::WinHttp::*,
     Security::Cryptography::*,
     System::{Antimalware::*, LibraryLoader::*, Threading::*},
-    UI::WindowsAndMessaging::*,
+    UI::{Shell::{QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState}, WindowsAndMessaging::*},
 };
 
 fn wide(text: &str) -> Vec<u16> {
@@ -266,6 +267,36 @@ fn begin(app: &App, start: Start, renewed: bool) -> Result<Child, String> {
     command.current_dir(app.exe.parent().unwrap_or(&app.exe)).spawn().map_err(|e| format!("The new version didn’t start: {e}"))
 }
 
+/// Whether what's in front fills its whole screen, such as a game or a film. Windows' own answer to that also counts what lies behind
+/// everything, such as a moving wallpaper or another taskbar, and would say so for ever.
+pub fn is_busy() -> bool {
+    unsafe {
+        let mut state = 0;
+        if SHQueryUserNotificationState(&mut state) >= 0 && matches!(state, QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE) {
+            return true;
+        }
+        fills(GetForegroundWindow())
+    }
+}
+
+/// A window with a title that's only as big as it gets doesn't count, nor does the desktop.
+fn fills(window: HWND) -> bool {
+    unsafe {
+        if window.is_null() || window == GetShellWindow() || IsWindowVisible(window) == 0 || GetWindowLongW(window, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION {
+            return false;
+        }
+        let mut name = [0; 32];
+        let long = GetClassNameW(window, name.as_mut_ptr(), 32) as usize;
+        if matches!(String::from_utf16_lossy(&name[..long]).as_str(), "Progman" | "WorkerW" | "SmoothShell") {
+            return false;
+        }
+        let (mut at, mut screen) = (std::mem::zeroed::<RECT>(), MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..std::mem::zeroed() });
+        let whole = GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &mut screen) != 0 && GetWindowRect(window, &mut at) != 0;
+        let all = screen.rcMonitor;
+        whole && at.left <= all.left && at.top <= all.top && at.right >= all.right && at.bottom >= all.bottom
+    }
+}
+
 /// Asks an app that isn't this one to stop, the way its own menu does, and waits. It's never made to: after a while it's an error, and
 /// it goes on. True if it was running.
 pub fn close(app: &App, wait: Duration) -> Result<bool, String> {
@@ -326,6 +357,23 @@ mod tests {
             let (mut out, mut size) = ([0; 64], 0);
             assert_eq!(unsafe { BCryptSignHash(self.0, null(), sum.as_ptr(), 32, out.as_mut_ptr(), 64, &mut size, 0) }, 0);
             Ok(out)
+        }
+    }
+
+    #[test]
+    fn only_what_fills_the_screen_is_a_game() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let class: Vec<u16> = "Static\0".encode_utf16().collect();
+        let (wide, high) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+        for (style, wide, high, is) in [(WS_POPUP, wide, high, true), (WS_POPUP, wide, high - 48, false), (WS_OVERLAPPEDWINDOW, wide + 16, high + 16, false)] {
+            let none = std::ptr::null_mut();
+            let window = unsafe { CreateWindowExW(WS_EX_NOACTIVATE, class.as_ptr(), class.as_ptr(), style | WS_VISIBLE, 0, 0, wide, high, none, none, none, std::ptr::null()) };
+            assert!(!window.is_null());
+            let seen = fills(window);
+            unsafe { ShowWindow(window, SW_HIDE) };
+            let hidden = fills(window);
+            unsafe { DestroyWindow(window) };
+            assert_eq!((seen, hidden), (is, false), "{style:x}");
         }
     }
 

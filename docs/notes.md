@@ -52,13 +52,18 @@ In the moving picture on the page, the app's own code drew its windows, with mad
 
 ## New versions
 
-Off until someone switches on "Tell me about new versions" on the About page. While it's off nothing is ever asked. Switched on it asks
+A card above the popup asks once how someone wants them: automatically, only to be told, or not at all. Until there's an answer, and after a
+no, GitHub is never asked for anything. The About page has a switch for each, and resetting the settings brings the card back. Someone who
+answered in Kit isn't asked again here, and a copy from the Microsoft Store has neither card nor switches. With either switch on it asks
 GitHub right away and then once a day, for one small text beside the newest release, `update.txt`. GitHub sees the name Tidy and an
 address, as with any download, and nothing else.
 
 - `renew/` does the work and has no window code: looking, getting, checking, putting in place. `popup/src/notice.rs` is what's seen: a
   dot on the icon, a badge on the popup's corner, the page it opens, a line in the menu, and the card and switch on the About page.
   Both are the same in every app.
+- With "Update automatically" on, a new version is got and put in place by itself, but only while nothing of it can be seen, and not over a
+  game or a film. Without internet it tries again later without a word. A version that didn't start isn't tried a second time by itself.
+  Kit leaves an app that's running and does this alone, so the two never do it at once.
 - Leaving the badge alone changes nothing. **Later** hides it for that version; the menu and the About page still have the update. The
   badge comes back with the next version.
 - `update.txt` says the version, the size and the SHA-256 of the program, and is signed (ECDSA, P-256, by Windows' own code). The public

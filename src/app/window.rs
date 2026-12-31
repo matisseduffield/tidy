@@ -706,7 +706,7 @@ impl App {
 
     fn about_page(&mut self, ui: &egui::Ui, room: Rect) {
         let painter = ui.painter();
-        let middle = pos2(room.center().x, 172.0);
+        let middle = pos2(room.center().x, 160.0);
         mark(painter, middle, 88.0);
         write_mid(painter, middle + vec2(0.0, 72.0), NAME, bold(22.0), 200.0, TEXT);
         write_mid(painter, middle + vec2(0.0, 96.0), &format!("Version {VERSION}"), medium(13.0), 200.0, QUIET);
@@ -731,7 +731,7 @@ impl App {
                 write(painter, rect.min + vec2(14.0, 83.0), words, medium(12.5), WIDE - 28.0, QUIET);
             }
         }
-        if notice::switch(ui, Rect::from_min_size(pos2(left, top + 116.0), vec2(3.0 * WIDE + 20.0, notice::SWITCH)), &self.updates) {
+        if !popup::store::from_store() && notice::switches(ui, Rect::from_min_size(pos2(left, top + 116.0), vec2(3.0 * WIDE + 20.0, notice::SWITCHES)), &self.updates, "While it’s closed") {
             self.sound(Sound::Tick);
         }
     }

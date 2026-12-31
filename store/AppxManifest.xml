@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What Windows is told about the app from the Microsoft Store. pack.ps1 fills in the names in double braces. -->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap desktop rescap">
+  <Identity Name="{{Identity}}" Publisher="{{Publisher}}" Version="{{Version}}" ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>{{Title}}</DisplayName>
+    <PublisherDisplayName>{{Maker}}</PublisherDisplayName>
+    <Logo>pictures\StoreLogo.png</Logo>
+  </Properties>
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+  <Capabilities>
+    <!-- An ordinary desktop program with an icon by the clock. -->
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+  <Applications>
+    <Application Id="{{Name}}" Executable="{{Name}}.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="{{Title}}"
+        Description="{{Description}}"
+        BackgroundColor="transparent"
+        Square150x150Logo="pictures\Square150x150Logo.png"
+        Square44x44Logo="pictures\Square44x44Logo.png" />
+      <Extensions>
+        <!-- Off until it's switched on in the app. Its name is the one in popup/src/store.rs. -->
+        <desktop:Extension Category="windows.startupTask" Executable="{{Name}}.exe" EntryPoint="Windows.FullTrustApplication">
+          <desktop:StartupTask TaskId="{{Name}}" Enabled="false" DisplayName="{{Title}}" />
+        </desktop:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+</Package>

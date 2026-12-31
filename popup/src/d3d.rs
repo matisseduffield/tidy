@@ -137,6 +137,8 @@ pub struct Drawer {
     fill: ID3D11PixelShader,
     layout: ID3D11InputLayout,
     blend: ID3D11BlendState,
+    /// Takes away what's there, for corners that Windows doesn't make round.
+    cut: Option<ID3D11BlendState>,
     raster: ID3D11RasterizerState,
     screen: ID3D11Buffer,
     corners: Room,
@@ -166,6 +168,29 @@ impl Card {
         }
         Err(last)
     }
+}
+
+/// What's outside the round corners of a picture of that size: clear at the corner, and over the width of a dot nothing's taken away.
+fn outside([wide, high]: [f32; 2], round: f32, half: f32) -> (Vec<Vertex>, Vec<u32>) {
+    const STEPS: u32 = 16;
+    let (mut dots, mut order) = (Vec::new(), Vec::new());
+    for (x, y, right, down) in [(0.0, 0.0, 1.0, 1.0), (wide, 0.0, -1.0, 1.0), (0.0, high, 1.0, -1.0), (wide, high, -1.0, -1.0)] {
+        let first = dots.len() as u32;
+        let mut dot = |across: f32, along: f32, color| dots.push(Vertex { pos: egui::pos2(x + right * across, y + down * along), uv: egui::Pos2::ZERO, color });
+        // A little past the corner, so that the ends of the curve are covered too.
+        dot(-1.0, -1.0, Color32::TRANSPARENT);
+        for step in 0..=STEPS {
+            let (sin, cos) = (std::f32::consts::FRAC_PI_2 * step as f32 / STEPS as f32).sin_cos();
+            for (far, color) in [(round + half, Color32::TRANSPARENT), (round - half, Color32::WHITE)] {
+                dot(round - far * cos, round - far * sin, color);
+            }
+        }
+        for step in 0..STEPS {
+            let at = first + 1 + 2 * step;
+            order.extend([first, at, at + 2, at, at + 1, at + 2, at + 1, at + 3, at + 2]);
+        }
+    }
+    (dots, order)
 }
 
 impl Drawer {
@@ -214,7 +239,7 @@ impl Drawer {
                 target: None,
                 paper: None,
                 size: [0, 0],
-                corner: made(corner)?, fill: made(fill)?, layout: made(layout)?, blend: made(blend)?, raster: made(raster)?, screen: made(screen)?,
+                corner: made(corner)?, fill: made(fill)?, layout: made(layout)?, blend: made(blend)?, cut: None, raster: made(raster)?, screen: made(screen)?,
                 corners: Room { buffer: None, many: 0, kind: D3D11_BIND_VERTEX_BUFFER },
                 order: Room { buffer: None, many: 0, kind: D3D11_BIND_INDEX_BUFFER },
                 shown: HashMap::default(),
@@ -380,6 +405,38 @@ impl Drawer {
         Ok(())
     }
 
+    /// Makes the corners of the whole picture round, that far in points. What's outside becomes clear, and the edge is smooth.
+    pub fn round(&mut self, far: f32, scale: f32) -> Result<()> {
+        if self.cut.is_none() {
+            let mut how = D3D11_BLEND_DESC::default();
+            how.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                SrcBlend: D3D11_BLEND_ZERO, DestBlend: D3D11_BLEND_SRC_ALPHA, BlendOp: D3D11_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D11_BLEND_ZERO, DestBlendAlpha: D3D11_BLEND_SRC_ALPHA, BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            };
+            unsafe { self.card.device.CreateBlendState(&how, Some(&mut self.cut))? };
+        }
+        // Egui's own picture of the letters. Its first dot is white, so only the colour of the corners counts.
+        let Some(shown) = self.shown.get(&TextureId::default()) else { return Ok(()) };
+        let view = shown.view.clone();
+        let size = self.size.map(|side| side as f32 / scale);
+        let (dots, order) = outside(size, far, 0.5 / scale);
+        let corners = self.corners.fill::<Vertex>(&self.card, &[&dots])?;
+        let many = order.len() as u32;
+        let order = self.order.fill::<u32>(&self.card, &[&order])?;
+        let does = &self.card.does;
+        unsafe {
+            does.OMSetBlendState(self.cut.as_ref(), None, u32::MAX);
+            does.IASetVertexBuffers(0, 1, Some(&corners), Some(&(size_of::<Vertex>() as u32)), Some(&0));
+            does.IASetIndexBuffer(order.as_ref(), DXGI_FORMAT_R32_UINT, 0);
+            does.PSSetShaderResources(0, Some(&[Some(view)]));
+            does.RSSetScissorRects(Some(&[cut(Rect::EVERYTHING, scale, self.size)]));
+            does.DrawIndexed(many, 0, 0);
+        }
+        Ok(())
+    }
+
     /// Shows it, in step with the screen. `false` if Windows threw it away, as nobody could have seen it.
     pub fn present(&self) -> Result<bool> {
         self.send(1, DXGI_PRESENT(0))
@@ -493,6 +550,43 @@ mod tests {
         delta.append(ctx.tex_manager().write().take_delta());
         album.tidy(&mut delta, Some(&mut drawer));
         assert_eq!((album.0.len(), drawer.shown.len()), (many - 1, many - 1));
+    }
+
+    #[test]
+    fn its_corners_can_be_cut_round() {
+        for scale in [1.0, 1.5] {
+            let size = [150, 90];
+            let ctx = Context::default();
+            let all = Rect::from_min_size(pos2(0.0, 0.0), vec2(size[0] as f32, size[1] as f32) / scale);
+            let grey = Color32::from_rgb(27, 29, 31);
+            let out = ctx.run_ui(RawInput { screen_rect: Some(all), ..Default::default() }, |ui| {
+                ui.painter().rect_filled(all, 0.0, grey);
+                ui.painter().text(all.center(), egui::Align2::CENTER_CENTER, "Letters", egui::FontId::proportional(18.0), Color32::WHITE);
+            });
+            let (mut album, mut delta) = (Album::default(), TexturesDelta::default());
+            delta.append(out.textures_delta);
+            let mut drawer = Drawer::with(Card::find().unwrap(), None, size).unwrap();
+            drawer.draw(size, scale, [0.0; 4], &ctx.tessellate(out.shapes, scale), &mut album, &mut delta).unwrap();
+            let before = drawer.read().unwrap();
+            drawer.round(8.0, scale).unwrap();
+            let after = drawer.read().unwrap();
+            let far = 8.0 * scale;
+            let (wide, high) = (size[0] as f32, size[1] as f32);
+            for y in 0..size[1] as usize {
+                for x in 0..size[0] as usize {
+                    let (was, is) = (dot(&before, x, y), dot(&after, x, y));
+                    let (at, down) = (x as f32 + 0.5, y as f32 + 0.5);
+                    let edge = (far - at.min(wide - at)).max(0.0).hypot((far - down.min(high - down)).max(0.0)) - far;
+                    if edge < -0.8 {
+                        assert_eq!(is, was, "{x}, {y} at {scale}");
+                    } else if edge > 0.8 {
+                        assert_eq!(is, [0; 4], "{x}, {y} at {scale}");
+                    } else {
+                        assert!(is[3] <= was[3] && is[0] <= is[3], "{x}, {y} at {scale}: {is:?}");
+                    }
+                }
+            }
+        }
     }
 
     /// Also one whose dots are meant to be seen when it's made bigger, such as a shot.
