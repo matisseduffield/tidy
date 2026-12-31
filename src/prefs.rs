@@ -105,7 +105,6 @@ pub struct Prefs {
     /// Every how many days the sizes of folders are looked at by itself, to know what grew. 0 for only when someone looks.
     pub remember_days: u32,
 
-    pub advanced: bool,
     pub speed: Speed,
     /// Whether the map of a drive is kept when the window closes.
     pub keep_maps: bool,
@@ -132,7 +131,7 @@ impl Default for Prefs {
             keys: Keys::default(), unfound: vec![], everywhere: false, only_apps: false, opened: HashMap::new(),
             often: Often::Hourly, copy_to: None, copy_kit: None, copy_days: 90, tell_copies: true, told_copies: false,
             drives_on: Shown::Map, untouched_days: 365, twins_from: 1, remember_days: 0,
-            advanced: false, speed: Speed::Normal, keep_maps: true, by_name: false, parts: false, still: false,
+            speed: Speed::Normal, keep_maps: true, by_name: false, parts: false, still: false,
             told: HashSet::new(), told_clear: false, seen: None, counted: 0,
         }
     }

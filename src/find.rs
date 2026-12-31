@@ -217,17 +217,17 @@ impl Files {
 pub struct Packed { names: Pieces, big: Pieces, all: Pieces, many: usize, odd: Arc<Vec<(u32, Box<str>)>>, roots: Vec<PathBuf>, cut: bool }
 
 /// Bytes in pieces that don't need each other, so that several can be unpacked at once.
-struct Pieces(Vec<(usize, Box<[u8]>)>);
+pub(crate) struct Pieces(Vec<(usize, Box<[u8]>)>);
 
 impl Pieces {
     const LONG: usize = 1 << 20;
 
-    fn of(bytes: &[u8]) -> Self {
+    pub(crate) fn of(bytes: &[u8]) -> Self {
         Self(bytes.chunks(Self::LONG).map(|piece| (piece.len(), miniz_oxide::deflate::compress_to_vec(piece, 4).into_boxed_slice())).collect())
     }
 
     /// None if it isn't what it was, which would take broken memory.
-    fn open(&self) -> Option<Vec<u8>> {
+    pub(crate) fn open(&self) -> Option<Vec<u8>> {
         let mut bytes = vec![0; self.0.iter().map(|(long, _)| long).sum()];
         let whole = std::sync::atomic::AtomicBool::new(true);
         let left = std::sync::Mutex::new(bytes.chunks_mut(Self::LONG).zip(&self.0));
@@ -243,7 +243,7 @@ impl Pieces {
         whole.into_inner().then_some(bytes)
     }
 
-    fn takes(&self) -> usize { self.0.iter().map(|(_, packed)| packed.len()).sum() }
+    pub(crate) fn takes(&self) -> usize { self.0.iter().map(|(_, packed)| packed.len()).sum() }
 }
 
 impl Packed {

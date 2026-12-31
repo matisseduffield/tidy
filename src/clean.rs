@@ -1,6 +1,6 @@
 //! What can go, and clearing it. A place is only ever emptied, never removed itself, and links are left alone.
 
-use crate::{listing::{self, Entry}, scan::elsewhere};
+use crate::{find::Pieces, listing::{self, Entry}, scan::elsewhere};
 use std::{collections::HashSet, fs, path::{Path, PathBuf}, sync::{Condvar, Mutex, atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed}}, time::{Duration, SystemTime}};
 
 const DAY: Duration = Duration::from_secs(24 * 3600);
@@ -59,6 +59,52 @@ impl Pile {
     pub fn total(&self) -> u64 { self.files.iter().map(|item| item.size).sum() }
 }
 
+/// The items of several piles while nobody looks at them: there can be tens of thousands, and this takes a small part of the room.
+pub struct Packed { names: Pieces, numbers: Pieces, many: Vec<usize> }
+
+impl Packed {
+    /// None if a name isn't quite letters. Those stay as they are.
+    pub fn of<'a>(piles: impl Iterator<Item = &'a Pile>) -> Option<Self> {
+        let (mut names, mut numbers, mut many) = (String::new(), vec![], vec![]);
+        for pile in piles {
+            many.push(pile.files.len());
+            for item in &pile.files {
+                // No name has this in it.
+                for path in [Some(&item.path), item.was.as_ref()].into_iter().flatten() {
+                    names.push_str(path.to_str().filter(|path| !path.contains('\0'))?);
+                    names.push('\0');
+                }
+                numbers.extend(item.size.to_le_bytes());
+                numbers.extend(item.at.to_le_bytes());
+                numbers.push(u8::from(item.folder) | u8::from(item.was.is_some()) << 1);
+            }
+        }
+        Some(Self { names: Pieces::of(names.as_bytes()), numbers: Pieces::of(&numbers), many })
+    }
+
+    /// What was in each of the piles, in the same order. None if it isn't what it was, which would take broken memory.
+    pub fn open(&self) -> Option<Vec<Vec<Item>>> {
+        let (names, numbers) = (String::from_utf8(self.names.open()?).ok()?, self.numbers.open()?);
+        let (mut names, mut numbers) = (names.split('\0').map(PathBuf::from), numbers.chunks_exact(17));
+        self.many.iter().map(|many| (0..*many).map(|_| {
+            let one = numbers.next()?;
+            let number = |from: usize| Some(u64::from_le_bytes(one[from..from + 8].try_into().ok()?));
+            Some(Item { path: names.next()?, size: number(0)?, at: number(8)?, folder: one[16] & 1 > 0, was: if one[16] & 2 > 0 { Some(names.next()?) } else { None } })
+        }).collect()).collect()
+    }
+
+    /// How much room it takes.
+    pub fn takes(&self) -> usize { self.names.takes() + self.numbers.takes() }
+}
+
+/// A folder and a name in it, without room to spare. There can be tens of thousands of these.
+fn exactly(folder: &Path, name: &str) -> PathBuf {
+    let mut path = PathBuf::with_capacity(folder.as_os_str().len() + 1 + name.len());
+    path.push(folder);
+    path.push(name);
+    path
+}
+
 fn seconds(at: SystemTime) -> u64 { at.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs() }
 
 fn newest(about: &fs::Metadata) -> Option<SystemTime> { [about.modified().ok(), about.created().ok()].into_iter().flatten().max() }
@@ -69,7 +115,7 @@ pub fn pile(place: &Path, now: SystemTime, rules: Rules) -> Pile {
     // for again, and then it couldn't go either.
     let files = through(place, |folder, entry| {
         let old = now.checked_sub(entry.changed).is_some_and(|age| age > rules.rest.as_secs());
-        (old && !entry.name.contains(char::REPLACEMENT_CHARACTER)).then(|| Item { path: folder.join(&entry.name), size: entry.size, at: entry.changed, ..Item::default() })
+        (old && !entry.name.contains(char::REPLACEMENT_CHARACTER)).then(|| Item { path: exactly(folder, &entry.name), size: entry.size, at: entry.changed, ..Item::default() })
     });
     Pile { place: place.to_owned(), files, rules, fresh: false }
 }
@@ -107,7 +153,9 @@ fn through<T: Send>(place: &Path, pick: impl Fn(&Path, &Entry) -> Option<T> + Sy
             });
         }
     });
-    all.into_inner().unwrap()
+    let mut all = all.into_inner().unwrap();
+    all.shrink_to_fit();
+    all
 }
 
 fn is_old(about: &fs::Metadata, now: SystemTime, rules: Rules) -> bool {

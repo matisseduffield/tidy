@@ -184,6 +184,18 @@ fn any_number_of_names_can_be_packed() {
 }
 
 #[test]
+fn what_can_go_can_be_packed() {
+    let item = |n: u64| clean::Item { path: format!(r"C:\Temp\Folder {}\Ünder {n} the 日本.tmp", n % 300).into(), size: n * 37_777 << (n % 30), at: n * 7919, folder: n % 5 == 0, was: (n % 3 == 0).then(|| format!(r"D:\Old\{n}").into()) };
+    let of = |many: u64, fresh: bool| clean::Pile { place: "C:\\Temp".into(), files: (0..many).map(item).collect(), rules: Rules::default(), fresh };
+    for sizes in [vec![], vec![0], vec![1], vec![0, 3, 0], vec![60_000, 0, 700]] {
+        let piles: Vec<clean::Pile> = sizes.iter().map(|many| of(*many, many % 2 == 1)).collect();
+        let packed = clean::Packed::of(piles.iter()).unwrap();
+        assert_eq!(packed.open().unwrap(), piles.iter().map(|pile| pile.files.clone()).collect::<Vec<_>>());
+        assert!(packed.takes() < 100 + sizes.iter().sum::<u64>() as usize * 16, "{sizes:?} take {}", packed.takes());
+    }
+}
+
+#[test]
 fn doubles_are_the_same_and_one_always_stays() {
     for seed in 1..=10 {
         let mut dice = Dice::new(seed, 0xD605_BBB5_8C8A_BBC9);

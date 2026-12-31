@@ -354,13 +354,13 @@ fn pictures() {
                 screen.wait(0.6);
                 save(name, &screen);
             }
-            screen.app.prefs.advanced = true;
             screen.app.panel.as_mut().unwrap().scroll = 9999.0;
             screen.wait(1.0);
             screen.app.panel.as_mut().unwrap().scroll = 9999.0;
             screen.wait(1.0);
-            save("f2 advanced", &screen);
-            screen.press("Reset");
+            save("f2 last", &screen);
+            screen.press("Reset settings");
+            screen.wait(0.6);
             save("f3 reset", &screen);
         });
         s.spawn(|| {

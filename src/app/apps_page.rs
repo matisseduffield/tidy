@@ -727,7 +727,7 @@ impl App {
             Tab::All => (Icon::Apps, "No apps here", "Look in Windows"),
         };
         let middle = area.center();
-        badge(ui.painter(), middle - vec2(0.0, 58.0), icon, PINK, 46.0);
+        sign(ui.painter(), middle - vec2(0.0, 58.0), icon, 26.0, ICON);
         write_mid(ui.painter(), middle - vec2(0.0, 12.0), words, bold(16.0), 400.0, TEXT);
         let wide = button_width(ui, what, false);
         if button(ui, Rect::from_center_size(middle + vec2(0.0, 28.0), vec2(wide, 34.0)), Id::unique("no apps"), what, None, Kind::Quiet, true) {
@@ -770,8 +770,7 @@ impl App {
             painter.hline(line.x_range(), line.bottom(), Stroke::new(1.0, white(13)));
             focused(&painter, line.shrink(2.0), 7.0, &answer);
             boxed(&ctx, &painter, at(21.0), answer.id, on);
-            let (icon, colour) = sort_look(left.kind);
-            badge(&painter, at(54.0), icon, colour, 26.0);
+            sign(&painter, at(54.0), sort_look(left.kind).0, 18.0, ICON);
             write(&painter, at(76.0), left.kind.name(), bold(13.5), WHERE - 86.0, TEXT);
             write(&painter, at(WHERE), &whereabouts(left), medium(13.0), 170.0, QUIET);
             if !left.kind.safe() { pill(&painter, at(STATE), "Yours", Some(Icon::Person), Color32::from_rgb(0x5C, 0xC9, 0xC1), TEAL.gamma_multiply(0.2)); }

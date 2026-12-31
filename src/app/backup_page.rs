@@ -530,7 +530,7 @@ impl App {
                 let mut light = painter.clone();
                 light.multiply_opacity(0.5);
                 coloured(&light, rect, 14.0, colour);
-                badge(painter, rect.min + vec2(35.0, 35.0), icon, colour, 40.0);
+                sign(painter, rect.min + vec2(35.0, 35.0), icon, 26.0, ICON);
             }
         }
     }
@@ -637,7 +637,7 @@ impl App {
             None => {
                 let (icon, colour) = look_of(&item.name, item.game);
                 coloured(ui.painter(), top, 14.0, colour);
-                badge(ui.painter(), top.min + vec2(35.0, 33.0), icon, colour, 36.0);
+                sign(ui.painter(), top.min + vec2(35.0, 33.0), icon, 26.0, ICON);
             }
         }
         let foot = top.left_bottom() + vec2(17.0, 0.0);
@@ -697,7 +697,7 @@ impl App {
         if all.is_empty() {
             card(ui.painter(), place);
             let (icon, words) = if item.trouble == Some(Trouble::Away) { (Icon::Drive, format!("The copies are {}", to.at())) } else { (Icon::Clock, "No copies yet".into()) };
-            badge(ui.painter(), place.center() - vec2(0.0, 40.0), icon, GREY, 48.0);
+            sign(ui.painter(), place.center() - vec2(0.0, 40.0), icon, 26.0, ICON);
             write_mid(ui.painter(), place.center() + vec2(0.0, 6.0), &words, bold(15.0), 300.0, TEXT);
             let wide = button_width(ui, "Copy now", false);
             if button(ui, Rect::from_center_size(place.center() + vec2(0.0, 42.0), vec2(wide, 34.0)), Id::unique("copy one"), "Copy now", None, Kind::Main, self.keeping.copying.is_none()) {

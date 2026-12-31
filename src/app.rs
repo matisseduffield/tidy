@@ -30,6 +30,7 @@ mod clean_page;
 mod closer_page;
 mod find_page;
 mod map_art;
+mod panes;
 #[cfg(test)]
 mod monkey_tests;
 mod parts;
@@ -79,6 +80,7 @@ enum News {
     Files(Arc<std::sync::atomic::AtomicBool>, Box<tidy::find::Files>),
     /// The same names, for while nobody looks for any.
     Packed(Arc<tidy::find::Files>, tidy::find::Packed),
+    PackedHeaps(Arc<Vec<Heap>>, Option<tidy::clean::Packed>),
     Face(String, Option<u32>, Option<image::RgbaImage>),
     Opened(String, Result<(), String>),
     Offers(Vec<tidy::backup::Offer>),
@@ -159,7 +161,7 @@ pub struct App {
     prefs: Prefs,
 
     spaces: Vec<Space>,
-    heaps: Vec<Heap>,
+    heaps: Arc<Vec<Heap>>,
     starts: Vec<Start>,
     /// Whether these have been found out at least once.
     known: (bool, bool),
@@ -299,7 +301,7 @@ impl App {
             tell,
             news,
             spaces: Vec::new(),
-            heaps: Vec::new(),
+            heaps: Default::default(),
             starts: Vec::new(),
             known: (false, false),
             asked: 0,
@@ -634,6 +636,7 @@ impl App {
                 News::Things(stop, found) => self.found_things(&stop, found),
                 News::Files(stop, files) => self.found_files(&stop, *files),
                 News::Packed(files, packed) => self.packed_files(files, packed),
+                News::PackedHeaps(heaps, packed) => self.packed_heaps(heaps, packed),
                 News::Face(id, app, face) => {
                     let texture = face.map(|face| Face::new(&self.ctx, &face, app));
                     self.logos.insert(id, texture);
@@ -1021,6 +1024,7 @@ impl App {
             self.closer.twins.clear();
         }
         self.pack_files();
+        self.pack_heaps();
         self.machine.rest();
     }
 

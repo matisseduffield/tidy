@@ -22,15 +22,15 @@ impl View {
 
     pub fn is_whole(self) -> bool { Self::WHOLE.contains(&self) }
 
-    fn look(self) -> (Icon, Color32, &'static str) {
+    fn look(self) -> (Icon, &'static str) {
         match self {
-            Self::Map => (Icon::Apps, VIOLET, "Map"),
-            Self::Folders => (Icon::Tree, ORANGE, "Every folder"),
-            Self::Kinds => (Icon::Pie, TEAL, "Kinds of files"),
-            Self::Biggest => (Icon::Files, BLUE, "Biggest files"),
-            Self::Twins => (Icon::Twins, PINK, "Saved twice"),
-            Self::Untouched => (Icon::Hourglass, ORANGE, "Untouched"),
-            Self::Grew => (Icon::Grew, CORAL, "What grew"),
+            Self::Map => (Icon::Apps, "Map"),
+            Self::Folders => (Icon::Tree, "Every folder"),
+            Self::Kinds => (Icon::Pie, "Kinds of files"),
+            Self::Biggest => (Icon::Files, "Biggest files"),
+            Self::Twins => (Icon::Twins, "Saved twice"),
+            Self::Untouched => (Icon::Hourglass, "Untouched"),
+            Self::Grew => (Icon::Grew, "What grew"),
         }
     }
 }
@@ -170,14 +170,14 @@ fn parts_of(path: &Path, root: &Path) -> Vec<String> {
     path.strip_prefix(root).map(|rest| rest.components().map(|part| part.as_os_str().to_string_lossy().into_owned()).collect()).unwrap_or_default()
 }
 
-pub(super) fn file_look(name: &str, kind: Sort) -> (Icon, Color32) {
+pub(super) fn file_look(name: &str, kind: Sort) -> Icon {
     let ending = kinds::ending(name);
     match kind {
-        Sort::Other if ZIPS.contains(&ending.as_str()) => (Icon::Zip, ORANGE),
-        Sort::Other if matches!(ending.as_str(), "mp3" | "wav" | "flac" | "m4a" | "ogg") => (Icon::Music, PINK),
-        Sort::Other if matches!(ending.as_str(), "pdf" | "txt" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx") => (Icon::Text, BLUE),
-        Sort::Other => (Icon::File, GREY),
-        _ => sort_look(kind),
+        Sort::Other if ZIPS.contains(&ending.as_str()) => Icon::Zip,
+        Sort::Other if matches!(ending.as_str(), "mp3" | "wav" | "flac" | "m4a" | "ogg") => Icon::Music,
+        Sort::Other if matches!(ending.as_str(), "pdf" | "txt" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx") => Icon::Text,
+        Sort::Other => Icon::File,
+        _ => sort_look(kind).0,
     }
 }
 
@@ -221,7 +221,7 @@ fn ways(ui: &egui::Ui, end: Pos2, now: View) -> Option<View> {
     ui.painter().rect_filled(all, round(9.0), Color32::from_black_alpha(90));
     let mut pressed = None;
     for (at, view) in View::WHOLE.into_iter().enumerate() {
-        let (icon, _, says) = view.look();
+        let (icon, says) = view.look();
         let rect = Rect::from_min_size(all.min + vec2(3.0 + at as f32 * WIDE, 3.0), vec2(WIDE, 24.0));
         let answer = press(ui, rect, Id::unique(("way", at)), says);
         let there = motion::turn(ui.ctx(), answer.id.with("on"), view == now, motion::QUICK);
@@ -264,7 +264,7 @@ impl App {
         }
         if !view.is_whole() || deeper.is_some() {
             if icon_button(ui, pos2(room.left() + 10.0, 33.0), 30.0, Icon::Left, "Back").clicked() { top = Some(Top::Back) }
-            write(ui.painter(), pos2(room.left() + 34.0, 33.0), deeper.unwrap_or(view.look().2), bold(20.0), 230.0, TEXT);
+            write(ui.painter(), pos2(room.left() + 34.0, 33.0), deeper.unwrap_or(view.look().1), bold(20.0), 230.0, TEXT);
             return top;
         }
         if known && let Some(view) = ways(ui, end, view) { top = Some(Top::View(view)) }
@@ -283,7 +283,7 @@ impl App {
         let mut pressed = None;
         for (at, view) in View::FINDS.into_iter().enumerate() {
             let rect = Rect::from_min_size(pos2(room.left() + at as f32 * (wide + GAP), WINDOW.y - window::EDGE - STRIP), vec2(wide, STRIP));
-            let (icon, colour, name) = view.look();
+            let (icon, name) = view.look();
             let below = match view {
                 View::Biggest => plural(sums.many, "file"),
                 View::Twins => match (&self.closer.hunting, self.closer.twins.get(&letter)) {
@@ -311,7 +311,7 @@ impl App {
             card(&painter, rect);
             glow(&painter, rect, 13.0, 14, lit);
             focused(&painter, rect, 13.0, &answer);
-            badge(&painter, rect.left_center() + vec2(28.0, 0.0), icon, colour, 32.0 + 1.5 * lit);
+            sign(&painter, rect.left_center() + vec2(28.0, 0.0), icon, 21.0, ICON);
             let left = rect.left_center() + vec2(52.0, 0.0);
             let short = match view { View::Biggest => "Biggest", View::Grew => "Grew", _ => name };
             write(&painter, left - vec2(0.0, 9.0), short, bold(13.5), wide - 58.0, TEXT);
@@ -573,8 +573,8 @@ impl App {
             painter.multiply_opacity(there);
             glow(&painter, rect.shrink2(vec2(0.0, 1.0)), 10.0, 14, lit);
             focused(&painter, rect.shrink2(vec2(0.0, 1.0)), 10.0, &answer);
-            let (icon, colour) = file_look(&file.name, sift::kind(&look.drive, (at, which)));
-            badge(&painter, rect.left_center() + vec2(27.0, 0.0), icon, colour, 32.0);
+            let icon = file_look(&file.name, sift::kind(&look.drive, (at, which)));
+            sign(&painter, rect.left_center() + vec2(27.0, 0.0), icon, 21.0, ICON);
             let left = rect.left_center() + vec2(54.0, 0.0);
             let wide = rect.width() - 212.0;
             write(&painter, left - vec2(0.0, 8.5), &file.name, bold(13.5), wide, TEXT);
@@ -642,7 +642,7 @@ impl App {
         let groups = self.closer.twins.remove(&letter).unwrap_or_default();
         if groups.is_empty() {
             let middle = pos2(room.center().x, 270.0);
-            badge(ui.painter(), middle, Icon::Twins, PINK, 64.0);
+            sign(ui.painter(), middle, Icon::Twins, 34.0, ICON);
             write_mid(ui.painter(), middle + vec2(0.0, 56.0), "Nothing’s saved twice", bold(17.0), 400.0, TEXT);
             write_mid(ui.painter(), middle + vec2(0.0, 80.0), &format!("Videos, photos, music, documents and zips over {} MB", self.prefs.twins_from), medium(13.0), 400.0, QUIET);
             self.closer.twins.insert(letter, groups);
@@ -673,8 +673,8 @@ impl App {
             card(&painter, rect);
             let name = |path: &Path| path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
             let first = name(&group.paths[twins::best(&group.paths)]);
-            let (icon, colour) = file_look(&first, kinds::of_file(&first));
-            badge(&painter, rect.min + vec2(32.0, 28.0), icon, colour, 32.0);
+            let icon = file_look(&first, kinds::of_file(&first));
+            sign(&painter, rect.min + vec2(32.0, 28.0), icon, 21.0, ICON);
             write(&painter, rect.min + vec2(60.0, 28.0), &first, bold(14.0), rect.width() - 220.0, TEXT);
             write_to(&painter, pos2(rect.right() - 16.0, rect.top() + 28.0), &format!("{} x {}", group.paths.len(), kinds::size(group.size)), medium(13.0), 130.0, QUIET);
             let left = group.paths.iter().filter(|path| !self.closer.picked.contains_key(*path)).count();
@@ -863,21 +863,21 @@ impl App {
                 What::Folder(_, Some(at), true) => self.looks.get(&letter).and_then(|look| look.games.iter().find(|game| game.at == *at)).and_then(|game| game.texture.as_ref()),
                 _ => None,
             };
-            let (icon, colour) = match line.what {
-                What::Drive => (Icon::Drive, VIOLET),
-                What::Kind(kind) => sort_look(kind),
-                What::Folder(_, _, true) => (Icon::Game, VIOLET),
-                What::Folder(..) => (Icon::Folder, ORANGE),
-                What::Rest => (Icon::Files, GREY),
+            let icon = match line.what {
+                What::Drive => Icon::Drive,
+                What::Kind(kind) => sort_look(kind).0,
+                What::Folder(_, _, true) => Icon::Game,
+                What::Folder(..) => Icon::Folder,
+                What::Rest => Icon::Files,
                 _ => file_look(&line.name, line.kind),
             };
-            match art { Some(art) => game_cover(&painter, picture, picture.size(), round(7.0), art, 1.0, 0.0), None => badge(&painter, picture.center(), icon, colour, 25.0) }
+            match art { Some(art) => game_cover(&painter, picture, picture.size(), round(7.0), art, 1.0, 0.0), None => sign(&painter, picture.center(), icon, 18.0, ICON) }
             const METER: f32 = 150.0;
             let end = rect.right() - 14.0;
             let from = picture.right() + 11.0;
             let words = write(&painter, pos2(from, rect.center().y), &line.name, if line.deep == 0 { bold(13.5) } else { medium(13.5) }, end - 82.0 - METER - from - 14.0, TEXT);
             if !line.beside.is_empty() { write(&painter, pos2(words.right() + 9.0, rect.center().y + 0.5), &line.beside, medium(12.0), (end - 82.0 - METER - words.right() - 24.0).max(1.0), QUIET) ; }
-            let (_, ink) = if line.what == What::Drive { (Icon::Drive, VIOLET) } else { sort_look(line.kind) };
+            let ink = if line.what == What::Drive { VIOLET } else { sort_look(line.kind).1 };
             meter(&painter, pos2(end - 78.0 - METER, rect.center().y), METER, line.size as f32 / most as f32 * there, ink);
             write_to(&painter, pos2(end, rect.center().y), &kinds::size(line.size), medium(13.0), 74.0, QUIET.lerp_to_gamma(TEXT, 0.35));
             if answer.clicked() { pressed = Some((line.key.clone(), opens, rect.bottom() > list.bottom() - 2.0 * ROW)) }
@@ -1038,7 +1038,7 @@ impl App {
         let Some(look) = self.looks.get(&letter) else { return };
         let Some(then) = grew::since(&look.days, if self.closer.month { 30 } else { 7 }, now).cloned() else {
             let middle = pos2(room.center().x, 260.0);
-            badge(ui.painter(), middle, Icon::Grew, CORAL, 64.0);
+            sign(ui.painter(), middle, Icon::Grew, 34.0, ICON);
             write_mid(ui.painter(), middle + vec2(0.0, 56.0), if loose { "Not for USB drives" } else { "Tidy remembers from today on" }, bold(17.0), 400.0, TEXT);
             write_mid(ui.painter(), middle + vec2(0.0, 80.0), if loose { "They come and go" } else { "Look again tomorrow to see what’s new" }, medium(13.0), 400.0, QUIET);
             return;
@@ -1100,7 +1100,7 @@ impl App {
             let kind = kinds::of_folder(&one.parts).or_else(|| one.at.and_then(|at| kinds::ALL.into_iter().max_by_key(|kind| look.drive.folders[at].sizes[*kind as usize]))).unwrap_or(Sort::Other);
             match game.and_then(|game| game.texture.as_ref()) {
                 Some(art) => game_cover(&painter, picture, picture.size(), round(9.0), art, 1.0, 0.0),
-                None => { let (icon, colour) = sort_look(kind); badge(&painter, picture.center(), icon, colour, 34.0) }
+                None => sign(&painter, picture.center(), sort_look(kind).0, 21.0, ICON),
             }
             let left = rect.left_center() + vec2(58.0, 0.0);
             let (last, above) = one.parts.split_last().expect("it has a name");
