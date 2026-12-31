@@ -12,7 +12,7 @@ fn main() {
         platform::quit_other();
         return;
     }
-    let quietly = std::env::args().any(|arg| arg == "--minimized");
+    let quietly = std::env::args().any(|arg| arg == "--minimized") || popup::store::came_along();
     if !platform::first_instance(quietly) {
         return;
     }

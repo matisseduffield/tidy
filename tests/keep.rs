@@ -215,6 +215,16 @@ fn index(files: Files) -> Index {
 }
 
 #[test]
+fn a_page_that_windows_10_doesnt_have_opens_one_that_it_has() {
+    let pages: Vec<_> = find::settings().into_iter().filter_map(|thing| match thing.target { Target::Page(page) => Some(page.to_string()), _ => None }).collect();
+    let other: Vec<_> = pages.iter().filter(|page| find::before_windows_11(page) != page.as_str()).collect();
+    assert_eq!(other.len(), 3);
+    for page in other {
+        assert!(pages.iter().any(|there| there == find::before_windows_11(page)), "{page}");
+    }
+}
+
+#[test]
 fn finds_by_any_part_of_a_name() {
     let made = home();
     let index = index(find::files(&[made.0.clone()], 1000, &AtomicBool::new(false)));

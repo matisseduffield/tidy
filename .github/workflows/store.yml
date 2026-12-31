@@ -1,0 +1,72 @@
+name: Microsoft Store
+
+# Makes the package for the Store and tries it. Sending it in is done by hand.
+on:
+  workflow_dispatch:
+  push:
+    branches: [store]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal; rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - run: cargo build --release --locked -p popup --example store
+      - run: store\pack.ps1 -Exe target\release\tidy.exe -Out out | Select-String -NotMatch Processing, '^$'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Store package
+          path: out/*.msix
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tester
+          path: target/release/examples/store.exe
+
+  try:
+    needs: package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: made
+      # Windows' own PowerShell: the newer one can't load the part for packages.
+      - shell: powershell
+        run: store\try.ps1 -Out 'made\Store package' -Tester made\Tester\store.exe
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: What was seen
+          path: made/Store package/seen
+
+  check:
+    name: Microsoft's own check
+    needs: package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: made
+      - shell: powershell
+        run: |
+          $kit = "${env:ProgramFiles(x86)}\Windows Kits\10\App Certification Kit\appcert.exe"
+          $signed = store\sign.ps1 -Out 'made\Store package'
+          & $kit reset
+          & $kit test -appxpackagepath $signed -reportoutputpath "$PWD\kit.xml"
+          [xml]$report = Get-Content kit.xml
+          "Overall: $($report.REPORT.OVERALL_RESULT)"
+          $report.SelectNodes('//TEST') | ForEach-Object { "$($_.RESULT.InnerText)  $($_.NAME)  $(($_.MESSAGES.MESSAGE | ForEach-Object { $_.TEXT }) -join ' | ')" }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Microsoft's report
+          path: kit.xml

@@ -14,6 +14,7 @@ use crate::{
     steam::{self, Game},
     thrown,
 };
+use popup::store::Value;
 use std::{
     collections::HashMap,
     os::windows::ffi::OsStrExt,
@@ -81,6 +82,14 @@ fn steam_folder() -> Option<PathBuf> {
     let (mut room, mut size) = ([0u16; 1024], 2048);
     let result = unsafe { RegGetValueW(HKEY_CURRENT_USER, wide("Software\\Valve\\Steam").as_ptr(), wide("SteamPath").as_ptr(), RRF_RT_REG_SZ, null_mut(), room.as_mut_ptr().cast(), &mut size) };
     (result == 0).then(|| PathBuf::from(text(&room).replace('/', "\\"))).filter(|path| path.is_dir())
+}
+
+/// Which build of Windows this is. Windows 11 began with 22000.
+fn build() -> u32 {
+    let (mut room, mut size) = ([0u16; 32], 64);
+    let key = wide("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+    let result = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), wide("CurrentBuildNumber").as_ptr(), RRF_RT_REG_SZ, null_mut(), room.as_mut_ptr().cast(), &mut size) };
+    if result == 0 { text(&room).trim().parse().unwrap_or(u32::MAX) } else { u32::MAX }
 }
 
 /// Where one of someone's own folders is, also when it was moved, for instance into OneDrive.
@@ -532,12 +541,29 @@ fn letter_of(path: &Path) -> Option<char> {
     (letters.next() == Some(':')).then(|| letter.to_ascii_uppercase())
 }
 
+/// Writes something down for this person only. The copy from the Store can't do it itself. 0 is done, as with Windows' functions.
+fn write_mine(key: &str, name: &str, kind: u32, value: &[u8]) -> u32 {
+    if !popup::store::from_store() {
+        return unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, wide(key).as_ptr(), wide(name).as_ptr(), kind, value.as_ptr().cast(), value.len() as u32) };
+    }
+    let number = |bytes: &[u8]| bytes.iter().rev().fold(0u32, |all, byte| all << 8 | u32::from(*byte));
+    u32::from(!popup::store::write_outside(key, name, &if kind == REG_DWORD { Value::Number(number(value)) } else { Value::Bytes(value) }))
+}
+
+/// Takes it out again. 2 if it wasn't there.
+fn forget_mine(key: &str, name: &str) -> u32 {
+    if !popup::store::from_store() {
+        return unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(key).as_ptr(), wide(name).as_ptr()) };
+    }
+    popup::store::forget_outside(key, name).map_or(2, |done| u32::from(!done))
+}
+
 /// The same as Task Manager writes.
 fn set_task(key: &str, on: bool) -> u32 {
     // Set by whoever looks after the PC.
     if matches!(state(key), Some(3 | 4)) { return 5 }
-    let at = wide(&format!("{TASKS}\\{key}"));
-    let write = |name: &str, number: u64, kind: u32, size: u32| unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, at.as_ptr(), wide(name).as_ptr(), kind, (&raw const number).cast(), size) };
+    let at = format!("{TASKS}\\{key}");
+    let write = |name: &str, number: u64, kind: u32, size: usize| write_mine(&at, name, kind, &number.to_le_bytes()[..size]);
     let result = write("State", if on { 2 } else { 1 }, REG_DWORD, 4);
     if result == 0 && !on { write("LastDisabledTime", (now() / 10_000_000).saturating_sub(EPOCH), REG_DWORD, 4); }
     if result == 0 && on { write("UserEnabledStartupOnce", 1, REG_DWORD, 4); }
@@ -737,10 +763,10 @@ fn all_left(trace: &Trace, places: &apps::Places) -> Vec<Left> {
 
 /// Takes a line out of this person's own startup list, and whether it was switched on.
 fn forget_start(key: &str) -> Result<(), String> {
-    let end = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(RUN).as_ptr(), wide(key).as_ptr()) };
+    let end = forget_mine(RUN, key);
     // 2: it was gone already.
     if end != 0 && end != 2 { return Err("Windows kept its startup entry".into()) }
-    unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(&format!("{APPROVED}\\Run")).as_ptr(), wide(key).as_ptr()) };
+    forget_mine(&format!("{APPROVED}\\Run"), key);
     Ok(())
 }
 
@@ -1056,7 +1082,7 @@ impl Machine for Real {
             Target::Shortcut(path) | Target::Folder(path) => open(&path.to_string_lossy(), None),
             Target::Store(app) => open(app, None),
             Target::Game(app) => open(&format!("steam://rungameid/{app}"), None),
-            Target::Page(page) => open(page, None),
+            Target::Page(page) => open(if build() < 22000 { find::before_windows_11(page) } else { page }, None),
         };
         done.then_some(()).ok_or_else(|| "Windows couldn’t open that".into())
     }
@@ -1182,7 +1208,7 @@ impl Machine for Real {
         } else {
             let (hive, key) = approved(start.place);
             let state = startup::remember(on, now());
-            unsafe { RegSetKeyValueW(hive, wide(&key).as_ptr(), wide(&start.key).as_ptr(), REG_BINARY, state.as_ptr().cast(), 12) }
+            if hive == HKEY_CURRENT_USER { write_mine(&key, &start.key, REG_BINARY, &state[..12]) } else { unsafe { RegSetKeyValueW(hive, wide(&key).as_ptr(), wide(&start.key).as_ptr(), REG_BINARY, state.as_ptr().cast(), 12) } }
         };
         match result {
             0 => Ok(()),

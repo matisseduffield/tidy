@@ -177,7 +177,7 @@ pub(crate) fn wiped() -> bool {
 
 /// Opens a folder in File Explorer.
 pub fn show_folder(folder: &Path) {
-    let folder = wide(&folder.to_string_lossy());
+    let folder = wide(&crate::store::really(folder).to_string_lossy());
     unsafe { ShellExecuteW(ptr::null_mut(), wide("explore").as_ptr(), folder.as_ptr(), ptr::null(), ptr::null(), SW_SHOWNORMAL) };
 }
 

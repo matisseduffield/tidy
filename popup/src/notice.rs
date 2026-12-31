@@ -1,5 +1,5 @@
-//! That there's a new version: the badge on the popup's corner, the page it opens, the card and the switch in the settings, and the dot
-//! on the icon.
+//! That there's a new version: the badge on the popup's corner, the page it opens, the card and the switches in the settings, and the dot
+//! on the icon. Also the card that asks once how someone wants to have them.
 //! The same file in every app. What it shows, and what a press does, is `renew`'s.
 
 use crate::{
@@ -8,7 +8,7 @@ use crate::{
     platform::{self, Picture},
 };
 use eframe::egui::{self, Color32, CornerRadius, Id, Painter, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Vec2, epaint::RectShape, pos2, vec2};
-use renew::{Stage, Start, Updates};
+use renew::{Answer, Stage, Start, Updates};
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 const CARD: Color32 = Color32::from_rgb(0x20, 0x23, 0x25);
@@ -20,6 +20,11 @@ pub const PAGE: f32 = 236.0;
 
 /// What this app, which is running, knows about new versions of itself. `files` are those of its own that a new version may change.
 pub fn begin(ctx: &egui::Context, name: &str, version: &str, files: &[&str]) -> Updates {
+    // The Store sees to that, and nobody could put a file in place there. In the other copy's folder it may say that it's on, so the
+    // folder is one that can't be: nothing is read there, and nothing written.
+    if from_store() {
+        return asleep(name, version, std::path::Path::new("NUL\\nowhere"));
+    }
     let waker = ctx.clone();
     Updates::new(about(name, platform::data_folder(), files), version, std::env::args().any(|arg| arg == "--renewed"), move || waker.request_repaint())
 }
@@ -27,6 +32,14 @@ pub fn begin(ctx: &egui::Context, name: &str, version: &str, files: &[&str]) -> 
 /// The same without looking for any, until `begin` takes its place, and for tests.
 pub fn asleep(name: &str, version: &str, folder: &std::path::Path) -> Updates {
     Updates::asleep(about(name, folder.into(), &[]), version)
+}
+
+/// Then there's no switch for new versions either.
+pub fn from_store() -> bool {
+    #[cfg(windows)]
+    return crate::store::from_store();
+    #[cfg(not(windows))]
+    false
 }
 
 fn about(name: &str, data: std::path::PathBuf, files: &[&str]) -> renew::App {
@@ -45,12 +58,18 @@ pub fn drawn(ctx: &egui::Context) {
 }
 
 /// Between frames, also while nothing can be seen. Whoever put this version here hears that it works, the icon gets its dot, and a new
-/// version that's ready is put in place as soon as the app isn't in the middle of something.
-pub fn tend(updates: &Updates, name: &str, free: bool) {
+/// version that's ready is put in place as soon as the app isn't in the middle of something. `quiet` is whether that may also happen
+/// without anyone having pressed anything: never while something of the app can be seen, nor over a game or a film.
+pub fn tend(updates: &Updates, name: &str, free: bool, quiet: bool) {
     if DRAWN.compare_exchange(1, 2, Relaxed, Relaxed).is_ok() {
         renew::started(name);
     }
     platform::set_dot(updates.dot());
+    let unnoticed = || free && quiet && !platform::is_open() && !renew::is_busy();
+    updates.renew(unnoticed);
+    if updates.is_unasked() && updates.stage() == Stage::Ready && !unnoticed() {
+        updates.hold();
+    }
     if free && updates.stage() == Stage::Ready {
         let open = platform::is_open();
         let aside = || {
@@ -80,6 +99,7 @@ enum Mark {
     Down,
     Tick,
     Again,
+    Bell,
 }
 
 fn mark(painter: &Painter, at: Pos2, what: Mark, size: f32, ink: Color32) {
@@ -88,6 +108,12 @@ fn mark(painter: &Painter, at: Pos2, what: Mark, size: f32, ink: Color32) {
     match what {
         Mark::Down => [&[(8.0, 2.6), (8.0, 9.6)][..], &[(4.9, 6.9), (8.0, 10.0)], &[(8.0, 10.0), (11.1, 6.9)], &[(3.2, 13.2), (12.8, 13.2)]].into_iter().for_each(line),
         Mark::Tick => [&[(3.6, 8.4), (6.8, 11.5)][..], &[(6.8, 11.5), (12.6, 5.0)]].into_iter().for_each(line),
+        Mark::Bell => {
+            let mut bell = paint::arc(at + unit * vec2(0.0, -1.0), 3.8 * unit, -0.25, 0.25);
+            bell.extend([(11.8, 10.9), (12.9, 12.1), (3.1, 12.1), (4.2, 10.9)].map(|(x, y)| at + unit * vec2(x - 8.0, y - 8.0)));
+            paint::line(painter, &bell, true, width, ink);
+            line(&[(6.9, 14.3), (9.1, 14.3)]);
+        }
         Mark::Again => {
             paint::line(painter, &paint::arc(at, 5.0 * unit, 0.3, 1.155), false, width, ink);
             [&[(12.5, 2.7), (12.5, 5.5)][..], &[(12.5, 5.5), (9.7, 5.5)]].into_iter().for_each(line);
@@ -322,14 +348,62 @@ pub fn has_card(updates: &Updates) -> bool {
     updates.release().is_some()
 }
 
-/// The switch. True if it was pressed; it has been turned by then.
+/// How it stands with looking for new versions.
+fn standing(updates: &Updates) -> String {
+    match updates.looked() {
+        None if updates.failed() => "Couldn’t reach GitHub. Tries again every hour".into(),
+        None => "Looking".into(),
+        Some(_) if updates.release().is_some() => "There’s a new one".into(),
+        Some(ago) if ago < 3600 => "You have the newest. Checked just now".into(),
+        Some(ago) if ago < 48 * 3600 => format!("You have the newest. Checked {} h ago", ago / 3600),
+        Some(_) => "Couldn’t reach GitHub for days".into(),
+    }
+}
+
+/// The switch on its own, for an app where the other one is somewhere else. True if it was pressed; it has been turned by then.
 pub fn switch(ui: &egui::Ui, rect: Rect, updates: &Updates) -> bool {
+    ui.painter().rect_filled(rect, CornerRadius::same(13), CARD);
+    tell(ui, rect, updates)
+}
+
+/// Both of them on one card: being told about new versions, and having them put in place. `when` says when that happens. True if one was
+/// pressed; it has been turned by then.
+pub fn switches(ui: &egui::Ui, rect: Rect, updates: &Updates, when: &str) -> bool {
+    ui.painter().rect_filled(rect, CornerRadius::same(13), CARD);
+    let (above, below) = rect.split_top_bottom_at_y(rect.center().y);
+    let told = tell(ui, above.with_min_y(rect.top()), updates);
+    let auto = updates.auto();
+    let under = match auto {
+        true if updates.on() => when.to_owned(),
+        true => standing(updates),
+        false => "Puts new versions in place for you".into(),
+    };
+    let pressed = flip(ui, below, "auto", Mark::Again, "Update automatically", &under, auto);
+    if pressed {
+        updates.turn_auto(!auto);
+    }
+    told || pressed
+}
+
+fn tell(ui: &egui::Ui, rect: Rect, updates: &Updates) -> bool {
     let on = updates.on();
-    const SAYS: &str = "Tell me about new versions";
-    let answer = ui.interact(rect, Id::unique(("notice", "switch")), Sense::click());
-    answer.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, SAYS));
+    let under = match on {
+        true => standing(updates),
+        false if updates.auto() => "Shows a badge when there’s one".into(),
+        false => "Asks GitHub once a day when it’s on".into(),
+    };
+    let pressed = flip(ui, rect, "switch", Mark::Bell, "Tell me about new versions", &under, on);
+    if pressed {
+        updates.turn(!on);
+    }
+    pressed
+}
+
+/// A row with a switch.
+fn flip(ui: &egui::Ui, rect: Rect, id: &'static str, what: Mark, says: &str, under: &str, on: bool) -> bool {
+    let answer = ui.interact(rect, Id::unique(("notice", id)), Sense::click());
+    answer.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, says));
     let (ctx, painter) = (ui.ctx(), ui.painter());
-    painter.rect_filled(rect, CornerRadius::same(13), CARD);
     let (lit, inner) = (near(ui, &answer), rect.shrink(4.0));
     if lit > 0.0 {
         painter.rect_filled(Rect::from_center_size(inner.center(), inner.size() * vec2(0.94 + 0.06 * lit, 0.84 + 0.16 * lit)), CornerRadius::same(9), white(12).gamma_multiply(lit));
@@ -338,31 +412,118 @@ pub fn switch(ui: &egui::Ui, rect: Rect, updates: &Updates) -> bool {
         painter.rect_stroke(inner, CornerRadius::same(9), Stroke::new(1.5, BLUE), StrokeKind::Inside);
     }
     // Where it is on every other row, and in the same colour.
-    mark(painter, rect.left_center() + vec2(23.0, 0.0), Mark::Down, 16.0, QUIET);
+    mark(painter, rect.left_center() + vec2(23.0, 0.0), what, 16.0, QUIET);
     let left = rect.left_center() + vec2(41.0, 0.0);
-    write(painter, left - vec2(0.0, 9.5), SAYS, medium(14.0), rect.width() - 100.0, TEXT);
-    let under = match updates.looked() {
-        _ if !on => "Asks GitHub once a day when it’s on".to_owned(),
-        None if updates.failed() => "Couldn’t reach GitHub. Tries again every hour".into(),
-        None => "Looking".into(),
-        Some(_) if updates.release().is_some() => "There’s a new one".into(),
-        Some(ago) if ago < 3600 => "You have the newest. Checked just now".into(),
-        Some(ago) if ago < 48 * 3600 => format!("You have the newest. Checked {} h ago", ago / 3600),
-        Some(_) => "Couldn’t reach GitHub for days".into(),
-    };
-    write(painter, left + vec2(0.0, 9.5), &under, medium(12.0), rect.width() - 100.0, QUIET);
+    write(painter, left - vec2(0.0, 9.5), says, medium(14.0), rect.width() - 100.0, TEXT);
+    write(painter, left + vec2(0.0, 9.5), under, medium(12.0), rect.width() - 100.0, QUIET);
     let at = motion::turn(ctx, answer.id.with("on"), on, motion::QUICK);
     let track = Rect::from_center_size(rect.right_center() - vec2(30.0, 0.0), vec2(34.0, 20.0));
     painter.rect_filled(track, CornerRadius::same(10), white(38).lerp_to_gamma(BLUE, at));
     painter.circle_filled(pos2(egui::lerp(track.min.x + 10.0..=track.max.x - 10.0, at), track.center().y), 8.0, Color32::WHITE);
-    if answer.clicked() {
-        updates.turn(!on);
-    }
     answer.clicked()
 }
 
-/// How high the switch's card is.
+/// How high the switch's card is, and the one with both.
 pub const SWITCH: f32 = 58.0;
+pub const SWITCHES: f32 = 104.0;
+
+/// The card that asks how someone wants new versions: how high it is, and how far from the popup.
+const ASK: f32 = 106.0;
+const APART: f32 = 8.0;
+
+/// Whether it still has no answer, how high the popup can be, in the screen's own dots, and whether it hangs from a bar along the top.
+#[derive(Clone, Copy)]
+struct Asking {
+    on: bool,
+    free: i32,
+    hangs: bool,
+}
+
+fn asked() -> Id {
+    Id::unique(("notice", "asks"))
+}
+
+/// It has its answer, and goes.
+fn going() -> Id {
+    Id::unique(("notice", "going"))
+}
+
+/// Whenever the popup opens. The card is there until someone has said how they want it, and doesn't come or go in between. `room` is
+/// `platform::room`, or nothing where there's no screen.
+pub fn opened(ctx: &egui::Context, updates: &Updates, room: Option<(i32, bool)>) {
+    let (free, hangs) = room.unwrap_or((i32::MAX, false));
+    let there = updates.asks().then_some(Asking { on: true, free, hangs });
+    ctx.data_mut(|data| data.insert_temp(asked(), there));
+}
+
+/// Its room stays after the answer, until the popup opens again: the window is see-through there, and the popup would jump along with it.
+fn now(ctx: &egui::Context) -> Option<Asking> {
+    ctx.data(|data| data.get_temp::<Option<Asking>>(asked())).flatten()
+}
+
+/// How much higher the window is for it. On a low screen it lies over the end of a high popup, as all of both wouldn't fit.
+pub fn extra(ctx: &egui::Context, sheet: f32) -> f32 {
+    let Some(there) = now(ctx) else { return 0.0 };
+    motion::near(ctx, (there.free as f32 / ctx.pixels_per_point() - sheet).clamp(0.0, ASK + APART))
+}
+
+/// Where the popup is in a window that's that much higher. The card is above it, or below one that hangs down: the popup is
+/// where it always is.
+pub fn beside(ctx: &egui::Context, all: Rect, extra: f32) -> Rect {
+    if now(ctx).is_some_and(|there| there.hangs) { all.with_max_y(all.bottom() - extra) } else { all.with_min_y(all.top() + extra) }
+}
+
+fn place_of(all: Rect, there: Asking) -> Rect {
+    if there.hangs { all.with_min_y(all.bottom() - ASK) } else { all.with_max_y(all.top() + ASK) }
+}
+
+/// Where the card is, if it's there. A press beside the popup otherwise closes it.
+pub fn card_at(ctx: &egui::Context, all: Rect) -> Option<Rect> {
+    now(ctx).filter(|there| there.on).map(|there| place_of(all, there))
+}
+
+/// Draws it, after everything else, and says what was pressed. `what` is to be kept up to date, `logo` draws the app's own.
+pub fn ask(ui: &mut egui::Ui, all: Rect, what: &str, logo: impl FnOnce(&Painter, Pos2, f32)) -> Option<Answer> {
+    let ctx = &ui.ctx().clone();
+    let there = now(ctx)?;
+    let rect = place_of(all, there);
+    let left = match motion::run(ctx, going(), motion::QUICK) {
+        _ if there.on => 1.0,
+        gone => 1.0 - motion::ease(gone? / motion::QUICK),
+    };
+    let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    inside.multiply_opacity(left);
+    // Where it lies over the popup, nothing under it can be pressed.
+    inside.interact(rect, Id::unique(("notice", "card")), Sense::click());
+    look::sheet(inside.painter(), rect);
+    let said = asking(&inside, rect, what, logo).filter(|_| there.on);
+    if said.is_some() {
+        ctx.data_mut(|data| data.insert_temp(asked(), Some(Asking { on: false, ..there })));
+        motion::begin(ctx, going());
+    }
+    said
+}
+
+/// Draws the card in here, and says what was pressed.
+fn asking(ui: &egui::Ui, rect: Rect, what: &str, logo: impl FnOnce(&Painter, Pos2, f32)) -> Option<Answer> {
+    let painter = ui.painter();
+    let place = Rect::from_min_size(rect.min + vec2(14.0, 14.0), Vec2::splat(36.0));
+    logo(painter, place.center(), place.width());
+    painter.rect_stroke(place, CornerRadius::same(9), Stroke::new(1.0, white(24)), StrokeKind::Inside);
+    let (left, wide) = (place.right() + 12.0, rect.right() - place.right() - 24.0);
+    write(painter, pos2(left, place.center().y - 9.0), &format!("Keep {what} up to date?"), bold(14.0), wide, TEXT);
+    write(painter, pos2(left, place.center().y + 10.0), "Asks GitHub once a day", medium(12.0), wide, QUIET);
+    let row = Rect::from_min_max(rect.left_bottom() + vec2(11.0, -43.0), rect.right_bottom() - vec2(11.0, 11.0));
+    let (mut from, mut said) = (row.left(), None);
+    for (share, says, answer) in [(0.43, "Automatically", Answer::Itself), (0.375, "Just tell me", Answer::Tell), (0.195, "No", Answer::No)] {
+        let to = from + (row.width() - 14.0) * share;
+        if pill(ui, Rect::from_x_y_ranges(from..=to, row.y_range()), says, answer == Answer::Itself) {
+            said = Some(answer);
+        }
+        from = to + 7.0;
+    }
+    said
+}
 
 /// A small blue one, for the end of a row in the sidebar.
 pub fn spot(painter: &Painter, at: Pos2, there: f32) {
@@ -389,10 +550,27 @@ pub(crate) fn dot(picture: &mut Picture) {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// All of both, where there's room for them. Otherwise the card lies over the end of the popup, and nothing leaves the screen.
+    #[test]
+    fn the_card_never_makes_it_higher_than_the_screen() {
+        for (free, more) in [(900, ASK + APART), (448, 48.0), (400, 0.0), (300, 0.0)] {
+            for hangs in [false, true] {
+                let ctx = egui::Context::default();
+                assert_eq!((extra(&ctx, 400.0), card_at(&ctx, Rect::EVERYTHING)), (0.0, None));
+                ctx.data_mut(|data| data.insert_temp(asked(), Some(Asking { on: true, free, hangs })));
+                assert_eq!(extra(&ctx, 400.0), more);
+                let all = Rect::from_min_size(Pos2::ZERO, vec2(304.0, 400.0 + more));
+                let (sheet, card) = (beside(&ctx, all, more), card_at(&ctx, all).unwrap());
+                assert!(sheet.height() == 400.0 && all.contains_rect(card) && all.contains_rect(sheet));
+                // The popup keeps to the bar, and the card to the far end.
+                assert!(if hangs { sheet.top() == 0.0 && card.bottom() == all.bottom() } else { sheet.bottom() == all.bottom() && card.top() == 0.0 });
+            }
+        }
+    }
 
     #[test]
     fn the_dot_is_in_its_corner_with_nothing_right_beside_it() {

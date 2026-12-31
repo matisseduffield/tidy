@@ -240,14 +240,16 @@ pub fn ink(dots: &mut [u8]) {
 
 // ------------------------------------------------------------ the tip
 
-/// Windows puts every new icon under its ^ arrow, and only the person can take it out. Says whether that's where this one is.
-fn tucked_away(program: &Path) -> bool {
+/// Windows puts every new icon under its ^ arrow, and only the person can take it out. Says whether that's where this one is. `window` is
+/// the one that `Shell_NotifyIconW` was given.
+fn tucked_away(program: &Path, window: HWND) -> bool {
     let program = program.to_string_lossy().to_lowercase();
     let (mut found, mut out) = (false, false);
     unsafe {
         let mut all = ptr::null_mut();
         if RegOpenKeyExW(HKEY_CURRENT_USER, wide("Control Panel\\NotifyIconSettings").as_ptr(), 0, KEY_READ, &mut all) != 0 {
-            return false;
+            // Windows 10 has no such list, but says where an icon is.
+            return under_the_arrow(window);
         }
         for at in 0.. {
             let (mut name, mut long) = ([0u16; 256], 256u32);
@@ -269,6 +271,18 @@ fn tucked_away(program: &Path) -> bool {
         RegCloseKey(all);
     }
     found && !out
+}
+
+/// Asked where an icon under the arrow is, Windows 10 says where the arrow is, and that this isn't quite the answer.
+fn under_the_arrow(window: HWND) -> bool {
+    unsafe {
+        let mut icon: NOTIFYICONIDENTIFIER = std::mem::zeroed();
+        icon.cbSize = size_of::<NOTIFYICONIDENTIFIER>() as u32;
+        icon.hWnd = window;
+        icon.uID = 1;
+        let mut rect: RECT = std::mem::zeroed();
+        Shell_NotifyIconGetRect(&icon, &mut rect) == 1 && rect.right > rect.left
+    }
 }
 
 /// Windows writes some folders, such as Program Files, as a name in braces.
@@ -312,9 +326,9 @@ fn counts(rect: &RECT) -> bool {
 
 /// Said once, and written down in the app's own folder: where the icon is, and how to get it out. Nothing on a bar that isn't
 /// Windows' own, and nothing while the popup is open, as Windows would show it right on top of that. Then the next check says it.
-pub fn tip(name: &str, folder: &Path) -> Option<(String, String)> {
+pub fn tip(name: &str, folder: &Path, window: HWND) -> Option<(String, String)> {
     let said = folder.join("tip-shown");
-    if said.exists() || !is_windows_own() || is_open() || !std::env::current_exe().is_ok_and(|program| tucked_away(&program)) {
+    if said.exists() || !is_windows_own() || is_open() || !std::env::current_exe().is_ok_and(|program| tucked_away(&program, window)) {
         return None;
     }
     // If it can't be written down it would come back every time, so then it's not said at all.
@@ -477,7 +491,7 @@ mod tests {
         assert!(same("C:\\Program Files\\Clips\\Clips.exe", program));
         assert!(same("{6D809377-6AF0-444B-8957-A3773F02200E}\\Clips\\Clips.exe", program));
         assert!(!same("C:\\Other\\Clips.exe", program) && !same("{6D809377}", program) && !same("", program));
-        assert!(!tucked_away(Path::new("C:\\nobody\\has\\this.exe")));
+        assert!(!tucked_away(Path::new("C:\\nobody\\has\\this.exe"), ptr::null_mut()));
     }
 
     #[test]
@@ -487,7 +501,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("tip test {}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("tip-shown"), "").unwrap();
-        assert_eq!(tip("Charge", &folder), None);
+        assert_eq!(tip("Charge", &folder, ptr::null_mut()), None);
         std::fs::remove_dir_all(folder).unwrap();
     }
 

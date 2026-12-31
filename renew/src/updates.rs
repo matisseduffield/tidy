@@ -1,10 +1,10 @@
-//! What an app knows about new versions of itself, and the one thread that looks. While it's switched off, that thread sleeps and
-//! nothing is ever asked.
+//! What an app knows about new versions of itself, and the one thread that looks. Until someone has said how they want it, and while
+//! both switches are off, that thread sleeps and nothing is ever asked.
 
 use crate::{App, Place, Release, STOPPED, Start, keys, newer, open, place};
 use serde::{Deserialize, Serialize};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -42,13 +42,47 @@ pub enum Stage {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Kept {
+    /// Whether someone hears about new versions.
     on: bool,
+    /// Whether they're put in place without anyone pressing anything. Either of the two makes it look.
+    auto: bool,
+    /// Whether someone has said how they want it. Until then the popup asks, and nothing else does.
+    asked: bool,
+    /// Only in Kit's own: its program, once someone has said there how they want it for all of the apps.
+    for_all: Option<PathBuf>,
     /// When it last looked, in seconds since 1970.
     looked: u64,
     /// The signed text of the newest version there is. It's checked again each time it's read.
     text: Option<String>,
     /// The version that someone doesn't want to hear about any more.
     not_now: Option<String>,
+    /// The version that didn't start when it was put in place unasked. It isn't tried again and again.
+    no_good: Option<String>,
+}
+
+impl Kept {
+    fn looks(&self) -> bool {
+        self.on || self.auto
+    }
+
+    fn read(data: &Path) -> Self {
+        place::patiently(|| std::fs::read(data.join("updates.json"))).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+    }
+}
+
+/// What someone says when the popup asks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Answer {
+    /// New versions come by themselves.
+    Itself,
+    /// Only the badge.
+    Tell,
+    No,
+}
+
+/// Whether an app that keeps its things in this folder puts new versions of itself in place.
+pub fn sees_to_itself(data: &Path) -> bool {
+    Kept::read(data).auto
 }
 
 enum Order {
@@ -65,6 +99,12 @@ struct Inner {
     file: Mutex<Option<(Release, PathBuf)>>,
     stop: AtomicBool,
     failed: AtomicBool,
+    /// Whether what's going on was asked for by nobody.
+    unasked: AtomicBool,
+    /// It's a good time to put a new version in place, if nobody's using the app right now.
+    nudged: AtomicBool,
+    /// Whether this one may ask how someone wants it. Not in tests, nor in a copy that somebody else keeps up to date.
+    may_ask: AtomicBool,
     #[cfg(feature = "pretend")]
     made_up: Mutex<Option<Release>>,
     changed: Box<dyn Fn() + Send + Sync>,
@@ -153,7 +193,7 @@ impl Inner {
         let another = {
             let mut kept = self.kept();
             // It may have been switched off while it looked.
-            if !kept.on {
+            if !kept.looks() {
                 return true;
             }
             let another = kept.text != text;
@@ -165,9 +205,31 @@ impl Inner {
             self.forget_trouble();
         }
         self.settle();
+        self.nudged.store(true, Relaxed);
         // The page may say when it last looked.
         (self.changed)();
         true
+    }
+
+    /// Whether there's a version that may be put in place without anyone pressing anything.
+    fn waits(&self) -> bool {
+        let kept = self.kept().clone();
+        // It isn't there, and what's kept is no such version: both are read again each time.
+        let Some(version) = self.release().filter(|_| kept.auto).map(|release| Some(release.version.to_string())) else { return false };
+        kept.not_now != version && kept.no_good != version && matches!(*self.stage.lock().unwrap(), Stage::Quiet | Stage::Found)
+    }
+
+    /// Unasked, nobody hears about what a later try may put right.
+    fn didnt(&self, why: String, for_good: bool) {
+        if self.unasked.swap(false, Relaxed) {
+            if !for_good {
+                return self.set(self.rest());
+            }
+            let version = self.release().map(|release| release.version.to_string());
+            self.kept().no_good = version;
+            self.save();
+        }
+        self.set(Stage::Trouble(why));
     }
 
     fn get(&self) {
@@ -186,7 +248,7 @@ impl Inner {
                 self.set(Stage::Ready);
             }
             Err(why) if why == STOPPED => self.set(self.rest()),
-            Err(why) => self.set(Stage::Trouble(why)),
+            Err(why) => self.didnt(why, false),
         }
     }
 
@@ -201,7 +263,7 @@ impl Inner {
         let (kept, now) = (self.kept(), now());
         // A time that's still to come is from a clock that was wrong.
         let looked = if kept.looked > now { 0 } else { kept.looked };
-        kept.on.then(|| Duration::from_secs(failed.unwrap_or(0).max((looked + DAY).saturating_sub(now))))
+        kept.looks().then(|| Duration::from_secs(failed.unwrap_or(0).max((looked + DAY).saturating_sub(now))))
     }
 }
 
@@ -214,9 +276,11 @@ impl Updates {
     }
 
     fn still(app: App, version: &str, renewed: bool, changed: impl Fn() + Send + Sync + 'static) -> (Self, mpsc::Receiver<Order>) {
-        let kept = place::patiently(|| std::fs::read(app.data.join("updates.json"))).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
-        let inner = Arc::new(Inner { app, version: version.into(), kept: Mutex::new(kept), stage: Mutex::new(Stage::Quiet), file: Mutex::default(), stop: AtomicBool::new(false), failed: AtomicBool::new(false), #[cfg(feature = "pretend")] made_up: Mutex::default(), changed: Box::new(changed) });
-        let first = if renewed { Stage::Done } else { inner.rest() };
+        let kept = Kept::read(&app.data);
+        // Whoever only wants it to go by itself doesn't have to hear that it did.
+        let tells = renewed && (kept.on || !kept.auto);
+        let inner = Arc::new(Inner { app, version: version.into(), kept: Mutex::new(kept), stage: Mutex::new(Stage::Quiet), file: Mutex::default(), stop: AtomicBool::new(false), failed: AtomicBool::new(false), unasked: AtomicBool::new(false), nudged: AtomicBool::new(false), may_ask: AtomicBool::new(true), #[cfg(feature = "pretend")] made_up: Mutex::default(), changed: Box::new(changed) });
+        let first = if tells { Stage::Done } else { inner.rest() };
         *inner.stage.lock().unwrap() = first;
         let (order, orders) = mpsc::channel();
         (Self { inner, order }, orders)
@@ -225,6 +289,7 @@ impl Updates {
     /// Without the thread, for drawing and for tests: nothing is looked for or got.
     pub fn asleep(app: App, version: &str) -> Self {
         let (mut updates, orders) = Self::still(app, version, false, || {});
+        updates.inner.may_ask.store(false, Relaxed);
         // Orders go nowhere, but giving one is no error.
         updates.order = mpsc::channel().0;
         drop(orders);
@@ -236,17 +301,26 @@ impl Updates {
         std::thread::spawn(move || {
             // A PC that's starting up has other things to do.
             let mut failed = Some(FIRST);
+            // What was found the last time may still wait. It isn't put off for another hour then.
+            let mut first = true;
             loop {
                 let (order, due) = match inner.nap(failed) {
+                    Some((wait, due)) if std::mem::take(&mut first) && inner.waits() => (orders.recv_timeout(wait.min(Duration::from_secs(FIRST))), due && wait.as_secs() <= FIRST),
                     Some((wait, due)) => (orders.recv_timeout(wait), due),
                     None => (orders.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected), false),
                 };
                 match order {
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
                     Ok(Order::Get) => inner.get(),
-                    Err(mpsc::RecvTimeoutError::Timeout) if !due => {}
+                    // Someone was using the app when it was found, or something filled the screen.
+                    Err(mpsc::RecvTimeoutError::Timeout) if !due => {
+                        if inner.waits() {
+                            inner.nudged.store(true, Relaxed);
+                            (inner.changed)();
+                        }
+                    }
                     // It may have been switched off again since.
-                    Ok(Order::Look) | Err(mpsc::RecvTimeoutError::Timeout) if inner.kept().on => failed = if inner.look() { None } else { Some(AGAIN) },
+                    Ok(Order::Look) | Err(mpsc::RecvTimeoutError::Timeout) if inner.kept().looks() => failed = if inner.look() { None } else { Some(AGAIN) },
                     _ => {}
                 }
             }
@@ -257,16 +331,100 @@ impl Updates {
         self.inner.kept().on
     }
 
-    /// Switched on it looks right away. Switched off it forgets what it found.
+    /// Whether new versions are put in place by themselves.
+    pub fn auto(&self) -> bool {
+        self.inner.kept().auto
+    }
+
+    /// Whether someone hears about new versions. The first of the two switches makes it look right away, and without either it forgets
+    /// what it found.
     pub fn turn(&self, on: bool) {
-        *self.inner.kept() = Kept { on, ..Default::default() };
-        self.inner.failed.store(false, Relaxed);
-        self.stop();
+        let auto = self.auto();
+        self.want(on, auto);
+    }
+
+    pub fn turn_auto(&self, auto: bool) {
+        let on = self.on();
+        self.want(on, auto);
+    }
+
+    pub fn answer(&self, answer: Answer) {
+        self.want(answer != Answer::No, answer == Answer::Itself);
+    }
+
+    fn want(&self, on: bool, auto: bool) {
+        let mut kept = self.inner.kept();
+        let looked = kept.looks();
+        let for_all = kept.for_all.take();
+        let before = if on || auto { std::mem::take(&mut *kept) } else { Kept::default() };
+        // Whoever switches one of them on wants to hear of what's there, also after Later.
+        *kept = Kept { on, auto, asked: true, for_all, not_now: None, no_good: None, ..before };
+        drop(kept);
+        if !(looked && (on || auto)) {
+            self.inner.failed.store(false, Relaxed);
+            self.stop();
+        }
         self.inner.save();
         self.inner.forget_trouble();
         self.inner.settle();
-        if on {
+        if !looked && (on || auto) {
             let _ = self.order.send(Order::Look);
+        }
+        (self.inner.changed)();
+    }
+
+    /// As if the app were new: both are off, and it asks once more.
+    pub fn reset(&self) {
+        self.want(false, false);
+        self.inner.kept().asked = false;
+        self.inner.save();
+    }
+
+    /// Whether the popup should ask how someone wants it. Not if they have said so, here or in Kit, which then sees to all of them.
+    pub fn asks(&self) -> bool {
+        let open = {
+            let kept = self.inner.kept();
+            !kept.asked && !kept.looks() && self.inner.may_ask.load(Relaxed)
+        };
+        open && !self.kit_knows()
+    }
+
+    fn kit_knows(&self) -> bool {
+        // One that was thrown away sees to nothing.
+        self.inner.app.name != "Kit" && Kept::read(&self.inner.app.data.with_file_name("Kit")).for_all.is_some_and(|kit| kit.is_file())
+    }
+
+    /// Kit alone: that what was said there goes for all of the apps, itself too.
+    pub fn speaks_for_all(&self) {
+        let kit = Some(self.inner.app.exe.clone());
+        let news = {
+            let mut kept = self.inner.kept();
+            !std::mem::replace(&mut kept.asked, true) | (std::mem::replace(&mut kept.for_all, kit.clone()) != kit)
+        };
+        if news {
+            self.inner.save();
+        }
+    }
+
+    /// Gets a new version, if there's one that should come by itself and it's a good time. `free` is asked only then: whether nobody would
+    /// notice.
+    pub fn renew(&self, free: impl FnOnce() -> bool) {
+        if self.inner.nudged.swap(false, Relaxed) && self.inner.waits() && free() {
+            self.get();
+            self.inner.unasked.store(self.stage() == Stage::Getting(0), Relaxed);
+        }
+    }
+
+    /// Whether what's going on was asked for by nobody. Then it only goes on while nobody would notice.
+    pub fn is_unasked(&self) -> bool {
+        self.inner.unasked.load(Relaxed)
+    }
+
+    /// It's ready, but someone's here now. It stays where it is, and the next good time is within the hour.
+    pub fn hold(&self) {
+        if self.is_unasked() && self.stage() == Stage::Ready {
+            self.inner.unasked.store(false, Relaxed);
+            self.inner.set(self.inner.rest());
         }
     }
 
@@ -297,6 +455,7 @@ impl Updates {
     pub fn get(&self) {
         if matches!(self.stage(), Stage::Quiet | Stage::Found | Stage::Trouble(_) | Stage::Done) && self.inner.release().is_some() {
             self.inner.stop.store(false, Relaxed);
+            self.inner.unasked.store(false, Relaxed);
             self.inner.set(Stage::Getting(0));
             let _ = self.order.send(Order::Get);
         }
@@ -339,7 +498,7 @@ impl Updates {
             let Some((release, file)) = ready else { return inner.set(inner.rest()) };
             match place::put(&inner.app, &release, &file, &Place { start, aside: &aside, back: &back }) {
                 Ok(()) => leave(),
-                Err(why) => inner.set(Stage::Trouble(why)),
+                Err(why) => inner.didnt(why, true),
             }
         });
     }
@@ -351,6 +510,13 @@ impl Updates {
         *self.inner.made_up.lock().unwrap() = crate::Version::read(version).map(|version| Release { version, size: 1, sum: [0; 32], news });
         (self.inner.kept().on, self.inner.kept().looked) = (true, now());
         *self.inner.stage.lock().unwrap() = stage;
+    }
+
+    /// The same for an app that's new, so that it asks.
+    #[cfg(feature = "pretend")]
+    pub fn pretend_new(&self) {
+        *self.inner.kept() = Kept::default();
+        self.inner.may_ask.store(true, Relaxed);
     }
 
     /// The same for a look that didn't get through.
@@ -433,6 +599,109 @@ mod tests {
     }
 
     #[test]
+    fn it_asks_once_and_nothing_is_looked_for_before_that() {
+        let app = made_up("asks");
+        let _ = std::fs::remove_dir_all(&app.data);
+        let again = || Updates::still(app.clone(), "0.2.0", false, || {});
+        let (updates, orders) = again();
+        assert!(updates.asks() && updates.inner.nap(Some(FIRST)).is_none());
+        assert!(!app.data.exists(), "only an answer is written down");
+        for (answer, on, auto) in [(Answer::Itself, true, true), (Answer::Tell, true, false), (Answer::No, false, false)] {
+            updates.reset();
+            while orders.try_recv().is_ok() {}
+            assert!(updates.asks() && again().0.asks());
+            updates.answer(answer);
+            assert_eq!((updates.on(), updates.auto(), updates.asks()), (on, auto, false));
+            assert_eq!(orders.try_recv().is_ok(), answer != Answer::No, "it looks right away");
+            let (next, _orders) = again();
+            assert_eq!((next.on(), next.auto(), next.asks()), (on, auto, false));
+            assert_eq!(updates.inner.nap(None).is_some(), answer != Answer::No);
+        }
+        // Someone with an older version who had it switched on has said so already.
+        std::fs::write(app.data.join("updates.json"), r#"{"on":true,"looked":5}"#).unwrap();
+        assert!(!again().0.asks() && !again().0.auto());
+        std::fs::write(app.data.join("updates.json"), r#"{"on":false}"#).unwrap();
+        assert!(again().0.asks());
+        assert!(!Updates::asleep(app.clone(), "0.2.0").asks());
+        std::fs::remove_dir_all(&app.data).unwrap();
+    }
+
+    #[test]
+    fn what_was_said_in_kit_goes_for_all() {
+        let home = std::env::temp_dir().join(format!("renew-all-{}", std::process::id()));
+        let of = |name: &str| App { name: name.into(), repo: String::new(), exe: home.join(format!("{name}.exe")), data: home.join(name), files: Vec::new() };
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("Kit.exe"), "").unwrap();
+        let (kit, _orders) = Updates::still(of("Kit"), "0.2.0", false, || {});
+        let (updates, _more) = Updates::still(of("Charge"), "0.2.0", false, || {});
+        assert!(kit.asks() && updates.asks());
+        kit.answer(Answer::No);
+        assert!(updates.asks(), "that was only about Kit");
+        kit.speaks_for_all();
+        assert!(!updates.asks());
+        kit.turn(true);
+        assert!(!updates.asks());
+        std::fs::remove_file(home.join("Kit.exe")).unwrap();
+        assert!(updates.asks(), "nobody sees to it any more");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn it_only_goes_by_itself_when_thats_wanted_and_nobodys_there() {
+        let app = made_up("itself");
+        let (updates, orders) = Updates::still(app.clone(), "0.2.0", false, || {});
+        let nudge = |free| {
+            updates.inner.nudged.store(true, Relaxed);
+            updates.renew(|| free);
+            updates.stage()
+        };
+        updates.answer(Answer::Tell);
+        updates.pretend("0.3.0", &[], Stage::Found);
+        assert_eq!(nudge(true), Stage::Found, "it's only told about");
+        updates.turn_auto(true);
+        assert_eq!(nudge(false), Stage::Found, "someone's there");
+        updates.renew(|| panic!("not before the next good time"));
+        assert_eq!(nudge(true), Stage::Getting(0));
+        assert!(updates.is_unasked());
+        // Someone came meanwhile.
+        updates.inner.set(Stage::Ready);
+        updates.hold();
+        assert_eq!((updates.stage(), updates.is_unasked()), (Stage::Found, false));
+        // No internet: nobody has to know, and it's tried again.
+        nudge(true);
+        updates.inner.didnt("No internet".into(), false);
+        assert_eq!((updates.stage(), updates.inner.waits()), (Stage::Found, true));
+        // It didn't start: that's told, and it isn't tried again.
+        nudge(true);
+        updates.inner.didnt("It didn’t start".into(), true);
+        assert!(matches!(updates.stage(), Stage::Trouble(_)));
+        updates.inner.set(updates.inner.rest());
+        assert_eq!(nudge(true), Stage::Found);
+        updates.pretend("0.4.0", &[], Stage::Found);
+        assert_eq!(nudge(true), Stage::Getting(0), "the next one may be better");
+        // Pressed, it's said why, and what's ready is never held back.
+        updates.pretend("0.4.0", &[], Stage::Found);
+        updates.get();
+        assert!(!updates.is_unasked());
+        updates.inner.set(Stage::Ready);
+        updates.hold();
+        assert_eq!(updates.stage(), Stage::Ready);
+        updates.inner.set(updates.inner.rest());
+        updates.not_now();
+        assert_eq!(nudge(true), Stage::Quiet, "Later goes for this version");
+        // Without being told about any, it's quiet all the way.
+        updates.answer(Answer::Itself);
+        updates.turn(false);
+        updates.inner.settle();
+        assert_eq!((updates.stage(), updates.auto(), updates.inner.waits()), (Stage::Quiet, true, true));
+        assert_eq!(nudge(true), Stage::Getting(0));
+        let quiet = Updates::still(app.clone(), "0.4.0", true, || {}).0;
+        assert_eq!(quiet.stage(), Stage::Quiet, "nobody asked to hear that it's new");
+        drop(orders);
+        std::fs::remove_dir_all(&app.data).unwrap();
+    }
+
+    #[test]
     fn a_look_that_didnt_get_through_is_told_about() {
         let told = Arc::new(AtomicBool::new(false));
         let tell = told.clone();
@@ -448,6 +717,7 @@ mod tests {
         assert!(!updates.failed() && updates.looked().is_some());
         // Switched off and on again, it's looking again.
         updates.inner.heard(Err("No internet".into()));
+        updates.turn(false);
         updates.turn(true);
         assert!(!updates.failed());
         std::fs::remove_dir_all(folder).unwrap();
