@@ -94,6 +94,8 @@ $running = Get-Process $program -ErrorAction Ignore
 Check 'runs' ($null -ne $running)
 if ($running) { Check 'from its package' ($running.Path -like '*WindowsApps*') }
 Photo '1 first start'
+$words = Parts | ForEach-Object { $_.Current.Name }
+Check 'does not ask about new versions' ('Just tell me' -notin $words)
 First
 End
 Files $own

@@ -46,6 +46,14 @@ jobs:
         with:
           name: What was seen
           path: made/Store package/seen
+      - if: always()
+        shell: powershell
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          Get-ChildItem 'made\Store package\seen\*.png' | ForEach-Object {
+            $m = [IO.MemoryStream]::new(); $b = [Drawing.Image]::FromFile($_.FullName); $b.Save($m, [Drawing.Imaging.ImageFormat]::Jpeg); $b.Dispose()
+            "PHOTO $($_.BaseName)"; $t = [Convert]::ToBase64String($m.ToArray()); for ($i = 0; $i -lt $t.Length; $i += 4000) { 'B64 ' + $t.Substring($i, [Math]::Min(4000, $t.Length - $i)) }; 'END'
+          }
 
   check:
     name: Microsoft's own check
