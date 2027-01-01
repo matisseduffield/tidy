@@ -701,7 +701,7 @@ impl App {
         if rows.is_empty() { return }
         let (painter, y) = (ui.painter(), table.bottom() - SUM / 2.0);
         let list = &self.installed.list;
-        write(painter, pos2(table.left() + 14.0, y), &format!("Sum · {}", plural(rows.len() as u64, "app")), bold(13.0), 300.0, TEXT);
+        write(painter, pos2(table.left() + 14.0, y), &format!("{} together", plural(rows.len() as u64, "app")), bold(13.0), 300.0, TEXT);
         let boots = self.all_boots();
         let along = rows.iter().filter(|&&at| boots(&list[at])).count();
         if along > 0 { write(painter, pos2(table.left() + STATE, y), &format!("{along} at startup"), medium(12.5), 100.0, QUIET); }

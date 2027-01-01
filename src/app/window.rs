@@ -720,7 +720,7 @@ impl App {
         } else {
             pressed = pressed.or(popup::links::news(ui, Rect::from_min_size(pos2(left, top), vec2(3.0 * WIDE + 20.0, popup::links::NEWS)), NAME, CHANGELOG));
         }
-        if !popup::store::from_store() && notice::switches(ui, Rect::from_min_size(pos2(left, top + 114.0 - less), vec2(3.0 * WIDE + 20.0, notice::SWITCHES)), &self.updates, "While it’s closed") {
+        if !popup::store::from_store() && notice::switches(ui, Rect::from_min_size(pos2(left, top + 114.0 - less), vec2(3.0 * WIDE + 20.0, notice::SWITCHES)), &self.updates, "When you’re not using it") {
             self.sound(Sound::Tick);
         }
         if let Some(address) = pressed {

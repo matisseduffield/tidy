@@ -252,11 +252,10 @@ impl App {
     fn clean_hero(&mut self, ui: &egui::Ui, room: Rect) -> Rect {
         let ctx = ui.ctx().clone();
         let size = self.picked_size();
-        let own = Junk::ALL.into_iter().any(|junk| !junk.safe() && self.is_picked(junk));
         let (words, below) = match () {
             () if self.clearing => ("Clearing".to_owned(), "This can take a moment"),
             () if !self.known.0 => ("Looking".into(), "This can take a moment"),
-            () if size > 0 => (format!("{} picked", kinds::size(counting(&ctx, "picked", size))), if own { "Your own files go to the Recycle Bin" } else { "This can’t be undone" }),
+            () if size > 0 => (format!("{} picked", kinds::size(counting(&ctx, "picked", size))), self.what_goes()),
             () if self.heaps.iter().all(|heap| heap.size == 0) => ("All clean".into(), if self.sweep.shares.values().any(|share| share.whole > 0) { "What’s left is new" } else { "Nothing to clear" }),
             () => ("Nothing picked".into(), "Tick what can go"),
         };

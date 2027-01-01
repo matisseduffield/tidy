@@ -2,6 +2,8 @@
 
 use super::*;
 
+/// The line under the question, on whether it can be had back.
+const SAYS: f32 = 16.0;
 const RINGS: f32 = 156.0;
 const ROW: f32 = 54.0;
 const GAP: f32 = 8.0;
@@ -49,7 +51,7 @@ impl App {
                 many.div_ceil(across(many)) as f32 * (RINGS + GAP) + 2.0 * ROW + GAP
             }
             Page::Find => find_page::high(),
-            Page::Ask => 104.0 + self.asked_about().len().max(1) as f32 * LINE + 8.0 + 14.0 + 38.0 + 4.0,
+            Page::Ask => 104.0 + SAYS + self.asked_about().len().max(1) as f32 * LINE + 8.0 + 14.0 + 38.0 + 4.0,
         };
         vec2(WIDTH, inside + 2.0 * MARGIN) + Vec2::splat(2.0 * ROOM)
     }
@@ -112,7 +114,8 @@ impl App {
                 1 => "1 app".into(),
                 many => format!("{many} apps"),
             },
-            _ => format!("{heavy} heavy"),
+            1 => "1 heavy app".into(),
+            _ => format!("{heavy} heavy apps"),
         };
         if tile(ui, row(1), Icon::Rocket, ORANGE, "Startup", &words) {
             self.open_window(window::Section::Startup, None);
@@ -128,6 +131,12 @@ impl App {
         }
     }
 
+    /// Whether what's picked can be had back.
+    pub(super) fn what_goes(&self) -> &'static str {
+        let own = Junk::ALL.into_iter().any(|junk| !junk.safe() && self.is_picked(junk));
+        if own { "Your own files go to the Recycle Bin" } else { "This can’t be undone" }
+    }
+
     pub(super) fn ask(&mut self, ui: &mut egui::Ui, sheet: Rect) {
         let ctx = ui.ctx().clone();
         let area = sheet.shrink(MARGIN + 4.0);
@@ -135,6 +144,7 @@ impl App {
         badge(ui.painter(), pos2(area.center().x, area.top() + 32.0), Icon::Sparkles, GREEN, 48.0);
         let words = if size == 0 { "Clear nothing?".into() } else { format!("Clear {}?", kinds::size(counting(&ctx, "ask", size))) };
         write_mid(ui.painter(), pos2(area.center().x, area.top() + 78.0), &words, bold(16.5), area.width(), TEXT);
+        write_mid(ui.painter(), pos2(area.center().x, area.top() + 99.0), self.what_goes(), medium(13.0), area.width(), QUIET);
         let about = self.asked_about();
         if icon_button(ui, pos2(area.right() - 13.0, area.top() + 13.0), 30.0, Icon::Files, "See the files").clicked() {
             let first = about.iter().copied().find(|junk| self.is_picked(*junk)).or(about.first().copied());
@@ -142,7 +152,7 @@ impl App {
             if let Some(panel) = &mut self.panel { panel.junk = first }
             return;
         }
-        let list = Rect::from_min_size(area.min + vec2(0.0, 100.0), vec2(area.width(), about.len() as f32 * LINE + 8.0));
+        let list = Rect::from_min_size(area.min + vec2(0.0, 100.0 + SAYS), vec2(area.width(), about.len() as f32 * LINE + 8.0));
         card(ui.painter(), list);
         for (at, junk) in about.into_iter().enumerate() {
             let rect = Rect::from_min_size(list.min + vec2(0.0, 4.0 + at as f32 * LINE), vec2(list.width(), LINE));

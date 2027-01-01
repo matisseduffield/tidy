@@ -240,10 +240,10 @@ impl App {
                 self.prefs.used = used;
             }
             rows.switch(Icon::Stick, "USB drives", &mut self.prefs.usb);
-            if rows.switch(Icon::Photo, "Always ready", &mut self.prefs.keep_maps) {
+            if rows.switch(Icon::Photo, "Keep maps ready", &mut self.prefs.keep_maps) {
                 self.get_ready();
             }
-            if let Some(speed) = choose(rows, Icon::Apps, "Map them", &[(Speed::Gentle, "Gently"), (Speed::Normal, "Normal"), (Speed::Fast, "Fast")], self.prefs.speed) {
+            if let Some(speed) = choose(rows, Icon::Apps, "Map speed", &[(Speed::Gentle, "Gently"), (Speed::Normal, "Normal"), (Speed::Fast, "Fast")], self.prefs.speed) {
                 self.prefs.speed = speed;
             }
         });
@@ -274,7 +274,7 @@ impl App {
                 self.prefs.everywhere = everywhere;
                 self.finder.forget();
             }
-            if let Some(only) = choose(rows, Icon::Clock, "Before you type", &[(false, "Apps and files"), (true, "Only apps")], self.prefs.only_apps) {
+            if let Some(only) = choose(rows, Icon::Clock, "Before you type, show", &[(false, "Apps and files"), (true, "Only apps")], self.prefs.only_apps) {
                 self.prefs.only_apps = only;
             }
             if buttons(rows, Icon::Search, "What you opened", &["Forget"]).is_some() {
@@ -371,7 +371,7 @@ impl App {
                 self.prefs.full_at = part;
                 self.prefs.told.clear();
             }
-            if let Some(size) = choose(rows, Icon::Sparkles, "This much can go", &[(0, "Off"), (5, "5 GB"), (20, "20 GB"), (50, "50 GB")], self.prefs.clear_at) {
+            if let Some(size) = choose(rows, Icon::Sparkles, "Clean up finds", &[(0, "Off"), (5, "5 GB"), (20, "20 GB"), (50, "50 GB")], self.prefs.clear_at) {
                 self.prefs.clear_at = size;
                 (self.prefs.told_clear, self.prefs.counted) = (false, 0);
             }
@@ -390,7 +390,7 @@ impl App {
                 self.fresh = None;
                 self.say(if self.along { "Measured at the next start" } else { "Needs Start with Windows" });
             }
-            rows.switch(Icon::Gear, "Show drivers and runtimes", &mut self.prefs.parts);
+            rows.switch(Icon::Gear, "Show drivers and shared parts", &mut self.prefs.parts);
         });
         panes.right("", |rows| match buttons(rows, Icon::Windows, "Windows’ own settings", &["Storage", "Startup"]) {
             Some(0) => self.machine.windows_page("ms-settings:storagesense"),
@@ -519,7 +519,7 @@ impl App {
         if let Some(size) = found.can_go.filter(|_| self.prefs.clear_at > 0) {
             let much = size >= u64::from(self.prefs.clear_at) << 30;
             if much && !self.prefs.told_clear {
-                news.push((format!("{} can go", kinds::size(size)), "Nothing goes until you say so".into()));
+                news.push((format!("{} can be cleared", kinds::size(size)), "Nothing goes until you say so".into()));
             }
             self.prefs.told_clear = much;
         }

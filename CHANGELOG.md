@@ -1,5 +1,10 @@
 # What's new in Tidy
 
+## 0.11.3 · 1 January 2027
+The popup says when clearing can't be undone
+- Before you hold to clear, it says if that's for good or goes to the Recycle Bin
+- Plainer names in the settings
+
 ## 0.11.2 · 1 January 2027
 Clearer clean-up settings: nothing goes by itself
 - Each thing has its own row, with the same name as in Clean up

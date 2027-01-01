@@ -390,7 +390,7 @@ fn tell(ui: &egui::Ui, rect: Rect, updates: &Updates) -> bool {
     let under = match on {
         true => standing(updates),
         false if updates.auto() => "Shows a badge when there’s one".into(),
-        false => "Asks GitHub once a day when it’s on".into(),
+        false => "Checks GitHub once a day when it’s on".into(),
     };
     let pressed = flip(ui, rect, "switch", Mark::Bell, "Tell me about new versions", &under, on);
     if pressed {
@@ -512,7 +512,7 @@ fn asking(ui: &egui::Ui, rect: Rect, what: &str, logo: impl FnOnce(&Painter, Pos
     painter.rect_stroke(place, CornerRadius::same(9), Stroke::new(1.0, white(24)), StrokeKind::Inside);
     let (left, wide) = (place.right() + 12.0, rect.right() - place.right() - 24.0);
     write(painter, pos2(left, place.center().y - 9.0), &format!("Keep {what} up to date?"), bold(14.0), wide, TEXT);
-    write(painter, pos2(left, place.center().y + 10.0), "Asks GitHub once a day", medium(12.0), wide, QUIET);
+    write(painter, pos2(left, place.center().y + 10.0), "Checks GitHub once a day", medium(12.0), wide, QUIET);
     let row = Rect::from_min_max(rect.left_bottom() + vec2(11.0, -43.0), rect.right_bottom() - vec2(11.0, 11.0));
     let (mut from, mut said) = (row.left(), None);
     for (share, says, answer) in [(0.43, "Automatically", Answer::Itself), (0.375, "Just tell me", Answer::Tell), (0.195, "No", Answer::No)] {

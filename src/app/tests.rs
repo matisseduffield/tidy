@@ -215,7 +215,7 @@ fn window(section: Section) -> Screen {
 #[test]
 fn the_popup_says_what_matters() {
     let screen = popup();
-    for words in ["C:", "189 GB", "D:", "809 GB", "Clean up", "14.9 GB", "Startup", "3 heavy"] {
+    for words in ["C:", "189 GB", "D:", "809 GB", "Clean up", "14.9 GB", "Startup", "3 heavy apps"] {
         assert!(screen.has(words), "{words} isn't in {:?}", screen.words());
     }
     let sheet = Rect::from_min_size(Pos2::ZERO, screen.size()).shrink(ROOM);
@@ -547,7 +547,7 @@ fn it_tells_once() {
     let found = |free: u64, names: &[&str], can_go: u64| settings::Found { spaces: vec![space(free)], starts: Some(names.iter().map(|name| start(name)).collect()), can_go: Some(can_go << 30) };
     assert!(app.judge(found(50, &["Studio"], 1)).is_empty(), "what's there at first isn't news");
     let told = app.judge(found(8, &["Studio", "Orbiter"], 9));
-    assert_eq!(told.iter().map(|(title, _)| title.as_str()).collect::<Vec<_>>(), ["C: is nearly full", "Orbiter starts with Windows now", "9 GB can go"]);
+    assert_eq!(told.iter().map(|(title, _)| title.as_str()).collect::<Vec<_>>(), ["C: is nearly full", "Orbiter starts with Windows now", "9 GB can be cleared"]);
     assert!(app.judge(found(8, &["Studio", "Orbiter"], 9)).is_empty());
     assert!(app.judge(found(11, &["Studio"], 9)).is_empty(), "a little more room isn't enough to start over");
     assert!(app.judge(found(9, &["Studio"], 9)).is_empty());
@@ -835,7 +835,7 @@ fn the_keys_put_the_settings_away() {
 #[test]
 fn going_back_is_asked_about() {
     let mut screen = window(Section::Backup);
-    assert!(screen.has("Everything is safe"), "{:?}", screen.words());
+    assert!(screen.has("What you picked is safe"), "{:?}", screen.words());
     screen.press("Ridgeline");
     screen.press("Go back");
     screen.press("Cancel");
@@ -845,7 +845,7 @@ fn going_back_is_asked_about() {
     assert_eq!(screen.pc.went_back.lock().unwrap().len(), 1);
     screen.key(Key::Escape);
     screen.settle();
-    assert!(screen.has("Everything is safe"));
+    assert!(screen.has("What you picked is safe"));
 }
 
 #[test]
@@ -1865,7 +1865,7 @@ fn a_look_goes_on_when_the_window_closes() {
 #[test]
 fn an_app_is_uninstalled_only_when_held_and_its_data_stays_unpicked() {
     let mut s = window(Section::Apps);
-    assert!(s.has("Sum · 16 apps") && !s.has("Sample Runtime"), "{:?}", s.words());
+    assert!(s.has("16 apps together") && !s.has("Sample Runtime"), "{:?}", s.words());
     s.press("Harbour Chat");
     for _ in 0..3 { s.press("Hold to uninstall") }
     assert!(s.pc.gone.lock().unwrap().is_empty(), "a press isn't enough");
@@ -1880,7 +1880,7 @@ fn an_app_is_uninstalled_only_when_held_and_its_data_stays_unpicked() {
     assert!(cleared.len() == 4 && !cleared.contains(&tidy::apps::Kind::Data), "{cleared:?}");
     assert!(s.words().iter().any(|words| words.contains("Settings and data stayed")), "{:?}", s.words());
     s.press("All apps");
-    assert!(s.has("Sum · 15 apps") && !s.has("Harbour Chat") && s.has("5 at startup"), "{:?}", s.words());
+    assert!(s.has("15 apps together") && !s.has("Harbour Chat") && s.has("5 at startup"), "{:?}", s.words());
 }
 
 #[test]
@@ -1891,7 +1891,7 @@ fn keeping_everything_an_app_left_clears_nothing() {
         s.hold("Hold to uninstall");
         if escape { s.key(Key::Escape) } else { s.press("Keep all") }
         s.settle();
-        assert!(s.has("Sum · 15 apps") && s.pc.cleared_left.lock().unwrap().is_empty(), "{:?}", s.words());
+        assert!(s.has("15 apps together") && s.pc.cleared_left.lock().unwrap().is_empty(), "{:?}", s.words());
     }
 }
 
@@ -1916,7 +1916,7 @@ fn an_app_that_left_nothing_says_so() {
     s.hold("Hold to uninstall");
     assert!(s.has("Nothing stayed behind"), "{:?}", s.words());
     s.press("All apps");
-    assert!(s.has("Sum · 15 apps"));
+    assert!(s.has("15 apps together"));
 }
 
 #[test]
@@ -1983,7 +1983,7 @@ fn a_line_opens_and_closes_and_only_one_at_a_time() {
     assert!(s.place("Hold to uninstall").y + 15.0 < bottom, "{:?}", s.place("Hold to uninstall"));
     s.key(Key::Escape);
     s.settle();
-    assert!(!s.has("Hold to uninstall") && s.has("Sum · 16 apps"));
+    assert!(!s.has("Hold to uninstall") && s.has("16 apps together"));
 }
 
 #[test]
@@ -2016,7 +2016,7 @@ fn an_opened_app_is_switched_off_at_startup_and_on_again() {
     let is_on = |s: &Screen| s.app.starts.iter().find(|start| start.name == "Harbour Chat").unwrap().on;
     s.press("Harbour Chat");
     s.press("Starts with Windows");
-    assert!(!is_on(&s) && s.has("Sum · 16 apps") && s.has("5 at startup"), "{:?}", s.words());
+    assert!(!is_on(&s) && s.has("16 apps together") && s.has("5 at startup"), "{:?}", s.words());
     // It stays off when the list is read again.
     s.app.refresh(true);
     s.settle();

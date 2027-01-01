@@ -446,7 +446,7 @@ impl App {
             _ if bad.len() > 1 => (Icon::Warn, ORANGE, format!("{} need a look", bad.len()), bad[0].trouble.as_ref().map(|why| self.why(why)).unwrap_or_default()),
             _ if oldest == 0 => (Icon::Shield, TEAL, "Not everything’s copied yet".into(), format!("Copies go to {name}")),
             _ if self.is_late() => (Icon::Warn, ORANGE, "The copies are old".into(), last()),
-            _ => (Icon::Shield, TEAL, "Everything is safe".into(), last()),
+            _ => (Icon::Shield, TEAL, "What you picked is safe".into(), last()),
         };
         let card = hero(ui, room, icon, colour, &words, &below);
         if let Some(gone) = motion::run(&ctx, cleared(), 0.75) {
