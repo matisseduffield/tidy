@@ -596,7 +596,7 @@ impl Run {
     fn mean_it(&mut self) -> String {
         const LEADS: [&str; 37] = [
             "Look inside", "Go back", "Stop copying", "Stop", "Add", "Start", "Copy now", "Another folder", "Turn off", "Turn on", "Biggest", "Saved twice", "Untouched", "Grew", "Pick the sure ones", "Keep all", "All apps", "Reset", "Month", "2 years",
-            "Everything, by folder", "Reset settings", "Keep maps ready", "Forget", "Look again", "Old downloads", "Recycle Bin", "Temporary files", "Back", "D:", "E:", "Cancel", "USB drives", "100 MB", "Every day", "By hand", "Name",
+            "Size", "Reset settings", "Keep maps ready", "Forget", "Look again", "Old downloads", "Recycle Bin", "Temporary files", "Back", "D:", "E:", "Cancel", "USB drives", "100 MB", "Every day", "By hand", "Name",
         ];
         if self.dice.roll(6) == 0 && self.screen.app.panel.as_ref().is_some_and(|panel| panel.section == Section::Drives && self.screen.app.looks.contains_key(&panel.letter)) {
             use closer_page::View;
@@ -930,6 +930,17 @@ fn a_very_full_pc_stays_quick() {
     for view in [closer_page::View::Folders, closer_page::View::Kinds, closer_page::View::Biggest, closer_page::View::Twins, closer_page::View::Untouched, closer_page::View::Grew] {
         run.screen.app.see(view);
         look(&mut run, format!("{view:?}"), 300);
+    }
+    // Hundreds of folders, all of them open, and one that's looked into.
+    run.screen.app.see(closer_page::View::Folders);
+    let all = &run.screen.app.looks[&'C'].drive;
+    let videos = all.find(&["Users", "sam", "Videos"].map(String::from)).unwrap();
+    let folders: Vec<PathBuf> = (0..all.folders.len().min(500)).map(|at| all.path(at)).collect();
+    run.screen.app.closer.inside.open_all(folders.into_iter());
+    look(&mut run, "Everything open".into(), 300);
+    for root in [tidy::nest::Root::Folder(videos), tidy::nest::Root::Kind(kinds::Kind::Videos)] {
+        run.screen.app.go_in(root, None);
+        look(&mut run, format!("Inside {root:?}"), 300);
     }
 }
 

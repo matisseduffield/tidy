@@ -42,12 +42,10 @@ pub(super) fn ground(painter: &Painter, rect: Rect, corner: f32, colour: Color32
     painter.add(RectShape::filled(rect, round(corner), colour.gamma_multiply(0.34 * strong)).with_texture(light.id(), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))));
 }
 
-/// A tile in the colour of its kind, with the drawing of what it is. `strong` goes down from 1 for the ones that matter less, and
-/// `pointed` goes to 1 when it's pointed at.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn fill(painter: &Painter, rect: Rect, corner: f32, kind: Kind, what: Kind, words: bool, strong: f32, pointed: f32) {
-    let (icon, colour) = (sort_look(what).0, sort_look(kind).1);
-    ground(painter, rect, corner, colour, strong);
+/// A tile in the colour of its kind, with the drawing of it. `pointed` goes to 1 when it's pointed at.
+pub(super) fn fill(painter: &Painter, rect: Rect, corner: f32, kind: Kind, words: bool, pointed: f32) {
+    let (icon, colour) = sort_look(kind);
+    ground(painter, rect, corner, colour, 1.0);
     if !words {
         let size = (rect.width().min(rect.height()) * 0.42).min(26.0);
         if size > 9.0 { draw(painter, rect.center(), icon, size, 1.6, bright(colour)) }
@@ -57,5 +55,17 @@ pub(super) fn fill(painter: &Painter, rect: Rect, corner: f32, kind: Kind, what:
     // A bit of it is beyond the corner.
     let place = Rect::from_center_size(rect.right_top() + vec2(-0.40, 0.42) * size, vec2(size, size));
     let part = |at: egui::Pos2| ((at - place.min) / size).to_pos2();
-    painter.add(RectShape::filled(rect, round(corner), colour.gamma_multiply((0.80 + 0.12 * pointed) * strong)).with_texture(drawing(painter.ctx(), what).id(), Rect::from_min_max(part(rect.min), part(rect.max))));
+    painter.add(RectShape::filled(rect, round(corner), colour.gamma_multiply(0.80 + 0.12 * pointed)).with_texture(drawing(painter.ctx(), kind).id(), Rect::from_min_max(part(rect.min), part(rect.max))));
+}
+
+/// Something on the map inside a folder: its colour, lit from the top right. `pointed` goes to 1 when it's pointed at.
+pub(super) fn block(painter: &Painter, rect: Rect, corner: f32, kind: Kind, pointed: f32) {
+    let colour = sort_look(kind).1;
+    let name = ["block games", "block videos", "block apps", "block windows", "block photos", "block other"][kind as usize];
+    let lit = made(painter.ctx(), name, [24, 24], |x, y| {
+        let far = ((1.0 - x).hypot(y) / 1.25).min(1.0);
+        NIGHT.lerp_to_gamma(colour, 0.70 - 0.28 * far)
+    });
+    painter.add(RectShape::filled(rect, round(corner), Color32::WHITE).with_texture(lit.id(), Rect::from_min_max(pos2(0.02, 0.02), pos2(0.98, 0.98))));
+    if pointed > 0.0 { painter.rect_filled(rect, round(corner), colour.gamma_multiply(0.30 * pointed)); }
 }

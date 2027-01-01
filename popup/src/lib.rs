@@ -5,6 +5,7 @@ pub mod careful;
 pub mod ending;
 pub mod links;
 pub mod look;
+pub mod menu;
 pub mod motion;
 pub mod notice;
 pub mod paint;

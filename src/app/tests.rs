@@ -112,6 +112,12 @@ impl Screen {
         self.settle();
     }
 
+    pub fn double(&mut self, at: Pos2) {
+        self.point(at);
+        for pressed in [true, false, true, false] { self.button(at, pressed) }
+        self.settle();
+    }
+
     /// The last one that says so: a page is drawn after the sidebar.
     pub fn place(&self, words: &str) -> Pos2 {
         self.texts.iter().rfind(|(t, _)| t == words).unwrap_or_else(|| panic!("{words} isn't in {:?}", self.words())).1.center()
@@ -131,6 +137,12 @@ impl Screen {
 
     pub fn press(&mut self, words: &str) {
         self.click(self.place(words));
+    }
+
+    /// Where the line with this name is in the list beside the map.
+    pub fn line(&self, words: &str) -> Pos2 {
+        let list = Rect::from_min_max(pos2(216.0, 98.0), pos2(516.0, 482.0));
+        self.texts.iter().find(|(t, place)| t == words && list.contains(place.center())).unwrap_or_else(|| panic!("{words} isn't in the list: {:?}", self.words())).1.center()
     }
 
     /// Presses what takes until `end`, and nobody waits for it meanwhile.
@@ -384,33 +396,37 @@ fn a_game_is_removed_by_steam_and_only_when_held() {
 fn looking_inside_and_putting_a_video_in_the_bin() {
     let mut screen = window(Section::Drives);
     screen.press("Videos");
-    assert!(screen.has("100 GB") && screen.has("Downloads"), "{:?}", screen.words());
-    screen.press("100 GB");
+    // The way here, the folders in the list, and what each colour is.
+    assert!(screen.has("C:") && screen.has("Holidays") && screen.has("100 GB") && screen.has("124 GB"), "{:?}", screen.words());
+    screen.click(screen.line("Videos"));
+    screen.line("Holidays");
     screen.press("Look inside");
-    assert!(screen.has("Holidays") && screen.has("birthday.mov"), "{:?}", screen.words());
-    screen.press("birthday.mov");
+    for words in ["C:", "Users", "sam", "Holidays", "birthday.mov"] { assert!(screen.has(words), "{words}: {:?}", screen.words()) }
+    screen.click(screen.line("birthday.mov"));
     screen.press("Hold to remove");
     assert!(screen.has("Goes to the Recycle Bin") && screen.pc.removed.lock().unwrap().is_empty());
     screen.hold("Hold to remove");
     assert_eq!(*screen.pc.removed.lock().unwrap(), [PathBuf::from("C:/Users/sam/Videos/birthday.mov")]);
-    assert!(!screen.has("birthday.mov") && screen.has("Holidays"));
-    screen.press("Holidays");
-    screen.press("Look inside");
-    assert!(screen.has("lisbon.mkv"));
-    for _ in 0..2 { screen.key(Key::Escape) }
-    screen.key(Key::Escape);
-    assert!(screen.has("Orbiter") && screen.has("104 GB"));
+    assert!(!screen.has("birthday.mov") && screen.has("Holidays"), "{:?}", screen.words());
+    screen.double(screen.line("Holidays"));
+    assert!(screen.app.panel.as_ref().unwrap().path.len() == 3 && screen.has("lisbon.mkv"), "{:?}", screen.words());
+    for _ in 0..3 { screen.key(Key::Escape) }
+    assert!(screen.has("Orbiter") && screen.has("104 GB"), "{:?}", screen.words());
 }
 
 #[test]
 fn windows_and_apps_cannot_be_put_in_the_bin() {
     let mut screen = window(Section::Drives);
-    for (kind, inside) in [("Windows", "all.dll"), ("Apps", "Studio")] {
+    for kind in ["Windows", "Apps"] {
         screen.press(kind);
-        if screen.has(inside) { screen.press(inside) }
-        assert!(!screen.has("Hold to remove"), "{kind}: {:?}", screen.words());
-        // Lets go of it first.
-        for _ in 0..2 { screen.key(Key::Escape) }
+        // Every line there is, one after the other.
+        let lines: Vec<Pos2> = screen.texts.iter().filter(|(words, place)| !words.ends_with('B') && place.left() > 240.0 && place.left() < 420.0 && place.top() > 100.0 && place.bottom() < 480.0).map(|(_, place)| place.center()).collect();
+        assert!(!lines.is_empty(), "{kind}: {:?}", screen.words());
+        for at in lines {
+            screen.click(at);
+            assert!(!screen.has("Hold to remove"), "{kind}: {:?}", screen.words());
+        }
+        while !screen.app.panel.as_ref().unwrap().is_calm() { screen.key(Key::Escape) }
     }
 }
 
@@ -479,9 +495,14 @@ fn nothing_on_a_stick_can_be_removed() {
     screen.open(false);
     screen.press("E:");
     assert!(screen.has("21 GB free"));
-    let tile = tidy::tiles::Tile { name: "a.mkv".into(), size: 1, kind: kinds::Kind::Videos, what: tidy::tiles::What::File(0) };
-    let app = &screen.app;
-    assert!(app.removal(&tile, &app.looks[&'E'], Path::new("E:/a.mkv")).is_none());
+    screen.app.see(closer_page::View::Folders);
+    screen.settle();
+    let whole = &screen.app.looks[&'E'].drive;
+    let names: Vec<String> = whole.folders[0].inside.iter().map(|&at| whole.folders[at].name.to_string()).chain(whole.folders[0].files.iter().map(|file| file.name.to_string())).collect();
+    for name in names {
+        screen.click(screen.line(&name));
+        assert!(screen.has("Show") && !screen.has("Hold to remove"), "{name}: {:?}", screen.words());
+    }
 }
 
 #[test]
@@ -976,14 +997,13 @@ fn a_name_too_long_for_a_tile_keeps_its_last_words() {
 #[test]
 fn a_folder_that_went_while_the_drive_was_gone_through_again() {
     let mut screen = window(Section::Drives);
-    let taken = |at: usize| Taken { letter: 'C', at, file: None };
-    // The places are other ones by now: this one has another folder, and that one isn't there at all.
-    for at in [1, 9999] {
-        let before = screen.app.looks[&'C'].drive.folders[0].total();
-        screen.app.tell.send(News::Removed("C:/Users/sam/Videos/Holidays".into(), taken(at), Ok(()))).unwrap();
-        screen.settle();
-        assert_eq!(screen.app.looks[&'C'].drive.folders[0].total(), before, "it's looked at again instead");
-    }
+    // It isn't there any more, so nothing else may be taken for it.
+    let many = |screen: &Screen| screen.app.looks[&'C'].drive.folders.iter().filter(|folder| folder.total() > 0).count();
+    let before = many(&screen);
+    screen.app.tell.send(News::Gone('C', vec![("C:/Users/sam/Videos/Old trips".into(), 1 << 30, Ok(()))])).unwrap();
+    screen.settle();
+    assert_eq!(many(&screen), before);
+    assert!(screen.has("Orbiter"), "{:?}", screen.words());
 }
 
 #[test]
@@ -1135,7 +1155,7 @@ fn seeing(view: closer_page::View) -> Screen {
 #[test]
 fn a_drive_can_be_seen_in_every_way() {
     use closer_page::View;
-    for (view, words) in [(View::Folders, "Everything, by folder"), (View::Kinds, ".pak"), (View::Biggest, "world.pak"), (View::Twins, "Pick the sure ones"), (View::Untouched, "pc-old.zip"), (View::Grew, "38 GB more")] {
+    for (view, words) in [(View::Folders, "Program Files (x86)"), (View::Kinds, ".pak"), (View::Biggest, "world.pak"), (View::Twins, "Pick the sure ones"), (View::Untouched, "pc-old.zip"), (View::Grew, "38 GB more")] {
         let mut screen = seeing(view);
         assert!(screen.has(words), "{view:?}: {:?}", screen.words());
         if view != View::Biggest { assert!(screen.delay > Duration::from_secs(60), "{view:?} keeps moving") }
@@ -1203,25 +1223,19 @@ fn picking_the_sure_ones_leaves_the_best() {
 #[test]
 fn folders_open_down_to_their_files() {
     let mut screen = seeing(closer_page::View::Folders);
-    screen.press("Videos");
-    screen.press("Videos");
-    screen.press("Clips");
-    assert!(screen.has("best of.mp4"), "{:?}", screen.words());
-    screen.press("best of.mp4");
+    for name in ["Users", "sam", "Videos", "Clips"] { screen.click(screen.line(name)) }
+    screen.click(screen.line("best of.mp4"));
     screen.hold("Hold to remove");
     assert!(!screen.has("best of.mp4") && screen.has("finals.mp4"), "{:?}", screen.words());
     assert_eq!(screen.pc.removed.lock().unwrap().len(), 1);
+    // Pressed once more, a folder closes again.
+    for _ in 0..2 { screen.click(screen.line("Users")) }
+    assert!(screen.texts.iter().filter(|(words, _)| words == "sam").all(|(_, place)| place.left() > 520.0), "{:?}", screen.texts);
     // A game goes by Steam, and what's Windows' stays.
-    screen.press("Games");
-    screen.press("Ridgeline");
-    screen.press("Hold to remove");
-    assert!(screen.has("Steam asks once more") && screen.pc.removed.lock().unwrap().len() == 1);
-    screen.press("Games");
-    screen.press("Windows");
-    screen.app.panel.as_mut().unwrap().scroll = 9999.0;
+    screen.app.closer.inside.select(&screen.ctx, "C:/Program Files (x86)/Steam/steamapps/common/Ridgeline".into());
+    screen.app.closer.inside.renew();
     screen.settle();
-    let inner = screen.texts.iter().filter(|(words, _)| words == "Windows").map(|(_, rect)| rect.center()).max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
-    screen.click(inner);
+    screen.click(screen.line("Windows"));
     assert!(screen.has("Show") && !screen.has("Hold to remove"), "{:?}", screen.words());
 }
 
@@ -1475,8 +1489,7 @@ fn the_map_leaves_the_backup_alone() {
     let look = Look { days: vec![], drive, games: vec![] };
     let may = |place: &str| {
         let at = look.drive.find(&place.split('/').map(str::to_owned).collect::<Vec<_>>()).unwrap();
-        let tile = tidy::tiles::Tile { name: String::new(), size: 0, kind: kinds::Kind::Photos, what: tidy::tiles::What::Folder(at) };
-        screen.app.removal(&tile, &look, &look.drive.path(at)).is_some()
+        screen.app.may_go(&look, 'D', &look.drive.path(at), Some(at)).is_some()
     };
     assert!(may("Mine/Other"));
     for place in ["Mine/Cloud", "Mine/Cloud/Tidy Backup", "Mine/Cloud/Tidy Backup/PC/Pictures"] { assert!(!may(place), "{place}") }
@@ -1671,7 +1684,9 @@ fn what_the_map_removed_is_not_there_twice() {
     let known = |screen: &Screen, name: &str| screen.app.closer.twins[&'C'].iter().any(|group| group.paths.iter().any(|path| path.ends_with(name)));
     assert!(known(&screen, "alps.mkv") && known(&screen, "Old/mods.zip"));
     screen.key(Key::Escape);
-    for words in ["Videos", "Downloads", "Look inside", "alps (1).mkv"] { screen.press(words) }
+    screen.press("Videos");
+    screen.click(screen.line("alps (1).mkv"));
+    assert!(screen.has("24 GB, Downloads"), "{:?}", screen.words());
     screen.hold("Hold to remove");
     assert_eq!(screen.pc.removed.lock().unwrap().len(), 1);
     assert!(!known(&screen, "alps.mkv"), "it's the only one now");
@@ -1710,16 +1725,6 @@ fn a_drive_that_goes_while_it_is_looked_at_ends_the_look() {
     screen.app.look_at('C');
     screen.settle();
     assert!(screen.app.looking.is_none() && screen.has("Nothing here"), "{:?}", screen.words());
-}
-
-#[test]
-fn looking_again_from_the_menu_looks_for_doubles_again() {
-    let mut screen = popup();
-    screen.app.closer.twins.insert('C', vec![]);
-    screen.app.close();
-    screen.open(true);
-    screen.press("Look again");
-    assert!(screen.app.closer.twins.is_empty());
 }
 
 #[test]
@@ -1831,7 +1836,7 @@ fn a_newer_look_waits_until_nobody_is_in_the_middle_of_the_older_one() {
     screen.app.get_ready();
     screen.settle();
     assert_eq!((seen(&screen, 'C'), screen.app.newer.len()), (Some(before), 1), "it's being used");
-    assert!(screen.has("Downloads"), "{:?}", screen.words());
+    assert!(screen.has("Holidays"), "{:?}", screen.words());
     screen.key(Key::Escape);
     screen.settle();
     if screen.app.panel.is_none() { screen.open(false) }
@@ -2041,7 +2046,7 @@ fn quitting_is_only_in_the_menu_of_the_icon() {
     assert!(!s.has("Quit") && s.has("Settings") && s.has("About"), "{:?}", s.words());
     let mut s = Screen::new(1.0);
     s.open(true);
-    assert!(s.has("Quit Tidy"), "{:?}", s.words());
+    assert!(s.has("Settings") && s.has("Quit"), "{:?}", s.words());
 }
 
 #[test]
@@ -2253,17 +2258,43 @@ fn a_hold_ends_when_the_popup_goes() {
 }
 
 #[test]
-fn a_folder_that_is_listed_twice_opens_only_where_it_was_pressed() {
+fn names_stay_readable_far_down() {
+    let parts = ["Users", "Sam", "Documents", "Studio work", "Mountain film 2026", "Second week of footage", "Evening shots", "Camera B", "Sorted"];
+    let inside = parts.join("/");
+    let files = [format!("{inside}/Ridge at sunset, long take 3.mov"), format!("{inside}/Ridge at sunset, long take 4.mov")];
     let mut screen = seeing(closer_page::View::Folders);
-    // The folder Windows is under what Windows takes, and among everything. Two lines that are one to the program are caught in every frame.
-    screen.press("Windows");
-    screen.press("Everything, by folder");
-    screen.app.panel.as_mut().unwrap().scroll = 9999.0;
+    let look = screen.app.looks.get_mut(&'C').unwrap();
+    let root = look.drive.root.clone();
+    look.drive = Drive::of(&[(files[0].as_str(), 3 << 30), (files[1].as_str(), 2 << 30)]);
+    look.drive.root = root;
+    look.games = vec![];
+    let all: Vec<PathBuf> = (0..look.drive.folders.len()).map(|at| look.drive.path(at)).collect();
+    screen.app.closer.inside.only_known(all.clone().into_iter());
+    screen.app.closer.inside.open_all(all.into_iter());
     screen.settle();
-    let there = |screen: &Screen| screen.words().iter().filter(|words| **words == "Windows").count();
-    assert!(there(&screen) >= 2, "{:?}", screen.words());
-    screen.press("Windows");
-    assert_eq!(screen.words().iter().filter(|words| **words == "System32").count(), 1, "{:?}", screen.words());
+    let list: Vec<&(String, Rect)> = screen.texts.iter().filter(|(_, place)| place.left() > 250.0 && place.left() < 450.0 && place.top() > 92.0 && place.top() < 480.0).collect();
+    let at = |words: &str| list.iter().find(|(t, _)| t == words).unwrap_or_else(|| panic!("{words}: {list:?}")).1;
+    // Each is further in than the one it's in.
+    for two in parts[..5].windows(2) { assert!(at(two[0]).left() + 5.0 < at(two[1]).left(), "{two:?}") }
+    // The two files can be told apart, as far down as they are.
+    for end in ["take 3.mov", "take 4.mov"] {
+        let (words, place) = list.iter().find(|(words, _)| words.starts_with("Ridg") && words.ends_with(&end[5..])).unwrap_or_else(|| panic!("{end}: {list:?}"));
+        assert!(words.contains('…') && place.right() < 455.0, "{words} {place}");
+    }
+}
+
+#[test]
+fn a_very_deep_folder_is_still_one_line_each() {
+    // Two lines that are one to the program are caught in every frame.
+    let mut screen = seeing(closer_page::View::Folders);
+    let all = &screen.app.looks[&'C'].drive;
+    let folders: Vec<PathBuf> = (0..all.folders.len()).map(|at| all.path(at)).collect();
+    screen.app.closer.inside.open_all(folders.into_iter());
+    for scroll in 0..30 {
+        screen.app.panel.as_mut().unwrap().scroll = scroll as f32 * 300.0;
+        screen.settle();
+    }
+    assert!(screen.app.panel.as_ref().unwrap().scroll > 300.0);
 }
 
 /// Whatever was written there can still be mended by hand.
@@ -2337,4 +2368,156 @@ fn the_log_starts_with_this_version() {
     let (version, line) = popup::links::newest(CHANGELOG).expect("CHANGELOG.md has no newest version");
     assert_eq!(version, VERSION, "CHANGELOG.md doesn't have this version yet");
     assert!(line.chars().count() <= 60 && !line.contains(['*', '`', '[', '#']), "{line}");
+}
+
+#[test]
+fn the_wheel_opens_the_settings_wherever_it_was() {
+    // While it's closed, over the popup, over its menu, and over the popup as it's going.
+    for before in 0..4 {
+        let mut s = popup();
+        if before > 0 {
+            s.open(before == 2);
+        }
+        if before == 3 {
+            s.app.close();
+        }
+        s.tell.send(Event::Middle).unwrap();
+        s.frame(Vec::new());
+        assert!(s.app.panel.is_some(), "{before}");
+        s.tell.send(Event::Shown).unwrap();
+        s.settle();
+        assert!(s.app.panel.is_some() && s.app.panel.as_ref().unwrap().section == Section::Settings, "{before}");
+        // Once more, and they stay on the page they're on.
+        s.app.panel.as_mut().unwrap().section = Section::About;
+        s.tell.send(Event::Middle).unwrap();
+        s.settle();
+        assert!(s.app.panel.is_some() && !(s.app.panel.as_ref().unwrap().section == Section::Settings), "{before}");
+    }
+}
+
+/// Where a block of the map with this name is.
+fn block(screen: &Screen, words: &str) -> Pos2 {
+    screen.texts.iter().find(|(t, place)| t == words && place.left() > 524.0 && place.top() > 64.0).unwrap_or_else(|| panic!("{words} isn't on the map: {:?}", screen.words())).1.center()
+}
+
+#[test]
+fn what_is_pressed_on_the_map_is_found_in_the_list() {
+    let mut screen = seeing(closer_page::View::Folders);
+    let holidays = PathBuf::from("C:/Users/sam/Videos/Holidays");
+    screen.click(block(&screen, "Holidays"));
+    assert_eq!(screen.app.closer.inside.line.as_ref(), Some(&holidays));
+    screen.line("Holidays");
+    assert!(screen.has("46 GB, 3 files") && screen.has("Hold to remove"), "{:?}", screen.words());
+    // Nothing went anywhere by that, and once more goes in.
+    assert!(screen.pc.removed.lock().unwrap().is_empty() && screen.app.panel.as_ref().unwrap().path.is_empty());
+    screen.click(block(&screen, "Holidays"));
+    for words in ["Users", "sam", "Videos", "lisbon.mkv"] { assert!(screen.has(words), "{words}: {:?}", screen.words()) }
+    assert!(screen.app.closer.inside.line.is_none());
+    // A file's second press has nowhere to go from its own folder, so it lets go.
+    for chosen in [true, false] {
+        screen.click(block(&screen, "lisbon.mkv"));
+        assert_eq!(screen.app.closer.inside.line.is_some(), chosen);
+    }
+}
+
+#[test]
+fn folders_on_the_way_in_are_closed_after_the_way_back() {
+    let in_list = |screen: &Screen, words: &str| screen.texts.iter().any(|(t, place)| t == words && place.top() > 64.0 && place.left() < 520.0);
+    // By two presses on a line, and by two on the map, which opens the list down to it.
+    for on_map in [false, true] {
+        let mut screen = seeing(closer_page::View::Folders);
+        for _ in 0..2 { let at = if on_map { block(&screen, "Holidays") } else { screen.line("Users") }; screen.click(at) }
+        if !on_map {
+            // Too slow for a double-click, so it only opened and closed.
+            assert!(screen.app.panel.as_ref().unwrap().path.is_empty() && !in_list(&screen, "sam"));
+            let at = screen.line("Users");
+            screen.double(at);
+        }
+        assert_eq!(screen.app.panel.as_ref().unwrap().path.len(), 1, "{on_map}");
+        screen.key(Key::Escape);
+        assert!(in_list(&screen, "Users") && in_list(&screen, "Windows") && !in_list(&screen, "sam"), "{on_map}: {:?}", screen.texts);
+    }
+    // What was opened to stay does.
+    let mut screen = seeing(closer_page::View::Folders);
+    for name in ["Users", "sam"] { screen.click(screen.line(name)) }
+    for _ in 0..2 { screen.click(block(&screen, "Holidays")) }
+    screen.key(Key::Escape);
+    assert!(in_list(&screen, "Videos") && !in_list(&screen, "Holidays"), "{:?}", screen.texts);
+    // Another press on the map takes back what the last one opened.
+    for name in ["Holidays", "2026"] { screen.click(block(&screen, name)) }
+    assert!(in_list(&screen, "2026") && !in_list(&screen, "Holidays"), "{:?}", screen.texts);
+}
+
+#[test]
+fn the_way_leads_back_to_every_folder() {
+    let mut screen = seeing(closer_page::View::Folders);
+    for _ in 0..2 { screen.click(block(&screen, "Holidays")) }
+    let crumb = |screen: &Screen, words: &str| screen.texts.iter().find(|(t, place)| t == words && place.top() < 50.0 && place.left() > 200.0).map(|(_, place)| place.center());
+    let at = crumb(&screen, "sam").unwrap();
+    screen.click(at);
+    assert!(crumb(&screen, "Videos").is_none() && screen.has("Pictures"), "{:?}", screen.words());
+    assert_eq!(screen.app.panel.as_ref().unwrap().path.len(), 1, "back from there isn't further in again");
+    screen.key(Key::Escape);
+    assert!(screen.has("189 GB free"), "{:?}", screen.words());
+    // From the map with the covers it's the same, and the first step shows every folder.
+    screen.app.see(closer_page::View::Map);
+    screen.settle();
+    screen.press("Videos");
+    let at = screen.texts.iter().filter(|(t, place)| t == "C:" && place.top() < 50.0).map(|(_, place)| place.center()).min_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+    screen.click(at);
+    assert!(screen.has("Program Files (x86)") && screen.has("189 GB free"), "{:?}", screen.words());
+}
+
+#[test]
+fn another_drive_can_be_picked_from_inside_a_folder() {
+    let mut screen = window(Section::Drives);
+    screen.press("Videos");
+    screen.press("D:");
+    let panel = screen.app.panel.as_ref().unwrap();
+    assert!(panel.letter == 'D' && panel.is_calm(), "{:?}", screen.words());
+}
+
+#[test]
+fn the_wheel_goes_in_and_out_on_the_map() {
+    let mut screen = seeing(closer_page::View::Folders);
+    let at = block(&screen, "Pictures");
+    let turn = |screen: &mut Screen, by: f32| {
+        screen.point(at);
+        screen.frame(vec![E::MouseWheel { source: egui::MouseWheelSource::Wheel, unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, by), modifiers: Default::default(), phase: egui::TouchPhase::Move }]);
+        screen.settle();
+    };
+    turn(&mut screen, 1.0);
+    assert_eq!(screen.app.panel.as_ref().unwrap().path.len(), 1, "{:?}", screen.words());
+    assert!(screen.has("Users"));
+    turn(&mut screen, -1.0);
+    assert!(screen.app.panel.as_ref().unwrap().path.is_empty());
+    // And out of everything there's nowhere to go.
+    turn(&mut screen, -1.0);
+    assert!(screen.app.panel.is_some() && screen.has("189 GB free"));
+}
+
+#[test]
+fn a_kind_can_be_lit_by_itself() {
+    let mut screen = seeing(closer_page::View::Folders);
+    screen.click(screen.line("Users"));
+    screen.press("Look inside");
+    for words in ["Videos", "Photos", "Other"] { assert!(screen.texts.iter().any(|(t, place)| t == words && place.top() > 490.0), "{words}: {:?}", screen.words()) }
+    screen.press("Photos");
+    assert!(screen.app.panel.as_ref().unwrap().path.len() == 1 && screen.pc.removed.lock().unwrap().is_empty());
+    // Escape lets go of that first.
+    screen.key(Key::Escape);
+    assert_eq!(screen.app.panel.as_ref().unwrap().path.len(), 1);
+    screen.key(Key::Escape);
+    assert!(screen.app.panel.as_ref().unwrap().path.is_empty());
+}
+
+#[test]
+fn folders_can_be_sorted_by_name() {
+    let mut screen = seeing(closer_page::View::Folders);
+    let order = |screen: &Screen| ["Program Files", "Program Files (x86)", "Users", "Windows"].map(|name| screen.line(name).y);
+    assert!(!order(&screen).is_sorted());
+    screen.press("Name");
+    assert!(order(&screen).is_sorted(), "{:?}", screen.texts);
+    screen.press("Size");
+    assert!(!order(&screen).is_sorted());
 }

@@ -347,6 +347,11 @@ impl Face {
         Self { picture: load(ctx, dots(face)), soft: soft(face).map(|soft| load(ctx, soft)), columns: columns(face, app) }
     }
 
+    /// Where its title would be too small to read. False if it has none in it, as it can be cut then.
+    pub fn only_colours(&self, painter: &Painter, rect: Rect, radius: CornerRadius) -> bool {
+        self.soft.as_ref().inspect(|soft| cover(painter, rect, radius, soft, Color32::from_gray(190))).is_some()
+    }
+
     /// How much memory it takes.
     pub fn takes(&self) -> usize { self.picture.byte_size() }
 }
@@ -463,7 +468,7 @@ pub fn coloured(painter: &Painter, rect: Rect, radius: f32, colour: Color32) {
 
 
 /// A texture that's made once.
-fn made(ctx: &egui::Context, name: &'static str, size: [usize; 2], dot: impl Fn(f32, f32) -> Color32) -> TextureHandle {
+pub fn made(ctx: &egui::Context, name: &'static str, size: [usize; 2], dot: impl Fn(f32, f32) -> Color32) -> TextureHandle {
     let id = Id::unique(("made", name));
     ctx.data(|d| d.get_temp::<TextureHandle>(id)).unwrap_or_else(|| {
         let part = |at: usize, of: usize| if of > 1 { at as f32 / (of - 1) as f32 } else { 0.0 };

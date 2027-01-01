@@ -66,7 +66,7 @@ pub enum Event {
     Keys,
     /// It never had the focus, and someone clicked beside it or another program came to the front.
     Beside,
-    /// The icon was clicked with the wheel. Nothing opens.
+    /// The icon was clicked with the wheel: the settings are wanted, and aren't open yet.
     Middle,
     /// Windows was locked, went to sleep, or was handed to someone else.
     Locked,
@@ -614,6 +614,16 @@ fn clicked(shell: &Shell, menu: bool) {
     open(shell, menu);
 }
 
+/// The icon was clicked with the wheel: straight to the settings, or to the front with them if they're open.
+fn wheeled(shell: &Shell) {
+    if SPREAD.load(Relaxed) {
+        shell.window.show();
+        return;
+    }
+    MENU.store(false, Relaxed);
+    (shell.tell)(Event::Middle);
+}
+
 fn open(shell: &Shell, menu: bool) {
     if SPREAD.load(Relaxed) {
         shell.window.show();
@@ -940,7 +950,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
             WM_MOUSEMOVE => crate::run::soon(),
             WM_LBUTTONUP => clicked(shell, false),
             WM_RBUTTONUP => clicked(shell, true),
-            WM_MBUTTONUP => (shell.tell)(Event::Middle),
+            WM_MBUTTONUP => wheeled(shell),
             _ => {}
         },
         OPEN => open(shell, w == 1),
@@ -1404,6 +1414,25 @@ pub(crate) mod tests {
         clicked(&Shell { window: popup, tell: Box::new(|_| {}), taskbar_created: 0 }, false);
         assert!(soon(|| !popup.visible()));
         assert!(soon(|| unsafe { GetForegroundWindow() } == before.hwnd()), "it stayed with a window that's gone");
+    }
+
+    #[test]
+    fn the_wheel_brings_open_settings_back_and_asks_for_them_otherwise() {
+        let _turn = TURN.lock();
+        let window = made_elsewhere("wheel", 1)[0];
+        let asked = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let heard = asked.clone();
+        let shell = Shell { window, tell: Box::new(move |event| heard.lock().unwrap().push(event)), taskbar_created: 0 };
+        unsafe {
+            SetWindowPos(window.hwnd(), ptr::null_mut(), 10, 10, 50, 50, SWP_SHOWWINDOW);
+            ShowWindow(window.hwnd(), SW_MINIMIZE);
+        }
+        SPREAD.store(true, Relaxed);
+        wheeled(&shell);
+        assert!(soon(|| window.visible() && unsafe { IsIconic(window.hwnd()) } == 0) && asked.lock().unwrap().is_empty());
+        SPREAD.store(false, Relaxed);
+        wheeled(&shell);
+        assert_eq!(*asked.lock().unwrap(), [Event::Middle]);
     }
 
     #[test]

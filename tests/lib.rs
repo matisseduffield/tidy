@@ -237,12 +237,37 @@ fn only_ones_own_things_can_be_removed() {
 }
 
 #[test]
-fn going_inside_skips_folders_with_only_one_thing() {
-    let made = made_up_drive();
-    let drive = scan::drive(&made.0, 4, &Progress::default()).unwrap();
-    let (at, tiles) = tidy::tiles::inside(&drive, Kind::Videos, 0);
-    assert!(drive.path(at).ends_with("Users/sam/Videos"));
-    assert_eq!(tiles.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["holiday.MKV"]);
+fn folders_are_drawn_inside_folders() {
+    use tidy::{nest::{Root, Thing, blocks, within}, scan::Drive};
+    let mut list: Vec<(String, u64)> = (1..400u64).map(|nth| (format!("Users/sam/Pictures/{}/{nth}.jpg", nth % 9), (nth % 50 + 1) << 20)).collect();
+    list.extend([("Users/sam/Videos/a.mkv", 30 << 30), ("Users/sam/Videos/Old/b.mkv", 9 << 30), ("Program Files (x86)/Steam/steamapps/common/Orbiter/x.pak", 60 << 30), ("Program Files (x86)/Steam/steamapps/common/Kart/y.pak", 8 << 30)].map(|(place, size)| (place.to_owned(), size)));
+    let drive = Drive::of(&list.iter().map(|(place, size)| (place.as_str(), *size)).collect::<Vec<_>>());
+    let games: std::collections::HashSet<usize> = drive.games().into_iter().collect();
+    let at = |place: &str| drive.find(&place.split('/').map(str::to_owned).collect::<Vec<_>>()).unwrap();
+    for (root, wide, high) in [(Root::Folder(0), 310.0, 416.0), (Root::Folder(at("Users/sam")), 620.0, 416.0), (Root::Kind(Kind::Games), 310.0, 416.0), (Root::Folder(at("Users/sam/Pictures")), 90.0, 50.0)] {
+        let all = blocks(&drive, &games, root, wide, high);
+        let inside = |a: [f32; 4], b: [f32; 4]| a[0] >= b[0] - 0.1 && a[1] >= b[1] - 0.1 && a[0] + a[2] <= b[0] + b[2] + 0.1 && a[1] + a[3] <= b[1] + b[3] + 0.1;
+        assert!(!all.is_empty() && all.iter().all(|block| inside(block.place, [0.0, 0.0, wide, high])), "{root:?}");
+        for (nth, a) in all.iter().enumerate() {
+            for b in &all[nth + 1..] {
+                let over = |at: usize| (a.place[at] + a.place[at + 2]).min(b.place[at] + b.place[at + 2]) - a.place[at].max(b.place[at]);
+                // Either one is in the other's frame, or they don't touch.
+                assert!(over(0) < 0.1 || over(1) < 0.1 || a.frame.is_some() && b.deep > a.deep && inside(b.place, a.place), "{root:?}: {a:?} {b:?}");
+            }
+        }
+        // A game is closed unless it's what's looked into.
+        assert!(all.iter().all(|block| !matches!(block.what, Thing::Folder(at) if games.contains(&at)) || block.frame.is_none()));
+    }
+    // Folders that hold only one other aren't drawn around each other, the games are right in the first.
+    let all = blocks(&drive, &games, Root::Folder(0), 620.0, 416.0);
+    assert!(all.iter().any(|block| block.what == Thing::Folder(at("Program Files (x86)/Steam/steamapps/common/Orbiter")) && block.deep == 1));
+    // Together they're always the whole.
+    for place in ["Users/sam", "Users/sam/Pictures/3", "Users/sam/Videos"] {
+        assert_eq!(within(&drive, Root::Folder(at(place))).iter().map(|(_, size, _)| size).sum::<u64>(), drive.folders[at(place)].total(), "{place}");
+    }
+    let found = within(&drive, Root::Kind(Kind::Videos));
+    assert_eq!(found[0].0, Thing::Folder(at("Users/sam/Videos")));
+    assert!(within(&Drive::of(&[]), Root::Folder(0)).is_empty() && blocks(&Drive::of(&[]), &games, Root::Kind(Kind::Photos), 310.0, 416.0).is_empty());
 }
 
 #[test]
@@ -441,26 +466,6 @@ fn settings_that_are_in_use_for_a_moment_are_waited_for() {
     let scanner = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(80)); drop(held) });
     assert_eq!(tidy::prefs::Prefs::load(&at).rest_days, 30);
     scanner.join().unwrap();
-}
-
-#[test]
-fn more_games_are_the_games_themselves() {
-    use tidy::{scan::Drive, tiles::{What, inside, more_games}};
-    const COMMON: &str = "Program Files (x86)/Steam/steamapps/common";
-    let mut list: Vec<(String, u64)> = [("Big", 500 << 30), ("Second", 300 << 30), ("Csgo Folder", 9 << 30), ("Small", 6 << 30), ("Tiny", 5 << 20)].map(|(name, size)| (format!("{COMMON}/{name}/a.pak"), size)).into();
-    // A few bytes of a game somewhere else.
-    list.push(("Games/Old/b.pak".into(), 3 << 20));
-    let drive = Drive::of(&list.iter().map(|(place, size)| (place.as_str(), *size)).collect::<Vec<_>>());
-    let names = |at: usize| drive.folders[at].name.clone();
-    let games: Vec<(usize, String)> = drive.games().into_iter().map(|at| (at, if names(at) == "Csgo Folder" { "Strike".into() } else { names(at) })).collect();
-    let tiles = more_games(&drive, &games);
-    assert_eq!(tiles.iter().map(|tile| tile.name.as_str()).collect::<Vec<_>>(), ["Strike", "Small"], "not those that are on the map already, by the names people know");
-    assert!(tiles.iter().all(|tile| matches!(tile.what, What::Game(_))));
-    assert!(more_games(&drive, &[]).is_empty());
-    // Those few bytes don't stop it going down to where the games are either.
-    let (at, tiles) = inside(&drive, Kind::Games, 0);
-    assert_eq!(names(at), "common");
-    assert_eq!(tiles[0].name, "Big");
 }
 
 /// Other systems and some programs make folders with a dot or a space at the end. Windows itself leaves that out when it's asked for one.

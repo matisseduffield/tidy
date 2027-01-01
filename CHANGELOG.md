@@ -1,5 +1,13 @@
 # What's new in Tidy
 
+## 0.12.0 · 1 January 2027
+Folders open as a list with a map beside it
+- Press something in the list or on the map, and it lights up in the other
+- The map draws folders inside folders, in a colour for each kind of file
+- The way to a folder is on top, and the mouse wheel goes in and out on the map
+- The icon's menu is only Settings and Quit, so "Open on" is gone from the settings
+- A middle click on the icon opens the settings
+
 ## 0.11.3 · 1 January 2027
 The popup says when clearing can't be undone
 - Before you hold to clear, it says if that's for good or goes to the Recycle Bin

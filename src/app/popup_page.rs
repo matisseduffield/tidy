@@ -7,21 +7,9 @@ const SAYS: f32 = 16.0;
 const RINGS: f32 = 156.0;
 const ROW: f32 = 54.0;
 const GAP: f32 = 8.0;
-const OPTION: f32 = 42.0;
-const BREAK: f32 = 13.0;
 const LINE: f32 = 42.0;
 
-#[derive(Clone, Copy)]
-enum Choice {
-    Update,
-    Again,
-    Window,
-    Settings,
-    Along,
-    Quit,
-}
-
-const CHOICES: [Option<Choice>; 6] = [Some(Choice::Again), Some(Choice::Window), Some(Choice::Settings), None, Some(Choice::Along), Some(Choice::Quit)];
+const MENU: [Choice; 2] = [Choice::Settings, Choice::Quit];
 
 /// How many rings are beside each other.
 fn across(many: usize) -> usize {
@@ -41,10 +29,7 @@ pub(super) fn drive_colour(at: usize, space: &Space) -> Color32 {
 impl App {
     pub(super) fn whole(&self) -> Vec2 {
         let inside = match self.page {
-            Page::Menu => {
-                let offer = if notice::offer(&self.updates).is_some() { OPTION } else { 0.0 };
-                offer + CHOICES.iter().map(|choice| if choice.is_some() { OPTION } else { BREAK }).sum::<f32>()
-            }
+            Page::Menu => return menu::size(&MENU, &self.updates) + Vec2::splat(2.0 * ROOM),
             Page::News => notice::PAGE - 2.0 * MARGIN,
             Page::Main => {
                 let many = self.spaces.len().clamp(1, 6);
@@ -180,67 +165,14 @@ impl App {
     }
 
     pub(super) fn menu(&mut self, ui: &mut egui::Ui, sheet: Rect) {
-        let mut top = sheet.top() + MARGIN;
-        let offer = notice::offer(&self.updates);
-        for choice in offer.is_some().then_some(Some(Choice::Update)).into_iter().chain(CHOICES) {
-            let Some(choice) = choice else {
-                let y = motion::near(ui.ctx(), top + BREAK / 2.0) + 0.5 / ui.ctx().pixels_per_point();
-                ui.painter().hline(sheet.left() + 18.0..=sheet.right() - 18.0, y, Stroke::new(1.0, white(20)));
-                top += BREAK;
-                continue;
-            };
-            let rect = Rect::from_min_size(pos2(sheet.left() + MARGIN, top), vec2(WIDTH - 2.0 * MARGIN, OPTION));
-            top += OPTION;
-            let (icon, words, on) = match choice {
-                Choice::Update => (Icon::Get, offer.as_deref().unwrap_or_default(), None),
-                Choice::Again => (Icon::Again, "Look again", None),
-                Choice::Window => (Icon::Drive, "Open Tidy", None),
-                Choice::Settings => (Icon::Sliders, "Settings", None),
-                Choice::Along => (Icon::Windows, "Start with Windows", Some(self.along)),
-                Choice::Quit => (Icon::Power, "Quit Tidy", None),
-            };
-            let answer = press(ui, rect, Id::unique(("choice", words)), words);
-            glow(ui.painter(), rect, 10.0, 18, near(ui.ctx(), &answer));
-            focused(ui.painter(), rect, 10.0, &answer);
-            sign(ui.painter(), rect.left_center() + vec2(23.0, 0.0), icon, 18.0, ICON);
-            write(ui.painter(), rect.left_center() + vec2(48.0, 0.0), words, bold(14.5), 180.0, TEXT);
-            if let Some(on) = on {
-                toggle(ui, rect.right_center() - vec2(27.0, 0.0), answer.id, on);
+        match menu::draw(ui, sheet, &MENU, &self.updates) {
+            None => {}
+            Some(menu::Pressed::Update) => {
+                self.page = Page::News;
+                platform::left_menu();
             }
-            if !answer.clicked() {
-                continue;
-            }
-            match choice {
-                Choice::Update => {
-                    self.updates.get();
-                    self.page = Page::News;
-                    platform::left_menu();
-                }
-                Choice::Again => {
-                    self.looks.clear();
-                    self.newer.clear();
-                    self.looked.clear();
-                    self.stop_readying();
-                    self.get_ready();
-                    self.closer.twins.clear();
-                    self.refresh(true);
-                    self.page = Page::Main;
-                    platform::left_menu();
-                }
-                Choice::Window => {
-                    let first = match self.prefs.first {
-                        First::Drives => window::Section::Drives,
-                        First::Clean => window::Section::Clean,
-                        First::Apps => window::Section::Apps,
-                        First::Startup => window::Section::Startup,
-                        First::Backup => window::Section::Backup,
-                    };
-                    self.open_window(first, None);
-                }
-                Choice::Settings => self.open_window(window::Section::Settings, None),
-                Choice::Along => self.flip_along(),
-                Choice::Quit => self.quit(),
-            }
+            Some(menu::Pressed::Of(Choice::Quit)) => self.quit(),
+            Some(menu::Pressed::Of(_)) => self.open_window(window::Section::Settings, None),
         }
     }
 }

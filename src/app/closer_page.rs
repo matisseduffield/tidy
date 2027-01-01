@@ -1,9 +1,11 @@
-//! Looking closer at a drive: every folder, kinds of files, the biggest ones, what's there twice, what nobody touched, and what grew.
+//! Looking closer at a drive: kinds of files, the biggest ones, what's there twice, what nobody touched, and what grew.
 
 use super::*;
+use folder_page::Crumb;
 use kinds::Kind as Sort;
-use tidy::{grew::{self, Grown}, listing::Entry, scan::Held, sift::{self, Order, Spot, Wish}, tiles, twins};
-use window::{Removal, TOP, rolled, sort_look};
+use tidy::nest::Root;
+use tidy::{grew::{self, Grown}, scan::Held, sift::{self, Order, Spot, Wish}, twins};
+use window::{TOP, rolled, sort_look};
 
 const DAY: u64 = 86_400;
 const STRIP: f32 = 62.0;
@@ -66,22 +68,6 @@ pub struct Group { pub size: u64, pub paths: Vec<PathBuf> }
 #[derive(Clone, Copy, Default)]
 pub struct Sums { many: u64, untouched: u64, grew: Option<i64> }
 
-/// A line in the list with every folder.
-#[derive(Clone)]
-struct Line { deep: usize, key: String, name: String, beside: String, size: u64, kind: Sort, what: What }
-
-#[derive(Clone, PartialEq)]
-enum What {
-    Drive,
-    Kind(Sort),
-    /// The rest of a kind, which can't be opened.
-    Rest,
-    /// Its place in the drive if it's big enough to be known, and the app of a game.
-    Folder(PathBuf, Option<usize>, bool),
-    File(PathBuf),
-    Waiting,
-}
-
 /// What this remembers between two frames.
 #[derive(Default)]
 pub struct Closer {
@@ -96,11 +82,7 @@ pub struct Closer {
     pub twins: HashMap<char, Vec<Group>>,
     pub hunting: Option<(char, Arc<Progress>, u64)>,
     pub sums: HashMap<char, Sums>,
-    open: HashSet<String>,
-    lists: HashMap<PathBuf, Option<Vec<Entry>>>,
-    lines: Option<Vec<Line>>,
-    /// The line that's selected, by its key.
-    pub line: Option<String>,
+    pub(super) inside: folder_page::Inside,
     pub month: bool,
     grown: Option<(bool, Vec<Grown>)>,
     /// How many are on their way to the Recycle Bin.
@@ -109,15 +91,13 @@ pub struct Closer {
 
 impl Closer {
     /// The lists are made again, as the drive isn't the same or not the same as it was.
-    pub fn renew(&mut self) { (self.rows, self.untouched, self.lines, self.grown) = (None, None, None, None) }
+    pub fn renew(&mut self) { (self.rows, self.untouched, self.grown) = (None, None, None); self.inside.renew() }
 
     /// Another drive: nothing that was opened or picked is on it.
     pub fn leave(&mut self) {
         self.renew();
         self.picked.clear();
-        self.open.clear();
-        self.lists.clear();
-        self.line = None;
+        self.inside = Default::default();
     }
 
     /// A file or a whole folder isn't there any more, so what was the same as something in it may be the only one now.
@@ -166,7 +146,7 @@ pub(super) fn place(parts: &[String]) -> String {
 }
 
 /// The names below the drive.
-fn parts_of(path: &Path, root: &Path) -> Vec<String> {
+pub(super) fn parts_of(path: &Path, root: &Path) -> Vec<String> {
     path.strip_prefix(root).map(|rest| rest.components().map(|part| part.as_os_str().to_string_lossy().into_owned()).collect()).unwrap_or_default()
 }
 
@@ -203,7 +183,7 @@ fn ending_look(ending: &str) -> (&'static str, Color32) {
 }
 
 /// How much of something there is, against the most there is.
-fn meter(painter: &Painter, left: Pos2, wide: f32, part: f32, ink: Color32) {
+pub(super) fn meter(painter: &Painter, left: Pos2, wide: f32, part: f32, ink: Color32) {
     let track = Rect::from_min_size(left - vec2(0.0, 3.0), vec2(wide, 6.0));
     painter.rect_filled(track, round(3.0), white(20));
     if part > 0.0 { painter.rect_filled(track.with_max_x(track.left() + (wide * part.min(1.0)).max(6.0)), round(3.0), ink); }
@@ -249,11 +229,11 @@ pub(super) fn type_in(ui: &egui::Ui, field: Rect, id: Id, typed: &mut String, hi
 }
 
 /// What was pressed at the top of the page.
-pub(super) enum Top { Drive(usize), View(View), Again, Back }
+pub(super) enum Top { Drive(usize), View(View), Again, Back, Go(Root) }
 
 impl App {
     /// The title and the switches at its right.
-    pub(super) fn drives_top(&self, ui: &egui::Ui, room: Rect, space: &Space, on: usize, view: View, deeper: Option<&str>, known: bool) -> Option<Top> {
+    pub(super) fn drives_top(&self, ui: &egui::Ui, room: Rect, space: &Space, on: usize, view: View, deeper: Option<&[Crumb]>, known: bool) -> Option<Top> {
         let mut top = None;
         let names: Vec<String> = self.spaces.iter().map(|space| format!("{}:", space.letter)).collect();
         let mut end = pos2(room.right() - 32.0, 33.0);
@@ -262,9 +242,13 @@ impl App {
             if let Some(at) = segments(ui, end, "drive", &words, on).filter(|at| *at != on) { top = Some(Top::Drive(at)) }
             end.x -= segments_width(ui, &words) + 10.0;
         }
-        if !view.is_whole() || deeper.is_some() {
+        if let Some(crumbs) = deeper {
+            if icon_button(ui, pos2(room.left() + 10.0, 33.0), 30.0, Icon::Left, "Back").clicked() { return Some(Top::Back) }
+            return folder_page::way(ui, pos2(room.left() + 32.0, 33.0), end.x - 12.0, crumbs).map(Top::Go).or(top);
+        }
+        if !view.is_whole() {
             if icon_button(ui, pos2(room.left() + 10.0, 33.0), 30.0, Icon::Left, "Back").clicked() { top = Some(Top::Back) }
-            write(ui.painter(), pos2(room.left() + 34.0, 33.0), deeper.unwrap_or(view.look().1), bold(20.0), 230.0, TEXT);
+            write(ui.painter(), pos2(room.left() + 34.0, 33.0), view.look().1, bold(20.0), 230.0, TEXT);
             return top;
         }
         if known && let Some(view) = ways(ui, end, view) { top = Some(Top::View(view)) }
@@ -327,10 +311,11 @@ impl App {
         let Some(panel) = &mut self.panel else { return };
         if panel.close.is_whole() { panel.before = panel.close }
         panel.close = view;
+        panel.path.clear();
         let letter = panel.letter;
         panel.turn(&ctx);
         self.closer.picked.clear();
-        self.closer.line = None;
+        self.closer.inside.begin();
         if view == View::Twins { self.hunt(letter) }
         // So that someone can start typing.
         if view == View::Biggest { ctx.memory_mut(|memory| memory.request_focus(Id::unique("sifting"))) }
@@ -429,14 +414,14 @@ impl App {
             size += had;
             self.closer.picked.remove(&path);
             self.closer.gone(letter, &path);
-            if let Some(above) = path.parent() { self.closer.lists.remove(above); }
+            self.closer.inside.forget(&path);
             if let Some(look) = self.looks.get_mut(&letter) {
                 let parts = parts_of(&path, &look.drive.root);
                 look.drive.gone(&parts, had);
                 look.games.retain(|game| look.drive.folders[game.at].total() > 0);
             }
         }
-        self.closer.line = None;
+        self.closer.inside.line = None;
         // The tiles are in another order now, and what was asked about would be another one.
         if let Some(panel) = self.panel.as_mut().filter(|panel| panel.section == window::Section::Drives) { (panel.selected, panel.sure) = (None, false) }
         self.add_up(letter);
@@ -481,18 +466,17 @@ impl App {
 
     pub(super) fn closer_page(&mut self, ui: &egui::Ui, room: Rect, view: View, letter: char) {
         match view {
-            View::Folders => self.folders_page(ui, room, letter),
             View::Kinds => self.kinds_page(ui, room, letter),
             View::Biggest => self.biggest_page(ui, room, letter),
             View::Twins => self.twins_page(ui, room, letter),
             View::Untouched => self.untouched_page(ui, room, letter),
             View::Grew => self.grew_page(ui, room, letter),
-            View::Map => {}
+            View::Map | View::Folders => {}
         }
     }
 
     /// The part of a list that can be seen: its rows from the first to the last, and where the first one is.
-    fn window_of(&mut self, ui: &egui::Ui, list: Rect, many: usize, high: f32) -> (std::ops::Range<usize>, f32) {
+    pub(super) fn window_of(&mut self, ui: &egui::Ui, list: Rect, many: usize, high: f32) -> (std::ops::Range<usize>, f32) {
         let Some(panel) = &mut self.panel else { return (0..0, 0.0) };
         let all = many as f32 * high + 10.0;
         let at = roll(ui, rolled(), &mut panel.scroll, list, all, high);
@@ -732,228 +716,6 @@ impl App {
                 self.closer.picked.extend(twins::extra(&group.paths).into_iter().map(|at| (group.paths[at].clone(), group.size)));
             }
             self.sound(Sound::Tick);
-        }
-    }
-
-    // ------------------------------------------------------------ every folder
-
-    /// Asks what's in a folder, unless that's known.
-    fn open_folder(&mut self, path: &Path, at: Option<usize>, letter: char) {
-        if self.closer.lists.contains_key(path) { return }
-        self.closer.lists.insert(path.to_owned(), None);
-        let known = at.and_then(|at| Some(&self.looks.get(&letter)?.drive).map(|drive| drive.folders[at].inside.iter().map(|&i| drive.folders[i].name.clone()).collect())).unwrap_or_default();
-        let path = path.to_owned();
-        self.aside(move |machine| { let list = machine.list(&path, &known); News::Listed(path, list) });
-    }
-
-    pub(super) fn listed(&mut self, path: PathBuf, list: Vec<Entry>) {
-        // Only if someone still waits for it.
-        if let Some(there @ None) = self.closer.lists.get_mut(&path) { *there = Some(list); self.closer.lines = None }
-    }
-
-    fn lines(&mut self, letter: char) -> Vec<Line> {
-        let mut ask = vec![];
-        let Some(look) = self.looks.get(&letter) else { return vec![] };
-        let drive = &look.drive;
-        let mut lines = vec![];
-        // A folder can be in the list twice, under what it holds and among everything: what it's under tells them apart.
-        let key = |above: &Line, path: &Path| format!("{} {}", above.key, path.display());
-        let folder = |above: &Line, at: usize, name: String, size: u64, kind: Sort, beside: String, game: bool| {
-            let path = drive.path(at);
-            Line { deep: above.deep + 1, key: key(above, &path), name, beside, size, kind, what: What::Folder(path, Some(at), game) }
-        };
-        let mut kinds_now: Vec<Sort> = kinds::ALL.into_iter().filter(|kind| drive.folders[0].sizes[*kind as usize] >= 1 << 20).collect();
-        kinds_now.sort_by_key(|kind| std::cmp::Reverse(drive.folders[0].sizes[*kind as usize]));
-        // What's still to be put in the list, the next one last.
-        let mut left: Vec<Line> = kinds_now.into_iter().map(|kind| Line { deep: 0, key: format!("kind {}", kind.name()), name: kind.name().into(), beside: String::new(), size: drive.folders[0].sizes[kind as usize], kind, what: What::Kind(kind) }).collect();
-        left.push(Line { deep: 0, key: "drive".into(), name: "Everything, by folder".into(), beside: String::new(), size: drive.folders[0].total(), kind: Sort::Other, what: What::Drive });
-        left.reverse();
-        while let Some(line) = left.pop() {
-            let deep = line.deep + 1;
-            if self.closer.open.contains(&line.key) {
-                let mut below = vec![];
-                let mut within = |path: &Path, at: Option<usize>, below: &mut Vec<Line>| {
-                    let Some(list) = self.closer.lists.get(path).and_then(Option::as_ref) else {
-                        ask.push((path.to_owned(), at));
-                        below.push(Line { deep, key: format!("wait {}", line.key), name: "Looking".into(), beside: String::new(), size: 0, kind: line.kind, what: What::Waiting });
-                        return;
-                    };
-                    let parts = parts_of(path, &drive.root);
-                    let known: HashMap<&str, usize> = at.map(|at| drive.folders[at].inside.iter().map(|&i| (drive.folders[i].name.as_str(), i)).collect()).unwrap_or_default();
-                    for entry in list {
-                        let own = path.join(&entry.name);
-                        let at = known.get(entry.name.as_str()).copied();
-                        let mut names = parts.clone();
-                        names.push(entry.name.clone());
-                        let place = kinds::of_folder(if entry.folder { &names } else { &parts });
-                        let kind = place.unwrap_or_else(|| match at {
-                            // What there's most of in it.
-                            Some(at) => kinds::ALL.into_iter().max_by_key(|kind| drive.folders[at].sizes[*kind as usize]).unwrap_or(Sort::Other),
-                            None => kinds::of_file(&entry.name),
-                        });
-                        let size = at.map_or(entry.room, |at| drive.folders[at].total());
-                        below.push(Line { deep, key: key(&line, &own), name: entry.name.clone(), beside: String::new(), size, kind, what: if entry.folder { What::Folder(own, at, false) } else { What::File(own) } });
-                    }
-                    below.sort_by_key(|line| std::cmp::Reverse(line.size));
-                };
-                match &line.what {
-                    What::Kind(kind) => {
-                        let (places, rest) = tiles::places(drive, *kind);
-                        for at in places {
-                            let game = look.games.iter().find(|game| game.at == at);
-                            let mut above = drive.parts(at);
-                            above.pop();
-                            let name = game.map_or_else(|| drive.folders[at].name.clone(), |game| game.name.clone());
-                            below.push(folder(&line, at, name, drive.folders[at].total(), *kind, if game.is_some() || above.is_empty() { String::new() } else { place(&above) }, game.is_some()));
-                        }
-                        if rest >= 10 << 20 { below.push(Line { deep, key: format!("rest {}", kind.name()), name: "Here and there".into(), beside: String::new(), size: rest, kind: *kind, what: What::Rest }) }
-                    }
-                    What::Drive => within(&drive.root, Some(0), &mut below),
-                    What::Folder(path, at, _) => within(path, *at, &mut below),
-                    _ => {}
-                }
-                left.extend(below.into_iter().rev());
-            }
-            lines.push(line);
-        }
-        for (path, at) in ask { self.open_folder(&path, at, letter) }
-        lines
-    }
-
-    fn folders_page(&mut self, ui: &egui::Ui, room: Rect, letter: char) {
-        let ctx = ui.ctx().clone();
-        let list = Rect::from_min_max(pos2(room.left(), TOP), pos2(room.right(), WINDOW.y - window::EDGE - STRIP - 12.0));
-        card(ui.painter(), list);
-        let lines = match self.closer.lines.take() { Some(lines) => lines, None => self.lines(letter) };
-        let most = lines.iter().filter(|line| line.deep == 0 && line.what != What::Drive).map(|line| line.size).max().unwrap_or(1).max(1);
-        let (seen, mut y) = self.window_of(ui, list, lines.len(), ROW);
-        let inside = part(ui, list);
-        let mut pressed = None;
-        for (nth, line) in lines[seen].iter().enumerate() {
-            let there = enter(self.entering, nth);
-            let rect = Rect::from_min_size(pos2(list.left() + 5.0, y + 8.0 * (1.0 - there)), vec2(list.width() - 10.0, ROW));
-            y += ROW;
-            let id = Id::unique(("line", &line.key));
-            // What was just opened comes in on its own.
-            let fresh = motion::follow(&ctx, id.with("there"), 1.0, motion::QUICK);
-            let mut painter = inside.painter().clone();
-            painter.multiply_opacity(there * fresh);
-            let left = rect.left() + 14.0 + (line.deep.min(9)) as f32 * 22.0;
-            if line.what == What::Waiting {
-                spinner(&inside, pos2(left + 36.0, rect.center().y), 16.0, QUIET);
-                continue;
-            }
-            let bar = rect.shrink2(vec2(0.0, 1.0));
-            let answer = press(&inside, bar, id, &line.name);
-            let on = motion::turn(&ctx, id.with("on"), self.closer.line.as_ref() == Some(&line.key), motion::QUICK);
-            glow(&painter, bar, 9.0, 26, on.max(0.5 * near(&ctx, &answer)));
-            focused(&painter, bar, 9.0, &answer);
-            let opens = matches!(line.what, What::Drive | What::Kind(_) | What::Folder(..));
-            if opens {
-                let open = motion::turn(&ctx, id.with("open"), self.closer.open.contains(&line.key), motion::QUICK);
-                let mut one = painter.clone();
-                one.multiply_opacity(1.0 - open);
-                draw(&one, pos2(left, rect.center().y), Icon::Right, 12.0, 1.7, QUIET);
-                let mut other = painter.clone();
-                other.multiply_opacity(open);
-                draw(&other, pos2(left, rect.center().y), Icon::Expand, 12.0, 1.7, TEXT);
-            }
-            let picture = Rect::from_center_size(pos2(left + 26.0, rect.center().y), Vec2::splat(25.0));
-            let art = match &line.what {
-                What::Folder(_, Some(at), true) => self.looks.get(&letter).and_then(|look| look.games.iter().find(|game| game.at == *at)).and_then(|game| game.texture.as_ref()),
-                _ => None,
-            };
-            let icon = match line.what {
-                What::Drive => Icon::Drive,
-                What::Kind(kind) => sort_look(kind).0,
-                What::Folder(_, _, true) => Icon::Game,
-                What::Folder(..) => Icon::Folder,
-                What::Rest => Icon::Files,
-                _ => file_look(&line.name, line.kind),
-            };
-            match art { Some(art) => game_cover(&painter, picture, picture.size(), round(7.0), art, 1.0, 0.0), None => sign(&painter, picture.center(), icon, 18.0, ICON) }
-            const METER: f32 = 150.0;
-            let end = rect.right() - 14.0;
-            let from = picture.right() + 11.0;
-            let words = write(&painter, pos2(from, rect.center().y), &line.name, if line.deep == 0 { bold(13.5) } else { medium(13.5) }, end - 82.0 - METER - from - 14.0, TEXT);
-            if !line.beside.is_empty() { write(&painter, pos2(words.right() + 9.0, rect.center().y + 0.5), &line.beside, medium(12.0), (end - 82.0 - METER - words.right() - 24.0).max(1.0), QUIET) ; }
-            let ink = if line.what == What::Drive { VIOLET } else { sort_look(line.kind).1 };
-            meter(&painter, pos2(end - 78.0 - METER, rect.center().y), METER, line.size as f32 / most as f32 * there, ink);
-            write_to(&painter, pos2(end, rect.center().y), &kinds::size(line.size), medium(13.0), 74.0, QUIET.lerp_to_gamma(TEXT, 0.35));
-            if answer.clicked() { pressed = Some((line.key.clone(), opens, rect.bottom() > list.bottom() - 2.0 * ROW)) }
-        }
-        let chosen = self.closer.line.as_ref().and_then(|key| lines.iter().find(|line| line.key == *key)).cloned();
-        self.closer.lines.get_or_insert(lines);
-        if let Some((key, opens, low)) = pressed {
-            if opens {
-                if !self.closer.open.remove(&key) {
-                    self.closer.open.insert(key.clone());
-                    // Nobody would see what's below the edge.
-                    if low && let Some(panel) = &mut self.panel { panel.scroll += 3.0 * ROW }
-                }
-                self.closer.lines = None;
-            }
-            self.closer.line = Some(key);
-            if let Some(panel) = &mut self.panel { panel.sure = false }
-            self.sound(Sound::Tick);
-        }
-        match chosen.and_then(|line| match &line.what { What::Folder(path, ..) | What::File(path) => Some((path.clone(), line)), _ => None }) {
-            Some((path, line)) => self.line_strip(ui, room, letter, &line, path),
-            None => if let Some(view) = self.finds(ui, room, letter) { self.see(view) },
-        }
-    }
-
-    /// Whether this may go from the list, and how.
-    fn line_removal(&self, letter: char, line: &Line, path: &Path) -> Option<Removal> {
-        let look = self.looks.get(&letter)?;
-        if self.spaces.iter().any(|space| space.letter == letter && space.loose) { return None }
-        if let What::Folder(_, Some(at), true) = &line.what {
-            return Some(Removal::Uninstall(look.games.iter().find(|game| game.at == *at)?.game.as_ref().map(|game| game.app)));
-        }
-        let parts = parts_of(path, &look.drive.root);
-        if parts.is_empty() || !tiles::may_remove(&parts) { return None }
-        if let What::Folder(_, Some(at), _) = &line.what {
-            let sizes = &look.drive.folders[*at].sizes;
-            if [Sort::Games, Sort::Apps, Sort::Windows].iter().any(|kind| sizes[*kind as usize] > 0) || look.drive.has_copies(*at) { return None }
-        }
-        Some(Removal::Bin(path.to_owned(), Taken { letter, at: 0, file: None }))
-    }
-
-    fn line_strip(&mut self, ui: &egui::Ui, room: Rect, letter: char, line: &Line, path: PathBuf) {
-        let rect = Rect::from_min_size(pos2(room.left(), WINDOW.y - window::EDGE - STRIP), vec2(room.width(), STRIP));
-        card(ui.painter(), rect);
-        let removal = self.line_removal(letter, line, &path);
-        let root = self.looks.get(&letter).map(|look| look.drive.root.clone()).unwrap_or_default();
-        let mut parts = parts_of(&path, &root);
-        parts.pop();
-        let left = rect.left_center() + vec2(18.0, 0.0);
-        let end = rect.right_center() - vec2(14.0, 0.0);
-        let words = |first: &str, second: &str| {
-            write(ui.painter(), left - vec2(0.0, 9.5), first, bold(14.5), 330.0, TEXT);
-            write(ui.painter(), left + vec2(0.0, 10.0), second, medium(12.5), 330.0, QUIET);
-        };
-        if self.closer.going {
-            words("Moving", "This can take a moment");
-            return spinner(ui, end - vec2(14.0, 0.0), 22.0, TEXT);
-        }
-        let mut x = end.x;
-        let mut spot = |words: &str| { let wide = button_width(ui, words, false); x -= wide; let rect = Rect::from_min_size(pos2(x, end.y - 17.0), vec2(wide, 34.0)); x -= 8.0; rect };
-        let (mut done, mut says) = (false, None);
-        if let Some(removal) = &removal {
-            let near;
-            (done, near) = hold(ui, spot(window::REMOVE), Id::unique("remove"), window::REMOVE, Kind::Danger, held_for(removal), true);
-            says = near.then(|| removal.says().to_owned());
-        }
-        if button(ui, spot("Show"), Id::unique("show"), "Show", None, Kind::Quiet, true) { self.machine.show(&path) }
-        words(&line.name, &says.unwrap_or_else(|| format!("{}, {}", kinds::size(line.size), place(&parts))));
-        match removal.filter(|_| done) {
-            Some(Removal::Uninstall(app)) => self.machine.uninstall(app),
-            Some(Removal::Bin(path, _)) => {
-                self.closer.going = true;
-                let size = line.size;
-                self.aside(move |machine| { let end = machine.recycle(&path); News::Gone(letter, vec![(path, size, end)]) });
-            }
-            None => {}
         }
     }
 

@@ -5,6 +5,11 @@
 pub fn squares(sizes: &[u64], wide: f32, high: f32) -> Vec<[f32; 4]> {
     let all = sizes.iter().sum::<u64>().max(1) as f32;
     let shares: Vec<f32> = sizes.iter().map(|size| (*size as f32 / all).max(0.028)).collect();
+    exactly(&shares, wide, high)
+}
+
+/// The same, with each getting its share and no more. These go from big to small too.
+pub fn exactly(shares: &[f32], wide: f32, high: f32) -> Vec<[f32; 4]> {
     let scale = wide * high / shares.iter().sum::<f32>().max(f32::MIN_POSITIVE);
     let areas: Vec<f32> = shares.iter().map(|share| share * scale).collect();
     let (mut x, mut y, mut w, mut h) = (0.0, 0.0, wide, high);

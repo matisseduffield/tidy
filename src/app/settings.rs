@@ -221,9 +221,6 @@ impl App {
             if rows.switch(Icon::Windows, "Start with Windows", &mut { self.along }) {
                 self.flip_along();
             }
-            if let Some(first) = choose(rows, Icon::Screen, "Open on", &[(First::Drives, "Drives"), (First::Clean, "Clean up"), (First::Apps, "Apps"), (First::Startup, "Startup"), (First::Backup, "Backup")], self.prefs.first) {
-                self.prefs.first = first;
-            }
             if let Some(loud) = choose(rows, Icon::Speaker, "Sounds", &[(0, "Off"), (35, "Soft"), (80, "Normal")], self.prefs.sounds) {
                 self.prefs.sounds = loud;
             }

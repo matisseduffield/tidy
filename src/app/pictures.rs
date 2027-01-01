@@ -263,7 +263,7 @@ fn pictures() {
             screen.wait(0.5);
             save("a4 held", &screen);
             let mut screen = popup(true);
-            screen.point(screen.place("Open Tidy"));
+            screen.point(screen.place("Settings"));
             save("a3 menu", &screen);
         });
         s.spawn(|| {
@@ -372,9 +372,9 @@ fn pictures() {
                 save(name, &screen);
                 match view {
                     View::Folders => {
-                        for words in ["Games", "Videos", "Videos", "Holidays"] { screen.press(words) }
+                        for words in ["Users", "sam", "Videos", "Holidays"] { screen.click(screen.line(words)) }
                         save("m1b opened", &screen);
-                        screen.press("alps.mkv");
+                        screen.click(screen.line("alps.mkv"));
                         save("m1c file", &screen);
                     }
                     View::Biggest => {
@@ -470,6 +470,32 @@ fn only_the_map() {
             save("c2 other drive", &screen);
             screen.press("More games");
             save("c2b more games", &screen);
+        });
+        s.spawn(|| {
+            let mut screen = window(Section::Drives);
+            screen.app.see(closer_page::View::Folders);
+            screen.settle();
+            save("m1 folders", &screen);
+            for words in ["Users", "sam", "Videos", "Holidays"] { screen.click(screen.line(words)) }
+            save("m1b opened", &screen);
+            screen.click(screen.line("alps.mkv"));
+            save("m1c file", &screen);
+            screen.click(screen.line("Videos"));
+            screen.press("Look inside");
+            save("m1d inside", &screen);
+            screen.point(screen.place("birthday.mov"));
+            screen.wait(0.5);
+            save("m1e pointed", &screen);
+        });
+        s.spawn(|| {
+            let mut screen = window(Section::Drives);
+            screen.app.see(closer_page::View::Folders);
+            screen.settle();
+            screen.click(screen.line("Users"));
+            screen.press("Look inside");
+            save("m1f users", &screen);
+            screen.press("Photos");
+            save("m1g only photos", &screen);
         });
     });
 }
@@ -590,4 +616,108 @@ fn only_the_cleaning() {
     }
     screen.press("Every week");
     save("s3 every week", &screen);
+}
+
+/// A drive that's as full as a real one: `TIDY_PICTURES=<folder> cargo test only_a_full_drive -- --ignored`
+#[test]
+#[ignore = "only when pictures are wanted"]
+fn only_a_full_drive() {
+    use tidy::nest::Root;
+    let folder = PathBuf::from(std::env::var_os("TIDY_PICTURES").expect("TIDY_PICTURES says where they go"));
+    let save = |name: &str, screen: &Screen| screen.paper.draw(&screen.ctx, screen.size(), 2.0, WALL).save(folder.join(format!("{name}.png"))).unwrap();
+    let mut files: Vec<(String, u64)> = vec![("pagefile.sys".into(), 22 << 30), ("Windows/System32/all.dll".into(), 9 << 30), ("Program Files/Common Files/shared.dll".into(), 3 << 30)];
+    let mut next = 7u64;
+    let mut size = |most: u64| { next = next.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); ((next >> 40) % (most << 10)).pow(2) / (most << 10) * (1 << 20) + (2 << 20) };
+    for (place, ending, many, most) in [
+        ("Users/Sam/Videos/Holidays 2026", "mp4", 14, 14), ("Users/Sam/Videos/Holidays 2025", "mp4", 9, 9), ("Users/Sam/Videos/Captures", "mkv", 30, 6), ("Users/Sam/Videos/Birthday", "mov", 4, 5),
+        ("Users/Sam/Pictures/2026", "raw", 160, 1), ("Users/Sam/Pictures/2025", "raw", 90, 1), ("Users/Sam/Pictures/Old phone", "jpg", 60, 1),
+        ("Users/Sam/Documents/Studio work/Drafts", "psd", 40, 2), ("Users/Sam/Documents/Studio work/Final", "psd", 12, 2), ("Users/Sam/Documents/School", "pdf", 30, 1), ("Users/Sam/Downloads", "zip", 22, 6),
+        ("Users/Sam/AppData/Local/Browser/Cache", "bin", 50, 1), ("Users/Sam/AppData/Local/Packages", "dat", 30, 1), ("Users/Sam/AppData/Roaming/Chat", "dat", 12, 1),
+        ("Program Files/Studio", "dll", 25, 3), ("Program Files/Cutter/Effects", "dll", 40, 1), ("Program Files/Cutter/Fonts", "dll", 15, 1), ("Windows/WinSxS", "dll", 80, 1), ("Windows/Installer", "msi", 20, 2),
+    ] {
+        for nth in 1..=many { files.push((format!("{place}/{} {nth}.{ending}", ["Evening", "Lake", "Garden", "Final cut", "Harbour", "Sketch"][nth % 6]), size(most))) }
+    }
+    let files: Vec<(&str, u64)> = files.iter().map(|(name, size)| (name.as_str(), *size)).collect();
+    let mut screen = Screen::new(2.0);
+    screen.window(window::Section::Drives);
+    let look = screen.app.looks.get_mut(&'C').unwrap();
+    let mut drive = Drive::of(&files);
+    drive.root = look.drive.root.clone();
+    (look.drive, look.games) = (drive, vec![]);
+    let all: Vec<PathBuf> = (0..look.drive.folders.len()).map(|at| look.drive.path(at)).collect();
+    screen.app.closer.inside.only_known(all.into_iter());
+    screen.app.add_up('C');
+    screen.app.see(closer_page::View::Folders);
+    screen.settle();
+    save("f1 all", &screen);
+    let at = |screen: &Screen, parts: &[&str]| Root::Folder(screen.app.looks[&'C'].drive.find(&parts.iter().map(|part| (*part).to_owned()).collect::<Vec<_>>()).unwrap());
+    for (name, parts) in [("f2 sam", &["Users", "Sam"][..]), ("f3 pictures", &["Users", "Sam", "Pictures"]), ("f4 deep", &["Users", "Sam", "Documents", "Studio work", "Drafts"])] {
+        let root = at(&screen, parts);
+        screen.app.go_in(root, None);
+        screen.settle();
+        save(name, &screen);
+    }
+    screen.app.see(closer_page::View::Map);
+    screen.settle();
+    screen.app.go_in(Root::Kind(kinds::Kind::Videos), None);
+    screen.settle();
+    save("f5 videos", &screen);
+    screen.app.see(closer_page::View::Folders);
+    screen.settle();
+    for words in ["Videos", "Captures"] { screen.click(screen.texts.iter().find(|(t, place)| t == words && place.left() > 524.0 && place.top() > 64.0).unwrap().1.center()) }
+    screen.frame(vec![egui::Event::PointerGone]);
+    screen.settle();
+    save("f6 picked", &screen);
+}
+
+/// Folders many levels down, with long names: `TIDY_PICTURES=<folder> cargo test only_deep_folders -- --ignored`
+#[test]
+#[ignore = "only when pictures are wanted"]
+fn only_deep_folders() {
+    use tidy::nest::Root;
+    let folder = PathBuf::from(std::env::var_os("TIDY_PICTURES").expect("TIDY_PICTURES says where they go"));
+    let save = |name: &str, screen: &Screen| screen.paper.draw(&screen.ctx, screen.size(), 2.0, WALL).save(folder.join(format!("{name}.png"))).unwrap();
+    const GB: u64 = 1 << 30;
+    let work = "Users/Sam/Documents/Studio work/Mountain film 2026/Footage from the second week/Camera B, evening shots";
+    let named: Vec<(String, u64)> = [
+        (format!("{work}/Ridge at sunset, long take 3.mov"), 21), (format!("{work}/Ridge at sunset, long take 4.mov"), 16), (format!("{work}/Lake.mov"), 9),
+        (format!("{work}/Sound recordings, unsorted/Wind on the ridge, third try.wav"), 7), (format!("{work}/Sound recordings, unsorted/Boots on gravel.wav"), 4),
+        ("Users/Sam/Documents/Studio work/Mountain film 2026/Footage from the second week/Camera A/Crossing the river.mov".into(), 19),
+        ("Users/Sam/Documents/Studio work/Mountain film 2026/Footage from the first week/Arrival.mov".into(), 24),
+        ("Users/Sam/Documents/Studio work/Mountain film 2026/Drafts to send/Draft 7 with music.mp4".into(), 8),
+        ("Users/Sam/Documents/Studio work/Harbour film 2025/Final version for the festival.mp4".into(), 18),
+        ("Users/Sam/Documents/School/Scans of old notebooks.pdf".into(), 5), ("Users/Sam/Pictures/2026/Evening.raw".into(), 30), ("Users/Sam/Downloads/Setup.zip".into(), 14),
+        ("Program Files/Studio/studio.dll".into(), 40), ("Windows/System32/all.dll".into(), 28),
+    ].into_iter().map(|(name, size)| (name, size * GB)).collect();
+    let files: Vec<(&str, u64)> = named.iter().map(|(name, size)| (name.as_str(), *size)).collect();
+    let mut screen = Screen::new(2.0);
+    screen.window(window::Section::Drives);
+    let look = screen.app.looks.get_mut(&'C').unwrap();
+    let mut drive = Drive::of(&files);
+    drive.root = look.drive.root.clone();
+    (look.drive, look.games) = (drive, vec![]);
+    let all: Vec<PathBuf> = (0..look.drive.folders.len()).map(|at| look.drive.path(at)).collect();
+    screen.app.closer.inside.only_known(all.into_iter());
+    screen.app.add_up('C');
+    screen.app.see(closer_page::View::Folders);
+    screen.settle();
+    let parts: Vec<String> = work.split('/').map(str::to_owned).collect();
+    let path = |screen: &Screen, many: usize| { let drive = &screen.app.looks[&'C'].drive; drive.path(drive.find(&parts[..many]).unwrap()) };
+    // Opened in the list, one within the other.
+    let open: Vec<PathBuf> = (1..=parts.len()).map(|many| path(&screen, many)).collect();
+    screen.app.closer.inside.open_all(open.into_iter());
+    screen.settle();
+    save("d1 list", &screen);
+    let last = path(&screen, parts.len()).join("Ridge at sunset, long take 3.mov");
+    screen.app.closer.inside.select(&screen.ctx, last);
+    screen.app.panel.as_mut().unwrap().scroll = 110.0;
+    screen.settle();
+    save("d2 list below", &screen);
+    // And gone into, one after the other.
+    for many in [4, 5, 6, 7] {
+        let root = Root::Folder(screen.app.looks[&'C'].drive.find(&parts[..many]).unwrap());
+        screen.app.go_in(root, None);
+        screen.settle();
+        save(&format!("d3 inside {many}"), &screen);
+    }
 }

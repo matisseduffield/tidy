@@ -14,6 +14,7 @@ pub mod grew;
 pub mod listing;
 pub mod machine;
 pub mod map;
+pub mod nest;
 pub mod prefs;
 pub mod saves;
 pub mod scan;

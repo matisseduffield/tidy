@@ -3,6 +3,7 @@
 use eframe::egui::{self, Color32, Id, Key, Painter, PointerButton, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2, pos2, vec2};
 use popup::{
     look::{self, BLUE, QUIET, ROOM, TEXT, WIDTH, bold, medium, white},
+    menu::{self, Choice},
     motion, notice, paint,
     platform::{self, Event, Window},
     sound::Sound,
@@ -18,7 +19,7 @@ use tidy::{
     icons::Icon,
     kinds,
     machine::{self, Heap, Junk, Machine, Space},
-    prefs::{First, Prefs, Speed},
+    prefs::{Prefs, Speed},
     scan::{Drive, Progress},
     startup::{Start, Weight},
     steam::{self, Game},
@@ -29,6 +30,7 @@ mod backup_page;
 mod clean_page;
 mod closer_page;
 mod find_page;
+mod folder_page;
 mod map_art;
 mod panes;
 #[cfg(test)]
@@ -73,7 +75,6 @@ enum News {
     /// Also which look it was, as another one may have begun since.
     Looked(char, Arc<Progress>, Option<Box<Look>>),
     Cleared(Result<u64, String>),
-    Removed(PathBuf, Taken, Result<(), String>),
     Weighed(HashMap<String, Weight>),
     Checked(settings::Found),
     /// The apps and settings that can be found, and when each game was last played. Also whether it was stopped.
@@ -108,14 +109,6 @@ enum News {
     Remembered,
 }
 
-/// What went to the Recycle Bin.
-#[derive(Clone, Hash)]
-struct Taken {
-    letter: char,
-    at: usize,
-    /// None for the folder as a whole.
-    file: Option<String>,
-}
 
 /// Of how many games there's a picture. Anything smaller would hardly be seen.
 const COVERS: usize = 32;
@@ -610,27 +603,6 @@ impl App {
                     self.refresh(true);
                     self.look_everywhere_later();
                 }
-                News::Removed(path, taken, Ok(())) => {
-                    // The drive may have been gone through again since, and then that place is another folder's.
-                    let same = |look: &mut Look| taken.at < look.drive.folders.len() && taken.file.iter().fold(look.drive.path(taken.at), |at, file| at.join(file)) == path;
-                    if self.looks.get_mut(&taken.letter).is_some_and(|look| !same(look)) {
-                        self.looks.remove(&taken.letter);
-                    }
-                    if let Some(look) = self.looks.get_mut(&taken.letter) {
-                        look.drive.take(taken.at, taken.file.as_deref());
-                        look.games.retain(|game| look.drive.folders[game.at].total() > 0);
-                    }
-                    self.closer.gone(taken.letter, &path);
-                    self.add_up(taken.letter);
-                    if let Some(panel) = self.panel.as_mut().filter(|panel| panel.section == window::Section::Drives) {
-                        (panel.selected, panel.sure) = (None, false);
-                    }
-                    self.say("In the Recycle Bin");
-                    self.sound(Sound::Done);
-                    self.refresh(true);
-                    self.look_later(taken.letter);
-                }
-                News::Removed(_, _, Err(why)) => self.say_bad(why),
                 News::Weighed(weights) => {
                     self.prefs.weights.extend(weights);
                     self.keep_prefs();
@@ -692,6 +664,12 @@ impl App {
 
     fn take_events(&mut self) {
         while let Ok(event) = self.events.try_recv() {
+            // The wheel leads to the settings as the menu does, without showing that.
+            let wheel = event == Event::Middle;
+            if wheel && self.panel.is_some() {
+                continue;
+            }
+            let event = if wheel { Event::Opened { menu: true } } else { event };
             match event {
                 Event::Opened { .. } | Event::Keys => {
                     self.machine.is_up();
@@ -753,6 +731,9 @@ impl App {
                     self.watch();
                 }
                 Event::Middle | Event::Locked => {}
+            }
+            if wheel {
+                self.open_window(window::Section::Settings, None);
             }
         }
         self.take_news();
@@ -901,7 +882,7 @@ impl App {
         }
         let whole = self.whole();
         let extra = self.extra();
-        let all = Rect::from_min_size(Pos2::ZERO, whole + vec2(0.0, extra)).shrink(ROOM);
+        let all = Rect::from_min_size(pos2(menu::across(&ctx, whole.x), 0.0), whole + vec2(0.0, extra)).shrink(ROOM);
         let sheet = notice::beside(&ctx, all, extra);
         let asks = notice::card_at(&ctx, all);
         let (focused, escape, beside) = ctx.input(|i| {
@@ -1038,6 +1019,7 @@ impl App {
         self.installed.put_away();
         self.looks.values_mut().flat_map(|look| &mut look.games).for_each(|game| game.texture = None);
         map_art::let_go(&self.ctx);
+        self.closer.inside.renew();
         self.installed.faces.clear();
         // The ones that were found lately are kept, so that they're there at once, but not all that were ever seen.
         if self.logos.values().flatten().map(Face::takes).sum::<usize>() > 8 << 20 { self.logos.clear() }

@@ -3,7 +3,7 @@
 use super::*;
 use kinds::Kind as Sort;
 use closer_page::{Top, View};
-use tidy::{map, tiles::{self, Tile, What}};
+use tidy::{map, nest::Root, tiles::{self, Tile, What}};
 
 const SIDE: f32 = 192.0;
 pub(super) const EDGE: f32 = 24.0;
@@ -25,8 +25,8 @@ pub enum Section {
 pub struct Panel {
     pub section: Section,
     pub letter: char,
-    /// Which kind is being looked into, and the folders that were gone through. Empty for the whole drive.
-    path: Vec<(Sort, usize)>,
+    /// What was gone into, one after the other. Empty for the whole drive.
+    pub(super) path: Vec<Root>,
     pub(super) selected: Option<usize>,
     /// Whether going back to a copy, or resetting the settings, has been asked about.
     pub(super) sure: bool,
@@ -41,7 +41,7 @@ pub struct Panel {
     pub(super) junk: Option<Junk>,
     pub(super) scroll: f32,
     /// Where the map was gone into, or come out of: its tiles grow from there.
-    from: Option<Rect>,
+    pub(super) from: Option<Rect>,
 }
 
 /// How long the last thing on a page takes to be in its place.
@@ -86,7 +86,7 @@ pub(super) const UNINSTALL: &str = "Hold to uninstall";
 #[derive(Hash)]
 pub(super) enum Removal {
     /// To the Recycle Bin.
-    Bin(PathBuf, Taken),
+    Bin(PathBuf),
     /// By Steam, or in Windows' own list of apps.
     Uninstall(Option<u32>),
 }
@@ -193,7 +193,6 @@ impl App {
 
     /// Escape takes back what was asked or gone into first. False if there was nothing.
     fn step_back(&mut self) -> bool {
-        let ctx = self.ctx.clone();
         let Some(panel) = &mut self.panel else { return false };
         if std::mem::take(&mut panel.sure) || panel.switching.take().is_some() {
             return true;
@@ -217,19 +216,10 @@ impl App {
             self.see(before);
             return true;
         }
-        if panel.section == Section::Drives && self.closer.line.take().is_some() {
-            return true;
+        if panel.section != Section::Drives {
+            return false;
         }
-        if panel.section == Section::Drives && panel.selected.take().is_some() {
-            return true;
-        }
-        if panel.section == Section::Drives && panel.path.pop().is_some() {
-            panel.turn(&ctx);
-            panel.from = Some(beyond());
-            self.sound(Sound::Page);
-            return true;
-        }
-        false
+        self.closer.inside.let_go() || panel.selected.take().is_some() || self.go_out()
     }
 
     fn sidebar(&mut self, ui: &egui::Ui, side: Rect) {
@@ -296,19 +286,12 @@ impl App {
         let known = self.looks.contains_key(&letter);
         self.dress(letter);
         let Some(panel) = &self.panel else { return };
-        let (view, inside) = (panel.close, panel.path.last().copied().filter(|_| known && panel.close == View::Map));
-        // Where this is, and what's there.
-        let (here, shown) = match (self.looks.get(&letter), inside) {
-            (Some(look), None) if view == View::Map => (0, tiles::whole(&look.drive, &look.named())),
-            (Some(look), Some((kind, at))) => {
-                let games = if kind == Sort::Games && at == 0 { tiles::more_games(&look.drive, &look.named()) } else { vec![] };
-                if games.is_empty() { tiles::inside(&look.drive, kind, at) } else { (0, games) }
-            }
-            _ => (0, vec![]),
-        };
-        let deeper = inside.map(|(kind, at)| if at == 0 { kind.name().to_owned() } else { self.looks[&letter].drive.folders[here].name.clone() });
-        let mut go = None;
-        match self.drives_top(ui, room, &space, on, view, deeper.as_deref(), known) {
+        let view = panel.close;
+        // What's being looked into, if it isn't the map with the covers.
+        let deeper = panel.path.last().copied().filter(|_| known && view.is_whole());
+        let root = deeper.or((view == View::Folders).then_some(Root::Folder(0)));
+        let crumbs = deeper.map(|root| self.crumbs(letter, root));
+        match self.drives_top(ui, room, &space, on, view, crumbs.as_deref(), known) {
             Some(Top::Drive(at)) => {
                 self.closer.leave();
                 let Some(panel) = &mut self.panel else { return };
@@ -324,7 +307,11 @@ impl App {
                 self.closer.twins.remove(&letter);
                 return self.look_at(letter);
             }
-            Some(Top::Back) if view.is_whole() => go = Some(None),
+            Some(Top::Back) if view.is_whole() => {
+                self.go_out();
+                return;
+            }
+            Some(Top::Go(root)) => return self.go_up(root),
             Some(Top::Back) => {
                 let before = self.panel.as_ref().map_or(View::Map, |panel| panel.before);
                 return self.see(before);
@@ -335,16 +322,20 @@ impl App {
             self.look_at(letter);
             return self.looking_page(ui, room, &space, on);
         }
+        if let Some(root) = root {
+            return self.folder_page(ui, room, letter, root);
+        }
         if view != View::Map {
             return self.closer_page(ui, room, view, letter);
         }
         let look = &self.looks[&letter];
+        let shown = tiles::whole(&look.drive, &look.named());
         let panel = self.panel.as_ref().expect("only drawn while it's open");
 
         let area = map_area();
         let sizes: Vec<u64> = shown.iter().map(|tile| tile.size).collect();
         let mut select = panel.selected;
-        let mut pressed = None;
+        let mut go = None;
         let from = panel.from;
         let page = ui;
         let map = part(ui, area.expand(1.0));
@@ -368,15 +359,10 @@ impl App {
                 }
             };
             if self.map_tile(ui, rect, now, there, at, tile, look, panel.selected == Some(at)) {
-                pressed = Some(rect);
                 match tile.what {
-                    What::Kind => go = Some(Some((tile.kind, 0))),
-                    What::Rest => {}
-                    // A second press goes in.
-                    What::Folder(folder) if select == Some(at) => go = Some(Some((tile.kind, folder))),
-                    // And of what can't be gone into, it lets go again.
-                    _ if select == Some(at) => select = None,
-                    _ => select = Some(at),
+                    What::Kind => go = Some(rect).zip(Some(Root::Kind(tile.kind))),
+                    // A second press lets go again.
+                    What::Game(_) => select = (select != Some(at)).then_some(at),
                 }
             }
         }
@@ -407,39 +393,14 @@ impl App {
         if changed {
             panel.selected = select;
         }
-        match go {
-            Some(None) => {
-                panel.path.pop();
-                panel.turn(&ctx);
-                panel.from = Some(beyond());
-                self.sound(Sound::Page);
-                return;
-            }
-            Some(Some(next)) => {
-                panel.path.push(next);
-                panel.turn(&ctx);
-                panel.from = pressed;
-                self.sound(Sound::Page);
-                return;
-            }
-            None => {}
+        if let Some((from, root)) = go {
+            return self.go_in(root, Some(from));
         }
         match wanted {
             None => {}
-            Some(Wish::Inside(kind, at)) => {
-                panel.path.push((kind, at));
-                panel.turn(&ctx);
-                panel.from = select.and_then(|at| place_of(&sizes, area, at));
-                self.sound(Sound::Page);
-            }
+            Some(Wish::Inside(at)) => self.go_in(Root::Folder(at), select.and_then(|at| place_of(&sizes, area, at))),
             Some(Wish::Show(path)) => self.machine.show(&path),
-            Some(Wish::Remove(Removal::Uninstall(app))) => self.machine.uninstall(app),
-            Some(Wish::Remove(Removal::Bin(path, taken))) => {
-                self.aside(move |machine| {
-                    let end = machine.recycle(&path);
-                    News::Removed(path, taken, end)
-                });
-            }
+            Some(Wish::Uninstall(app)) => self.machine.uninstall(app),
         }
     }
 
@@ -465,11 +426,9 @@ impl App {
         let painter = &painter;
         let (rest, rect) = (rect, now);
         let pointed = near(ctx, &answer);
-        let (_, colour) = sort_look(tile.kind);
-        let inside = self.panel.as_ref().is_some_and(|panel| !panel.path.is_empty());
         let art = match tile.what {
-            What::Game(folder) | What::Folder(folder) => look.games.iter().find(|game| game.at == folder).and_then(|game| game.texture.as_ref()),
-            _ => None,
+            What::Game(folder) => look.games.iter().find(|game| game.at == folder).and_then(|game| game.texture.as_ref()),
+            What::Kind => None,
         };
         // What's written depends on its place, so that it doesn't change on the way there.
         let words = rest.width() >= 74.0 && rest.height() >= 46.0;
@@ -480,16 +439,9 @@ impl App {
                 game_cover(painter, rect, rest.size(), round(CORNER), art, 1.0 + 0.06 * pointed, if words { WORDS } else { 0.0 });
                 if words { darken(painter, rect, CORNER) }
             }
-            None if tile.what == What::Rest => map_art::ground(painter, rect, CORNER, colour, 0.25),
-            None => {
-                let what = if matches!(tile.what, What::Folder(_)) { Sort::Other } else { tile.kind };
-                // Next to each other they'd be one big patch of the same colour.
-                map_art::fill(painter, rect, CORNER, tile.kind, what, words, if inside { (1.0 - at as f32 * 0.07).max(0.4) } else { 1.0 }, pointed);
-            }
+            None => map_art::fill(painter, rect, CORNER, tile.kind, words, pointed),
         }
-        if tile.what != What::Rest {
-            glow(painter, rect, CORNER, 14, pointed);
-        }
+        glow(painter, rect, CORNER, 14, pointed);
         let chosen = motion::turn(ctx, answer.id.with("on"), on, motion::QUICK);
         if chosen > 0.0 {
             painter.rect_stroke(rect.shrink(1.5 * (1.0 - chosen)), round(CORNER), Stroke::new(2.0, Color32::WHITE.gamma_multiply(chosen)), egui::StrokeKind::Inside);
@@ -516,22 +468,14 @@ impl App {
 
     /// What's known about the tile that's selected, and what can be done with it.
     fn strip(&self, ui: &egui::Ui, rect: Rect, tile: &Tile, look: &Look) -> Option<Wish> {
-        let game = match tile.what {
-            What::Game(folder) => look.games.iter().find(|game| game.at == folder),
-            _ => None,
-        };
-        let path = match &tile.what {
-            What::Game(at) | What::Folder(at) => look.drive.path(*at),
-            What::File(at) => look.drive.path(*at).join(&tile.name),
-            _ => return None,
-        };
-        let removal = self.removal(tile, look, &path);
+        let What::Game(at) = tile.what else { return None };
+        let game = look.games.iter().find(|game| game.at == at);
         let icon = sort_look(tile.kind).0;
         let painter = ui.painter();
         let picture = Rect::from_center_size(rect.left_center() + vec2(31.0, 0.0), Vec2::splat(38.0));
         match game.and_then(|game| game.texture.as_ref()) {
             Some(art) => game_cover(painter, picture, picture.size(), round(10.0), art, 1.0, 0.0),
-            None => sign(painter, picture.center(), inside_icon(tile, icon), 26.0, ICON),
+            None => sign(painter, picture.center(), icon, 26.0, ICON),
         }
         let end = rect.right_center() - vec2(14.0, 0.0);
         let left = rect.left_center() + vec2(62.0, 0.0);
@@ -546,20 +490,19 @@ impl App {
         };
         // What it does is said before it's done.
         let mut says = None;
-        if let Some(removal) = removal {
+        if let Some(game) = game {
+            let removal = Removal::Uninstall(game.game.as_ref().map(|game| game.app));
             let (done, near) = hold(ui, place(REMOVE), Id::unique("remove"), REMOVE, Kind::Danger, held_for(&removal), true);
             says = near.then(|| removal.says());
-            if done {
-                wish = Some(Wish::Remove(removal));
+            if done && let Removal::Uninstall(app) = removal {
+                wish = Some(Wish::Uninstall(app));
             }
         }
         if button(ui, place("Show"), Id::unique("show"), "Show", None, Kind::Quiet, true) {
-            wish = Some(Wish::Show(path));
+            wish = Some(Wish::Show(look.drive.path(at)));
         }
-        if let What::Folder(at) = tile.what
-            && button(ui, place("Look inside"), Id::unique("inside"), "Look inside", None, Kind::Quiet, true)
-        {
-            wish = Some(Wish::Inside(tile.kind, at));
+        if button(ui, place("Look inside"), Id::unique("inside"), "Look inside", None, Kind::Quiet, true) {
+            wish = Some(Wish::Inside(at));
         }
         let wide = (x - left.x - 4.0).min(280.0);
         write(painter, left - vec2(0.0, 9.5), &tile.name, bold(14.5), wide, TEXT);
@@ -570,27 +513,6 @@ impl App {
         };
         write(painter, left + vec2(0.0, 10.0), &below, medium(12.5), wide, QUIET);
         wish
-    }
-
-    pub(super) fn removal(&self, tile: &Tile, look: &Look, path: &Path) -> Option<Removal> {
-        let letter = self.panel.as_ref()?.letter;
-        // There's no Recycle Bin on a stick, so nothing there could be brought back.
-        let loose = self.spaces.iter().any(|space| space.letter == letter && space.loose);
-        match tile.what {
-            What::Game(folder) => Some(Removal::Uninstall(look.games.iter().find(|game| game.at == folder)?.game.as_ref().map(|game| game.app))),
-            What::Folder(at) => {
-                let sizes = &look.drive.folders[at].sizes;
-                // A folder may hold more than the kind it's shown for.
-                let own = [Sort::Games, Sort::Apps, Sort::Windows].iter().all(|kind| sizes[*kind as usize] == 0) && !look.drive.has_copies(at);
-                (!loose && own && tiles::may_remove(&look.drive.parts(at))).then(|| Removal::Bin(path.to_owned(), Taken { letter, at, file: None }))
-            }
-            What::File(at) => {
-                let mut parts = look.drive.parts(at);
-                parts.push(tile.name.clone());
-                (!loose && tiles::may_remove(&parts)).then(|| Removal::Bin(path.to_owned(), Taken { letter, at, file: Some(tile.name.clone()) }))
-            }
-            _ => None,
-        }
     }
 
     // ------------------------------------------------------------ startup
@@ -734,12 +656,12 @@ impl App {
 }
 
 /// The map seen from a little too close, for coming back out of a part of it.
-fn beyond() -> Rect {
+pub(super) fn beyond() -> Rect {
     let area = map_area();
     area.expand2(area.size() * 0.11)
 }
 
-fn map_area() -> Rect {
+pub(super) fn map_area() -> Rect {
     Rect::from_min_max(pos2(SIDE + EDGE, TOP), pos2(WINDOW.x - EDGE, WINDOW.y - EDGE - STRIP - 12.0))
 }
 
@@ -748,17 +670,12 @@ fn place_of(sizes: &[u64], area: Rect, at: usize) -> Option<Rect> {
     map::squares(sizes, area.width() + 5.0, area.height() + 5.0).get(at).map(|[x, y, w, h]| Rect::from_min_size(area.min + vec2(*x, *y), vec2(w - 5.0, h - 5.0)))
 }
 
-/// What someone wants with the tile that's selected.
+/// What someone wants with the game that's selected.
 enum Wish {
-    Inside(Sort, usize),
+    Inside(usize),
     Show(PathBuf),
-    Remove(Removal),
+    Uninstall(Option<u32>),
 }
 
 /// How much of a tile is kept free for its name and size.
 const WORDS: f32 = 46.0;
-
-/// Inside a kind, folders look like folders.
-fn inside_icon(tile: &Tile, icon: Icon) -> Icon {
-    if matches!(tile.what, What::Folder(_)) { Icon::Folder } else { icon }
-}
