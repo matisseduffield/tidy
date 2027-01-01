@@ -1,5 +1,11 @@
 # What's new in Tidy
 
+## 0.11.2 · 1 January 2027
+Clearer clean-up settings: nothing goes by itself
+- Each thing has its own row, with the same name as in Clean up
+- The rows say which files are meant, and which are ticked for you
+- Old downloads shows how old they are
+
 ## 0.11.1 · 1 January 2027
 New About page, with links and what's new
 - Buttons to the website, the source code and an address to write to

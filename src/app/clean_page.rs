@@ -295,7 +295,7 @@ impl App {
     fn how_much(&self, ctx: &egui::Context, junk: Junk) -> String {
         let share = self.share(junk);
         let size = |size: u64| kinds::size(counting(ctx, junk.name(), size));
-        let over = match junk { Junk::Bin => self.prefs.bin_days, Junk::Temporary => self.prefs.rest_days.max(2), _ => 0 };
+        let over = match junk { Junk::Bin => self.prefs.bin_days, Junk::Temporary => self.prefs.rest_days.max(2), Junk::Downloads => self.prefs.old_days.max(30), _ => 0 };
         match () {
             () if !self.known.0 => String::new(),
             () if share.whole == 0 => "Nothing".into(),

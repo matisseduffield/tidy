@@ -315,7 +315,7 @@ fn how_long_the_bin_keeps_things_can_be_changed() {
     assert_eq!(bin(&screen), (false, false));
     screen.app.panel.as_mut().unwrap().scroll = 250.0;
     screen.wait(0.6);
-    screen.press("Not at all");
+    screen.press("Any time");
     assert_eq!((screen.app.prefs.bin_days, bin(&screen)), (0, (true, true)));
     screen.app.open_window(Section::Clean, Some('C'));
     screen.settle();
@@ -459,7 +459,7 @@ fn settings_do_what_they_say_and_are_kept() {
     screen.app.panel.as_mut().unwrap().scroll = 250.0;
     screen.wait(0.6);
     screen.press("1 week");
-    screen.press("Reports");
+    screen.press("Crash reports");
     assert!(screen.app.prefs.used && screen.app.prefs.usb && screen.app.prefs.rest_days == 7);
     assert_eq!(Prefs::load(&screen.folder.join("settings.json")), screen.app.prefs);
     assert!(!screen.app.is_picked(Junk::Reports) && screen.app.is_picked(Junk::Bin));
@@ -482,6 +482,40 @@ fn nothing_on_a_stick_can_be_removed() {
     let tile = tidy::tiles::Tile { name: "a.mkv".into(), size: 1, kind: kinds::Kind::Videos, what: tidy::tiles::What::File(0) };
     let app = &screen.app;
     assert!(app.removal(&tile, &app.looks[&'E'], Path::new("E:/a.mkv")).is_none());
+}
+
+#[test]
+fn the_settings_say_that_nothing_goes_by_itself() {
+    let mut screen = window(Section::Settings);
+    screen.app.panel.as_mut().unwrap().scroll = 250.0;
+    screen.wait(0.6);
+    for words in ["Nothing goes by itself", "Recycle Bin", "Deleted over 1 month ago", "Temporary files", "Older than 2 days", "Crash reports", "Older than 3 months, you tick them"] {
+        assert!(screen.has(words), "{words} isn't in {:?}", screen.words());
+    }
+    // That row only says what it is.
+    let before = (screen.app.prefs.clone(), screen.app.picked.clone());
+    screen.press("Old downloads");
+    assert!((screen.app.prefs.clone(), screen.app.picked.clone()) == before && !screen.app.is_picked(Junk::Downloads));
+    // The list below has one of those as well.
+    let first = screen.texts.iter().find(|(words, _)| words == "6 months").unwrap().1.center();
+    screen.click(first);
+    assert!(screen.has("Older than 6 months, you tick them") && screen.app.prefs.old_days == 180);
+    screen.app.panel.as_mut().unwrap().scroll = 600.0;
+    screen.wait(0.6);
+    for words in ["Lists in Drives", "Your photos, videos and documents", "The same file in two places, from 1 MB", "Folders that got bigger"] {
+        assert!(screen.has(words), "{words} isn't in {:?}", screen.words());
+    }
+}
+
+#[test]
+fn the_tile_says_how_old_downloads_are_and_has_room_for_it() {
+    let mut screen = window(Section::Clean);
+    assert!(screen.has("4.4 GB, over 3 months old"), "{:?}", screen.words());
+    let mut heaps = screen.app.lists();
+    for heap in &mut heaps { if heap.junk == Junk::Downloads { heap.size = (88 << 30) + (800 << 20); } }
+    screen.app.take_heaps(heaps);
+    screen.settle();
+    assert!(screen.has("88.8 GB, over 3 months old"), "{:?}", screen.words());
 }
 
 #[test]

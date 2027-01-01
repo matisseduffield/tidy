@@ -2,7 +2,7 @@
 
 use super::*;
 use tidy::{backup::To, find::Part, prefs::{Keys, Often, Shown}};
-use panes::{Panes, Rows, across, keys, keys_width};
+use panes::{End, Panes, Rows, across, keys, keys_width};
 use window::{EDGE, TOP, rolled, title};
 
 /// How far the wheel goes.
@@ -117,6 +117,41 @@ fn key_tiles(rows: &mut Rows, now: Keys) -> Option<Keys> {
         if answer.clicked() && which != now {
             pressed = Some(which);
         }
+    }
+    pressed
+}
+
+/// At the right of a group's name.
+fn by_itself(rows: &mut Rows) {
+    let room = rows.room(0.0);
+    write_to(rows.ui().painter(), pos2(room.right() - 2.0, room.top() - 15.0), "Nothing goes by itself", medium(12.5), 200.0, GREEN);
+}
+
+/// A row that says what something is, and can't be pressed.
+fn under(rows: &mut Rows, icon: Icon, words: &str, under: &str) {
+    let mut ui = part(rows.ui(), rows.ui().clip_rect());
+    ui.disable();
+    rows.line(icon, words, Some((under, QUIET)), End::Own("", 0.0));
+}
+
+/// Words to choose from, below a row and as wide as the group.
+fn below<T: Copy + PartialEq>(rows: &mut Rows, name: &str, all: &[(T, &str)], now: T) -> Option<T> {
+    let (room, ui) = (rows.room(38.0), rows.ui());
+    let track = Rect::from_min_max(room.min + vec2(1.0, 0.0), pos2(room.right() - 1.0, room.top() + 28.0));
+    ui.painter().rect_filled(track, round(9.0), Color32::from_black_alpha(90));
+    let sizes: Vec<f32> = all.iter().map(|(_, word)| layout(ui.painter(), word, bold(12.5), f32::INFINITY, TEXT).size().x.ceil()).collect();
+    let around = (track.width() - 6.0 - sizes.iter().sum::<f32>()) / all.len() as f32;
+    let (mut left, mut pressed) = (track.left() + 3.0, None);
+    for ((value, word), size) in all.iter().zip(sizes) {
+        let rect = Rect::from_min_size(pos2(left, track.top() + 3.0), vec2(size + around, 22.0));
+        left += size + around;
+        let answer = ui.interact(rect, Id::unique(("below", name, *word)), Sense::click());
+        answer.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, *value == now, format!("{name} {word}")));
+        let on = motion::turn(ui.ctx(), answer.id.with("on"), *value == now, motion::QUICK);
+        if on > 0.0 { ui.painter().rect_filled(Rect::from_center_size(rect.center(), rect.size() * (0.8 + 0.2 * on)), round(7.0), Color32::from_rgb(0x4A, 0x50, 0x54).gamma_multiply(on)); }
+        focused(ui.painter(), rect, 7.0, &answer);
+        write_mid(ui.painter(), rect.center(), word, bold(12.5), rect.width(), QUIET.lerp_to_gamma(TEXT, on.max(near(ui.ctx(), &answer))));
+        if answer.clicked() && *value != now { pressed = Some(*value) }
     }
     pressed
 }
@@ -249,45 +284,54 @@ impl App {
         });
     }
 
+    /// Whether one of those that nobody misses is ticked from the start.
+    fn flip_safe(&mut self, junk: Junk) {
+        if self.prefs.picks(junk) {
+            self.prefs.unpicked.push(junk);
+            self.picked.remove(&junk);
+        } else {
+            self.prefs.unpicked.retain(|other| *other != junk);
+            self.picked.insert(junk);
+        }
+        self.weigh_up();
+    }
+
+    fn forget_sizes(&mut self, rows: &mut Rows) {
+        if buttons(rows, Icon::Grew, "Remembered sizes", &["Forget"]).is_some() {
+            tidy::grew::forget(&self.folder);
+            self.looks.values_mut().for_each(|look| look.days.clear());
+            self.say("Forgotten");
+        }
+    }
+
+    /// A row for each thing, called what it's called on its own page. Someone read these as what Tidy deletes by itself, so they say what's
+    /// only offered, and which files that is.
     fn clean_groups(&mut self, panes: &mut Panes) {
         panes.right("Clean up", |rows| {
-            let safe = [(Junk::Bin, "Bin"), (Junk::Temporary, "Temporary"), (Junk::Reports, "Reports")];
-            if let Some(at) = chips(rows, Icon::Tick, "Picked for me", &safe.map(|(junk, name)| (name, self.prefs.picks(junk)))) {
-                let junk = safe[at].0;
-                if self.prefs.picks(junk) {
-                    self.prefs.unpicked.push(junk);
-                    self.picked.remove(&junk);
-                } else {
-                    self.prefs.unpicked.retain(|other| *other != junk);
-                    self.picked.insert(junk);
-                }
-                self.weigh_up();
-            }
-            if let Some(days) = choose(rows, Icon::Trash, "Keep deleted things for", &[(0, "Not at all"), (7, "1 week"), (30, "1 month"), (90, "3 months")], self.prefs.bin_days) {
-                self.prefs.bin_days = days;
-            }
-            if let Some(days) = choose(rows, Icon::Clock, "Leave temporary files for", &[(2, "2 days"), (7, "1 week"), (30, "1 month")], self.prefs.rest_days) {
-                self.prefs.rest_days = days;
-            }
-            if let Some(days) = choose(rows, Icon::Down, "Downloads are old after", &[(30, "1 month"), (90, "3 months"), (180, "6 months"), (365, "1 year")], self.prefs.old_days) {
-                self.prefs.old_days = days;
-            }
+            by_itself(rows);
+            let ticked = |app: &mut Self, rows: &mut Rows, junk: Junk, under: Option<&str>| {
+                let on = app.prefs.picks(junk);
+                let (answer, rect) = rows.line(junk_look(junk).0, junk.name(), under.map(|under| (under, QUIET)), End::Own(if on { "ticked for you" } else { "not ticked" }, 22.0));
+                tick(rows.ui().ctx(), rows.ui().painter(), rect.right_center() - vec2(24.0, 0.0), 21.0, answer.id, on);
+                if answer.clicked() { app.flip_safe(junk) }
+            };
+            ticked(self, rows, Junk::Bin, Some(&if self.prefs.bin_days == 0 { "All of it".into() } else { format!("Deleted over {} ago", days(self.prefs.bin_days)) }));
+            if let Some(days) = below(rows, "Recycle Bin", &[(0, "Any time"), (7, "1 week"), (30, "1 month"), (90, "3 months")], self.prefs.bin_days) { self.prefs.bin_days = days }
+            ticked(self, rows, Junk::Temporary, Some(&format!("Older than {}", days(self.prefs.rest_days))));
+            if let Some(days) = below(rows, "Temporary files", &[(2, "2 days"), (7, "1 week"), (30, "1 month")], self.prefs.rest_days) { self.prefs.rest_days = days }
+            ticked(self, rows, Junk::Reports, None);
+            under(rows, Icon::Down, "Old downloads", &format!("Older than {}, you tick them", days(self.prefs.old_days)));
+            if let Some(days) = below(rows, "Old downloads", &[(30, "1 month"), (90, "3 months"), (180, "6 months"), (365, "1 year")], self.prefs.old_days) { self.prefs.old_days = days }
         });
-        panes.right("Big and forgotten files", |rows| {
-            if let Some(days) = choose(rows, Icon::Hourglass, "Files are untouched after", &[(180, "6 months"), (365, "1 year"), (730, "2 years"), (1825, "5 years")], self.prefs.untouched_days) {
-                self.prefs.untouched_days = days;
-            }
-            if let Some(size) = choose(rows, Icon::Twins, "Look for doubles from", &[(1, "1 MB"), (10, "10 MB"), (100, "100 MB")], self.prefs.twins_from) {
-                self.prefs.twins_from = size;
-            }
-            if let Some(days) = choose(rows, Icon::Grew, "Check what grew", &[(0, "When I look"), (1, "Every day"), (7, "Every week")], self.prefs.remember_days) {
-                self.prefs.remember_days = days;
-            }
-            if buttons(rows, Icon::Grew, "Remembered sizes", &["Forget"]).is_some() {
-                tidy::grew::forget(&self.folder);
-                self.looks.values_mut().for_each(|look| look.days.clear());
-                self.say("Forgotten");
-            }
+        panes.right("Lists in Drives", |rows| {
+            by_itself(rows);
+            under(rows, Icon::Hourglass, "Untouched", "Your photos, videos and documents");
+            if let Some(days) = below(rows, "Untouched", &[(180, "6 months"), (365, "1 year"), (730, "2 years"), (1825, "5 years")], self.prefs.untouched_days) { self.prefs.untouched_days = days }
+            under(rows, Icon::Twins, "Saved twice", &format!("The same file in two places, from {} MB", self.prefs.twins_from));
+            if let Some(size) = below(rows, "Saved twice", &[(1, "1 MB"), (10, "10 MB"), (100, "100 MB")], self.prefs.twins_from) { self.prefs.twins_from = size }
+            under(rows, Icon::Grew, "Grew", "Folders that got bigger");
+            if let Some(days) = below(rows, "Grew", &[(0, "When I look"), (1, "Every day"), (7, "Every week")], self.prefs.remember_days) { self.prefs.remember_days = days }
+            self.forget_sizes(rows);
         });
     }
 

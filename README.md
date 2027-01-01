@@ -5,7 +5,7 @@
 
 - **See what's big** on a map of each drive, by folder or by kind.
 - **Make room**: the biggest files, files saved twice, things you haven't touched in a year, and what grew this week.
-- **Clean up** what can go. See every file first and untick what should stay, then hold the button. Personal files go to the Recycle Bin, and what you deleted in the last month stays in there.
+- **Clean up** what can go. Nothing goes by itself: see every file first and untick what should stay, then hold the button. Personal files go to the Recycle Bin, and what you deleted in the last month stays in there.
 - **Uninstall apps**, then clear away the files they leave behind.
 - **Speed up startup** by switching off what you don't need.
 - **Find** any app, file or setting with Win+Alt+Space.

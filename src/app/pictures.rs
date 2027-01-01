@@ -573,3 +573,21 @@ fn only_the_question() {
     s.window(Section::About);
     save("asks about", &s);
 }
+
+/// Only what the settings say about cleaning up: `TIDY_PICTURES=<folder> cargo test only_the_cleaning -- --ignored`
+#[test]
+#[ignore = "only when pictures are wanted"]
+fn only_the_cleaning() {
+    use window::Section;
+    let folder = PathBuf::from(std::env::var_os("TIDY_PICTURES").expect("TIDY_PICTURES says where they go"));
+    let save = |name: &str, screen: &Screen| screen.paper.draw(&screen.ctx, screen.size(), 2.0, WALL).save(folder.join(format!("{name}.png"))).unwrap();
+    let mut screen = Screen::new(2.0);
+    screen.window(Section::Settings);
+    for (at, name) in [(245.0, "s1 clean up"), (600.0, "s2 lists")] {
+        screen.app.panel.as_mut().unwrap().scroll = at;
+        screen.wait(0.6);
+        save(name, &screen);
+    }
+    screen.press("Every week");
+    save("s3 every week", &screen);
+}
