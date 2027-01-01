@@ -12,7 +12,7 @@ use windows_sys::Win32::{
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow},
     Networking::WinHttp::*,
     Security::Cryptography::*,
-    System::{Antimalware::*, LibraryLoader::*, Threading::*},
+    System::{Antimalware::*, Threading::*},
     UI::{Shell::{QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState}, WindowsAndMessaging::*},
 };
 
@@ -176,27 +176,17 @@ impl Key {
 // ------------------------------------------------------------ the virus scanner
 
 /// Asks whichever virus scanner Windows uses about a program before it's put anywhere. Without one, or if it doesn't answer, it's a yes:
-/// the signature is what counts, and this comes on top.
+/// the signature is what counts, and this comes on top. `amsi.dll` is named in the program's own list of what it uses, as every Windows
+/// from 10 on has it. Looking it up by name while running is what programs do that want to switch the scanner off.
 pub fn scan(name: &str, bytes: &[u8]) -> Result<(), String> {
-    type Begin = unsafe extern "system" fn(*const u16, *mut HAMSICONTEXT) -> i32;
-    type Buffer = unsafe extern "system" fn(HAMSICONTEXT, *const c_void, u32, *const u16, HAMSISESSION, *mut AMSI_RESULT) -> i32;
-    type End = unsafe extern "system" fn(HAMSICONTEXT);
-    type Any = unsafe extern "system" fn() -> isize;
     unsafe {
-        // Found when it's needed, so that an app also starts where it's missing.
-        let library = LoadLibraryExW(wide("amsi.dll").as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if library.is_null() {
-            return Ok(());
-        }
-        let (Some(begin), Some(buffer), Some(end)) = (GetProcAddress(library, c"AmsiInitialize".as_ptr().cast()), GetProcAddress(library, c"AmsiScanBuffer".as_ptr().cast()), GetProcAddress(library, c"AmsiUninitialize".as_ptr().cast())) else { return Ok(()) };
-        let (begin, buffer, end): (Begin, Buffer, End) = (std::mem::transmute::<Any, Begin>(begin), std::mem::transmute::<Any, Buffer>(buffer), std::mem::transmute::<Any, End>(end));
         let mut context = null_mut();
-        if begin(wide(name).as_ptr(), &mut context) != 0 {
+        if AmsiInitialize(wide(name).as_ptr(), &mut context) != 0 {
             return Ok(());
         }
         let mut verdict = 0;
-        let asked = buffer(context, bytes.as_ptr().cast(), bytes.len() as u32, wide(&format!("{name}.exe")).as_ptr(), null_mut(), &mut verdict);
-        end(context);
+        let asked = AmsiScanBuffer(context, bytes.as_ptr().cast(), bytes.len() as u32, wide(&format!("{name}.exe")).as_ptr(), null_mut(), &mut verdict);
+        AmsiUninitialize(context);
         if asked == 0 && verdict >= AMSI_RESULT_DETECTED { Err("The virus scanner says no".into()) } else { Ok(()) }
     }
 }
