@@ -48,6 +48,8 @@ use settings::Viewed;
 const MARGIN: f32 = 8.0;
 pub const WINDOW: Vec2 = vec2(860.0, 580.0);
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// What each version brought. The newest is on the About page.
+const CHANGELOG: &str = include_str!("../CHANGELOG.md");
 /// After signing in, when what started along has had time to finish starting. In milliseconds.
 const STARTED: u32 = 90_000;
 /// How often it looks out for what it was asked to tell. In milliseconds.

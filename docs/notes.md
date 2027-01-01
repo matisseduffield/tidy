@@ -50,6 +50,15 @@ Copies can also follow the place chosen in Kit, the app for all of these. Tidy o
 
 In the moving picture on the page, the app's own code drew its windows, with made-up content. The desktop, pointer and captions were drawn around them, and some waits are shorter than in real life. It isn't a recording of a screen.
 
+## What's new
+
+`CHANGELOG.md` has every version, newest first. It's written once and used three times: About shows the line below the newest heading,
+GitHub's release has the whole entry, and `update.txt` gets its short lines from it.
+
+- The heading is `## 0.0.0 · 1 January 2027`, and the line below it says the main thing in at most 60 characters, without markdown.
+- Then what someone notices, a line each, about five at most. New things first.
+- Small faults aren't listed one by one: "Bug fixes and improvements" covers them. One gets its own line only if people ran into it, or have to do something.
+
 ## New versions
 
 A card above the popup asks once how someone wants them: automatically, only to be told, or not at all. Until there's an answer, and after a
@@ -82,3 +91,13 @@ A release, on the PC with the key:
 
 `cargo test -p renew --features renew/trial` runs the whole of it with programs that take each other's place. With that feature
 `RENEW_FROM` and `RENEW_KEY` say whom to ask and which key counts; the real program doesn't have it.
+
+## The links in About
+
+Below the version are the app's page on taskbar.cc, its source code and an address to write to (`popup/src/links.rs`, the same file in every app).
+The app itself doesn't go online for them: a press hands the address to the browser, or to whatever someone writes mail with. As not every
+PC has that, the button then shows the address for a few seconds.
+
+The row below them says what the newest version brought: the first line of `CHANGELOG.md`, which is built into the program. A press
+opens the whole list on GitHub. A test holds that the list starts with the version in `Cargo.toml`. While a new version waits, its card
+has that place.

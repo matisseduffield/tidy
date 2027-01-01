@@ -35,6 +35,25 @@ jobs:
       - name: Collect
         shell: bash
         run: mkdir out && cp target/release/tidy.exe out/Tidy.exe && cp LICENSE THIRD-PARTY.txt out/
+      # New and unsigned programs are sometimes taken for something bad. Better to hear it here than from someone who wants to use it.
+      - name: Ask Microsoft Defender about it
+        shell: powershell
+        timeout-minutes: 8
+        run: |
+          $ErrorActionPreference = 'Continue'
+          'C:\', 'D:\' | ForEach-Object { Remove-MpPreference -ExclusionPath $_ }
+          Set-MpPreference -DisableRealtimeMonitoring $false; Set-MpPreference -MAPSReporting Advanced; Set-MpPreference -SubmitSamplesConsent SendSafeSamples; Set-MpPreference -CloudBlockLevel High
+          $tool = (Get-ChildItem "$env:ProgramData\Microsoft\Windows Defender\Platform\*\MpCmdRun.exe" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1).FullName
+          if (-not $tool) { $tool = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" }
+          & $tool -SignatureUpdate -MMPC | Select-Object -Last 2
+          # The harmless file that every scanner has to find. Without that, a no says nothing.
+          [IO.File]::WriteAllText("$PWD\known.com", 'X5O!P%@AP[4\PZX54(P^)7CC)7}$' + 'EICAR-STANDARD-ANTIVIRUS-' + 'TEST-FILE!$H+H*')
+          & $tool -Scan -ScanType 3 -File "$PWD\known.com" -DisableRemediation | Out-Null
+          if ($LASTEXITCODE -ne 2) { throw "Defender isn't looking ($LASTEXITCODE)" }
+          & $tool -Scan -ScanType 3 -File "$PWD\out\Tidy.exe" -DisableRemediation
+          if ($LASTEXITCODE -ne 0) { throw "Defender has something against it ($LASTEXITCODE)" }
+          Get-MpComputerStatus | Format-List AMEngineVersion, AntivirusSignatureVersion
+          exit 0
       - uses: actions/upload-artifact@v4
         with:
           name: Tidy
@@ -47,4 +66,7 @@ jobs:
         # A draft: `update.txt` is signed where the key is and goes on it before anyone sees it, see docs/notes.md.
         run: |
           sha256sum out/Tidy.exe
-          gh release create "$GITHUB_REF_NAME" out/Tidy.exe out/THIRD-PARTY.txt --title "Tidy ${GITHUB_REF_NAME#v}" --generate-notes --draft
+          # What's new comes from CHANGELOG.md. Without an entry for this version there's no release.
+          awk -v v="${GITHUB_REF_NAME#v}" '/^## /{on = ($2 == v); next} on' CHANGELOG.md > news.md
+          grep -q . news.md
+          gh release create "$GITHUB_REF_NAME" out/Tidy.exe out/THIRD-PARTY.txt --title "Tidy ${GITHUB_REF_NAME#v}" --notes-file news.md --draft

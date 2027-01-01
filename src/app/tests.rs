@@ -1349,7 +1349,7 @@ fn looking_for_versions_is_off_until_its_switched_on() {
     assert!(s.app.updates.on() && std::fs::read_to_string(&said).unwrap().contains("\"on\": true"));
     found(&s, Stage::Found);
     s.wait(0.5);
-    assert!(s.has("Quicker to look") && !s.has("Can go"));
+    assert!(s.has("Quicker to look") && !s.words().iter().any(|words| words.starts_with("New in")));
     s.press("Tell me about new versions");
     assert!(!s.app.updates.on());
     // Putting everything back switches it off too.
@@ -2283,4 +2283,24 @@ fn the_bar_beside_a_very_long_list_can_be_seen() {
         assert_eq!(bar.height().round(), long);
         assert!(bar.top() >= 105.9 && bar.bottom() <= 394.1, "{bar:?}");
     }
+}
+
+#[test]
+fn about_leads_to_the_site_the_source_and_someone_to_write_to() {
+    let mut s = window(Section::About);
+    let new = &*format!("New in {VERSION}");
+    for link in ["Website", "Source code", new, "Contact"] {
+        s.press(link);
+    }
+    s.wait(0.5);
+    // A PC without anything to write mail with still says where to.
+    assert!(s.words().contains(&popup::links::CONTACT) && !s.words().contains(&"Contact"), "{:?}", s.words());
+}
+
+/// The log is written before a version goes out, and its first line has to fit into its row.
+#[test]
+fn the_log_starts_with_this_version() {
+    let (version, line) = popup::links::newest(CHANGELOG).expect("CHANGELOG.md has no newest version");
+    assert_eq!(version, VERSION, "CHANGELOG.md doesn't have this version yet");
+    assert!(line.chars().count() <= 60 && !line.contains(['*', '`', '[', '#']), "{line}");
 }
