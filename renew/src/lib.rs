@@ -3,16 +3,20 @@
 //!
 //! What's trusted is one small text beside each release, `update.txt`, signed with a key that is never on GitHub. It says which
 //! version it is, how big the program is and what it adds up to. Whoever gets hold of the GitHub account, or of the line in between,
-//! can't make that text, so nothing of theirs is ever run. A release without it is no update.
+//! can't make that text, so nothing of theirs is ever run. A release without it is no update. What's different on Linux is in `linux`.
 //!
 //! With the feature `trial`, `RENEW_FROM` is asked instead of GitHub, and `RENEW_KEY` is the key that counts.
 
+#[cfg(target_os = "linux")]
+mod linux;
 mod place;
 mod release;
 mod updates;
 #[cfg(windows)]
 mod win;
 
+#[cfg(target_os = "linux")]
+pub use linux::{Brought, brought, root, started};
 pub use place::{Place, Start, put};
 pub use release::{Release, Version, newer, open, seal};
 pub use updates::{Answer, Stage, Updates, sees_to_itself};
@@ -59,6 +63,11 @@ fn keys() -> Vec<[u8; 64]> {
     if let Some(key) = std::env::var("RENEW_KEY").ok().and_then(|key| release::unhex(&key)).and_then(|key| key.try_into().ok()) {
         return vec![key];
     }
+    // The part for administrators hears nothing of whoever started it, so for a trial it's built with the key that counts.
+    #[cfg(feature = "trial")]
+    if let Some(key) = option_env!("RENEW_TRIAL_KEY").and_then(release::unhex).and_then(|key| key.try_into().ok()) {
+        return vec![key];
+    }
     KEYS.to_vec()
 }
 
@@ -74,7 +83,7 @@ impl App {
     /// Where what's being got waits: never beside the program. A virus scanner may have been told to leave the program's own place
     /// alone, and this one it looks at.
     pub fn waiting_room(&self) -> PathBuf {
-        std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from).join(&self.name).join("update")
+        self.room().join("update")
     }
 
     /// The page with every version, for a browser.
@@ -83,10 +92,37 @@ impl App {
     }
 }
 
+#[cfg(windows)]
+impl App {
+    /// The name that a release is signed for.
+    fn signed_for(&self) -> String {
+        self.name.clone()
+    }
+
+    /// Where the signed text is.
+    fn text_at(&self, from: &str) -> String {
+        format!("{from}/{}/releases/latest/download/update.txt", self.repo)
+    }
+
+    /// What a version is called in the waiting room, and where it's got from.
+    fn file_of(&self, version: Version) -> (String, String) {
+        (format!("{} {version}.exe", self.name), format!("{}/releases/download/v{version}/{}.exe", self.repo, self.name))
+    }
+
+    fn room(&self) -> PathBuf {
+        std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from).join(&self.name)
+    }
+
+    /// Whether a new version can be put in place without the system asking anyone for a password.
+    fn goes_unasked(&self) -> bool {
+        true
+    }
+}
+
 /// Asks for the newest version. `None` if there's nothing that was signed for this app.
 pub fn look(app: &App) -> Result<Option<(Release, String)>, String> {
     let mut text = Vec::new();
-    let status = get(&app.name, &format!("{}/{}/releases/latest/download/update.txt", from(), app.repo), TEXT, &mut |part| {
+    let status = get(&app.name, &app.text_at(&from()), TEXT, &mut |part| {
         text.extend_from_slice(part);
         true
     })?;
@@ -96,7 +132,7 @@ pub fn look(app: &App) -> Result<Option<(Release, String)>, String> {
         code => return Err(format!("GitHub said no ({code})")),
     }
     let text = String::from_utf8(text).map_err(|_| "That isn’t a release")?;
-    let release = open(&text, &app.name, &keys())?;
+    let release = open(&text, &app.signed_for(), &keys())?;
     Ok(Some((release, text)))
 }
 
@@ -104,7 +140,8 @@ pub fn look(app: &App) -> Result<Option<(Release, String)>, String> {
 pub fn fetch(app: &App, release: &Release, stop: &AtomicBool, far: &dyn Fn(u8)) -> Result<PathBuf, String> {
     let folder = app.waiting_room();
     std::fs::create_dir_all(&folder).map_err(|e| format!("Couldn’t save it: {e}"))?;
-    let file = folder.join(format!("{} {}.exe", app.name, release.version));
+    let (name, there) = app.file_of(release.version);
+    let file = folder.join(name);
     if check(app, release, &file).is_ok() {
         // It was here already, from the last time.
         return Ok(file);
@@ -116,7 +153,7 @@ pub fn fetch(app: &App, release: &Release, stop: &AtomicBool, far: &dyn Fn(u8)) 
         }
     }
     let mut bytes = Vec::with_capacity(release.size.min(PROGRAM) as usize);
-    let url = format!("{}/{}/releases/download/v{}/{}.exe", from(), app.repo, release.version, app.name);
+    let url = format!("{}/{there}", from());
     let status = get(&app.name, &url, release.size.min(PROGRAM), &mut |part| {
         bytes.extend_from_slice(part);
         far((bytes.len() as u64 * 100 / release.size.max(1)).min(100) as u8);
@@ -140,42 +177,28 @@ pub fn fetch(app: &App, release: &Release, stop: &AtomicBool, far: &dyn Fn(u8)) 
 
 pub(crate) const STOPPED: &str = "Stopped";
 
-/// Reads the program again and gives it back if it's whole, is what was signed, and Windows' virus scanner has nothing against it.
+/// Reads the program again and gives it back if it's whole, is what was signed, and, on Windows, the virus scanner has nothing against it.
 pub fn check(app: &App, release: &Release, file: &Path) -> Result<Vec<u8>, String> {
     let bytes = place::patiently(|| std::fs::read(file)).map_err(|_| "It isn’t there any more")?;
     release.fits(&bytes)?;
+    #[cfg(windows)]
     scan(&app.name, &bytes)?;
+    #[cfg(not(windows))]
+    let _ = app;
     Ok(bytes)
 }
 
 #[cfg(windows)]
 use win::{get, scan, sum, verify};
+#[cfg(target_os = "linux")]
+use linux::{get, is_signed, sum};
 
-#[cfg(not(windows))]
-fn get(_: &str, _: &str, _: u64, _: &mut dyn FnMut(&[u8]) -> bool) -> Result<u16, String> {
-    Err("Only on Windows".into())
+#[cfg(windows)]
+fn is_signed(key: &[u8; 64], words: &[u8], signature: &[u8; 64]) -> bool {
+    sum(words).is_ok_and(|sum| verify(key, &sum, signature))
 }
 
-#[cfg(not(windows))]
-fn scan(_: &str, _: &[u8]) -> Result<(), String> {
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn sum(_: &[u8]) -> Result<[u8; 32], String> {
-    Err("Only on Windows".into())
-}
-
-#[cfg(not(windows))]
-fn verify(_: &[u8; 64], _: &[u8; 32], _: &[u8; 64]) -> bool {
-    false
-}
-
-/// See the other one.
-#[cfg(not(windows))]
-pub fn started(_: &str) {}
-
-/// See the other one.
+/// Whether what's in front fills the whole screen. On Linux that's asked where the screen is known, in `popup`.
 #[cfg(not(windows))]
 pub fn is_busy() -> bool {
     false

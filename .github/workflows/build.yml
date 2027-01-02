@@ -5,7 +5,7 @@ on:
     branches: [main]
     tags: ["v*"]
     # The page alone needs no new build.
-    paths-ignore: ["README.md", "docs/**"]
+    paths-ignore: ["README.md", "docs/**", "linux/new/**"]
   pull_request:
 
 permissions:

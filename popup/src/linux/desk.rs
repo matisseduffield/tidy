@@ -59,6 +59,7 @@ static NAME: OnceLock<&'static str> = OnceLock::new();
 
 pub fn call_it(name: &'static str) {
     let _ = NAME.set(name);
+    let _ = own_program();
     // For Kit, and for anyone who wonders. Nothing else of the program has begun yet.
     if std::env::args().nth(1).is_some_and(|word| word == "--version") {
         println!("{name} {}", version());
@@ -72,6 +73,11 @@ pub fn version() -> &'static str {
 }
 pub fn name() -> &'static str {
     NAME.get().copied().unwrap_or("Popup")
+}
+/// Where this program is. It's looked up once, at the start: when a new version has taken its place the system calls it something else.
+pub fn own_program() -> Option<&'static Path> {
+    static OWN: OnceLock<Option<PathBuf>> = OnceLock::new();
+    OWN.get_or_init(|| std::env::current_exe().ok()).as_deref()
 }
 /// Whether this is the app, and not its tests.
 pub fn is_real() -> bool {
@@ -743,6 +749,9 @@ pub fn is_loose() -> bool {
 
 /// The icon, the keys, or another start: opens it, or puts it away if it's there.
 fn toggle(what: Heard) {
+    if is_aside() {
+        return;
+    }
     if let (Heard::Opened { .. }, Some(run)) = (what, POINTED.get()) {
         run();
     }
@@ -1291,7 +1300,7 @@ fn line_to_it() -> PathBuf {
     meeting_place().join(format!("{}.sock", name().to_lowercase()))
 }
 
-static ONLY: OnceLock<std::fs::File> = OnceLock::new();
+static ONLY: Mutex<Option<std::fs::File>> = Mutex::new(None);
 
 fn alone() -> Option<std::fs::File> {
     let _ = std::fs::create_dir_all(meeting_place());
@@ -1309,7 +1318,7 @@ fn tell_it(what: &[u8]) -> bool {
 pub fn first_instance(quietly: bool) -> bool {
     for _ in 0..50 {
         if let Some(file) = alone() {
-            let _ = ONLY.set(file);
+            *ONLY.lock().unwrap() = Some(file);
             return true;
         }
         if quietly || tell_it(b"open") {
@@ -1394,7 +1403,15 @@ pub fn with_board<T>(what: impl FnOnce(&mut Clipboard) -> Result<T, arboard::Err
     if board.is_none() {
         *board = Some(Clipboard::new().map_err(|why| why.to_string())?);
     }
-    what(board.as_mut().unwrap()).map_err(|why| why.to_string())
+    let holder = || x().and_then(X::holds_board).unwrap_or(0);
+    let before = holder();
+    let done = what(board.as_mut().unwrap()).map_err(|why| why.to_string());
+    // Only reading it changes nothing about whose it is.
+    let now = holder();
+    if now != before {
+        board_is_from(now);
+    }
+    done
 }
 
 // ------------------------------------------------------------ starting along
@@ -1421,7 +1438,7 @@ fn quoted(path: &str) -> String {
 }
 
 pub fn set_starts_with_windows(on: bool) -> Result<(), String> {
-    let program = std::env::var_os("APPIMAGE").map(PathBuf::from).or_else(|| std::env::current_exe().ok()).ok_or("The program can't be found.")?;
+    let program = std::env::var_os("APPIMAGE").map(PathBuf::from).or_else(|| own_program().map(PathBuf::from)).ok_or("The program can't be found.")?;
     starts_along(name(), &program, on)
 }
 
@@ -1501,11 +1518,71 @@ pub fn wants_calm() -> bool {
     is_real() && *CALM.get_or_init(|| Command::new("gsettings").args(["get", "org.gnome.desktop.interface", "enable-animations"]).stderr(Stdio::null()).output().is_ok_and(|said| said.stdout.starts_with(b"false")))
 }
 
-// Nothing takes over from a running one here: see `store`.
-pub fn step_aside() {}
-pub fn come_back(_: bool) {}
+// ------------------------------------------------------------ for a new version
+
+static ASIDE: AtomicBool = AtomicBool::new(false);
+/// Whether the icon was there, and which keys were asked for.
+type Had = (bool, Vec<Option<(u32, u32)>>);
+static HAD: Mutex<Option<Had>> = Mutex::new(None);
+
+/// Lets go of all that only one copy can have, for a new version that's about to start: the icon, the keys, and being the only one.
+/// Nothing should be written to the app's files from here on, see `is_aside`.
+pub fn step_aside() {
+    ASIDE.store(true, Relaxed);
+    if is_open() {
+        Window.hide();
+    }
+    let keys = KEYS.lock().unwrap().iter().map(|one| one.as_ref().map(|(asked, _)| *asked)).collect();
+    set_all_keys(&[]);
+    let icon = TRAY.lock().unwrap().take();
+    *HAD.lock().unwrap() = Some((icon.is_some(), keys));
+    if let Some(icon) = icon {
+        icon.shutdown().wait();
+    }
+    *ONLY.lock().unwrap() = None;
+}
+
+/// The new version didn't start, so this one goes on. `open` brings the popup back for whoever had it open.
+pub fn come_back(open: bool) {
+    *ONLY.lock().unwrap() = alone();
+    ASIDE.store(false, Relaxed);
+    if let Some((icon, keys)) = HAD.lock().unwrap().take() {
+        want_icon(icon);
+        set_all_keys(&keys);
+    }
+    // The other one may have taken the door.
+    std::thread::spawn(hear_others);
+    if open {
+        open_popup();
+    }
+}
+
+/// Whether a new version is taking over just now. The files are its own then.
 pub fn is_aside() -> bool {
-    false
+    ASIDE.load(Relaxed)
+}
+
+/// Whether someone would notice if this one went for a moment: something fills the whole screen, or what was copied here would be gone, as
+/// it's only there as long as the program that it's from.
+pub fn is_needed() -> bool {
+    let Some(x) = x() else { return false };
+    let fills = || Some(x.numbers(x.in_front()?, "_NET_WM_STATE")?.contains(&x.atom("_NET_WM_STATE_FULLSCREEN")?));
+    let ours = BOARD_IS.load(Relaxed);
+    fills() == Some(true) || ours != 0 && !is_wayland() && x.holds_board() == Some(ours)
+}
+
+/// The window that what was copied here is from. Every desktop with Wayland keeps what was copied by itself.
+static BOARD_IS: AtomicU32 = AtomicU32::new(0);
+
+/// Something was copied from this window of ours.
+pub fn board_is_from(window: u32) {
+    BOARD_IS.store(window, Relaxed);
+}
+
+impl X {
+    fn holds_board(&self) -> Option<u32> {
+        Some(self.line.get_selection_owner(self.atom("CLIPBOARD")?).ok()?.reply().ok()?.owner)
+    }
 }
 
 #[cfg(test)]

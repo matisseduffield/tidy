@@ -1,5 +1,11 @@
 # What's new in Tidy
 
+## 0.14.1 · 2 January 2027
+On Linux, new versions can come by themselves
+- Tidy asks once how you'd like them: automatically, just tell you, or never. Nothing goes online before you answer
+- Each one is checked before it's put in place, and the old one comes back if the new one doesn't start
+- Nothing changes on Windows
+
 ## 0.14.0 · 2 January 2027
 New buttons in the popup
 - Clean up and Startup in colour, and one long button to find anything

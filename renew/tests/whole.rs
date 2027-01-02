@@ -10,15 +10,20 @@ fn name() -> String {
 }
 
 const MARK: &str = "\nmade up: ";
+const EXE: &str = if cfg!(windows) { "Made up.exe" } else { "Made up" };
+const PREVIOUS: &str = if cfg!(windows) { "Made up (previous).exe" } else { "Made up (previous)" };
 
 fn main() {
     let own = fs::read(std::env::current_exe().unwrap()).unwrap();
     if std::env::args().any(|arg| arg == "--minimized") {
         return act(&own);
     }
-    // SAFETY: nothing else runs in here yet.
-    unsafe { std::env::set_var("RENEW_TEST", name()) };
     let folder = std::env::temp_dir().join(format!("renew-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()));
+    // SAFETY: nothing else runs in here yet.
+    unsafe {
+        std::env::set_var("RENEW_TEST", name());
+        std::env::set_var("XDG_CACHE_HOME", folder.join("cache"));
+    }
     for (what, test) in [("works", works as fn(&Path, &[u8])), ("falls back", falls_back), ("nothing there yet", nothing_there_yet), ("refuses", refuses)] {
         // A folder of its own: a program from the one before may still be on its way out, and Windows keeps its file until then.
         let own_folder = folder.join(what);
@@ -59,21 +64,52 @@ fn made(own: &[u8], like: &str) -> Vec<u8> {
 fn app(folder: &Path) -> App {
     let data = folder.join("data");
     fs::create_dir_all(&data).unwrap();
-    App { name: name(), repo: "nobody/nothing".into(), exe: folder.join("Made up.exe"), data, files: vec!["settings.json".into(), "missing.json".into(), "kept/latest.dat".into()] }
+    App { name: name(), repo: "nobody/nothing".into(), exe: folder.join(EXE), data, files: vec!["settings.json".into(), "missing.json".into(), "kept/latest.dat".into()] }
 }
 
 fn release(program: &[u8]) -> Release {
-    Release::of(Version(0, 2, 0), program).unwrap()
+    Release::of(Version(0, 2, 0), &sent(program)).unwrap()
+}
+
+/// What lies on GitHub: for Windows that's the program itself, and for Linux an archive with it.
+#[cfg(windows)]
+fn sent(program: &[u8]) -> Vec<u8> {
+    program.to_vec()
+}
+
+#[cfg(target_os = "linux")]
+fn sent(program: &[u8]) -> Vec<u8> {
+    let folder = std::env::temp_dir().join(format!("{}-sent", name()));
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(folder.join(name())).unwrap();
+    fs::write(folder.join(name()).join(name().to_lowercase()), program).unwrap();
+    // The same each time, so that its sum is too.
+    let made = std::process::Command::new("tar").args(["--mtime=@0", "--sort=name", "-I", "gzip -n1", "-cf", "-", "-C"]).arg(&folder).arg(name()).output().unwrap();
+    assert!(made.status.success());
+    fs::remove_dir_all(folder).unwrap();
+    made.stdout
+}
+
+/// On Windows that's so for every program.
+fn may_run(_exe: &Path) {
+    #[cfg(target_os = "linux")]
+    fs::set_permissions(_exe, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
 }
 
 /// Puts it there, and says what came of it and how often room was made and taken back.
 fn go(app: &App, folder: &Path, program: &[u8], start: Start) -> (Result<(), String>, i32, i32) {
     let file = folder.join("waiting.exe");
-    fs::write(&file, program).unwrap();
+    fs::write(&file, sent(program)).unwrap();
     let (aside, back) = (Cell::new(0), Cell::new(0));
     let place = Place { start, aside: &|| { aside.set(aside.get() + 1); Ok(()) }, back: &|| back.set(back.get() + 1) };
     let went = put(app, &release(program), &file, &place);
     (went, aside.get(), back.get())
+}
+
+fn sorted(names: &[&str]) -> Vec<String> {
+    let mut all: Vec<_> = names.iter().map(|name| (*name).to_owned()).collect();
+    all.sort();
+    all
 }
 
 fn names(folder: &Path) -> Vec<String> {
@@ -92,6 +128,7 @@ fn works(folder: &Path, own: &[u8]) {
     // The old one runs all the while, as it does when it puts the new one there itself.
     let asleep = folder.join("asleep.exe");
     fs::write(&asleep, made(own, "hangs")).unwrap();
+    may_run(&asleep);
     fs::rename(&asleep, &app.exe).unwrap();
     let old = made(own, "hangs");
     let mut running = std::process::Command::new(&app.exe).arg("--minimized").spawn().unwrap();
@@ -104,17 +141,17 @@ fn works(folder: &Path, own: &[u8]) {
     assert_eq!(go(&app, folder, &new, Start::Quietly), (Ok(()), 1, 0));
     assert!(running.try_wait().unwrap().is_none(), "it's for the old one itself to go");
     assert!(fs::read(&app.exe).unwrap() == new);
-    assert!(fs::read(folder.join("Made up (previous).exe")).unwrap() == old);
+    assert!(fs::read(folder.join(PREVIOUS)).unwrap() == old);
     assert_eq!(fs::read_to_string(app.data.join("previous").join("settings.json")).unwrap(), "mine");
     assert_eq!(fs::read_to_string(app.data.join("previous/kept/latest.dat")).unwrap(), "in a folder");
     assert_eq!(fs::read_to_string(folder.join("ran.txt")).unwrap(), "new");
-    assert_eq!(names(folder), ["Made up (previous).exe", "Made up.exe", "data", "ran.txt"]);
+    assert_eq!(names(folder), sorted(&[PREVIOUS, EXE, "data", "ran.txt"]));
     running.kill().unwrap();
     running.wait().unwrap();
     // And once more, over the copies from last time.
     fs::write(app.data.join("settings.json"), "mine, later").unwrap();
     assert_eq!(go(&app, folder, &made(own, "newer"), Start::Quietly).0, Ok(()));
-    assert!(fs::read(folder.join("Made up (previous).exe")).unwrap() == new);
+    assert!(fs::read(folder.join(PREVIOUS)).unwrap() == new);
     assert_eq!(fs::read_to_string(app.data.join("previous").join("settings.json")).unwrap(), "mine, later");
 }
 
@@ -124,7 +161,7 @@ fn falls_back(folder: &Path, own: &[u8]) {
     fs::write(&app.exe, &old).unwrap();
     fs::write(app.data.join("settings.json"), "mine").unwrap();
     // The one from before the last update is still there afterwards too.
-    fs::write(folder.join("Made up (previous).exe"), "older").unwrap();
+    fs::write(folder.join(PREVIOUS), "older").unwrap();
     for bad in ["stops", "spoils", "hangs"] {
         let since = Instant::now();
         let (went, aside, back) = go(&app, folder, &made(own, bad), Start::Quietly);
@@ -133,8 +170,8 @@ fn falls_back(folder: &Path, own: &[u8]) {
         assert!(bad == "hangs" || since.elapsed() < Duration::from_secs(30), "it's not waited for once it's gone");
         assert!(fs::read(&app.exe).unwrap() == old);
         assert_eq!(fs::read_to_string(app.data.join("settings.json")).unwrap(), "mine");
-        assert_eq!(names(folder), ["Made up (previous).exe", "Made up.exe", "data", "waiting.exe"]);
-        assert_eq!(fs::read(folder.join("Made up (previous).exe")).unwrap(), b"older");
+        assert_eq!(names(folder), sorted(&[PREVIOUS, EXE, "data", "waiting.exe"]));
+        assert_eq!(fs::read(folder.join(PREVIOUS)).unwrap(), b"older");
     }
     // Not even a program.
     let (went, ..) = go(&app, folder, b"MZ nothing", Start::Quietly);
@@ -143,11 +180,11 @@ fn falls_back(folder: &Path, own: &[u8]) {
 
 fn nothing_there_yet(folder: &Path, own: &[u8]) {
     let mut app = app(folder);
-    app.exe = folder.join("new folder").join("Made up.exe");
+    app.exe = folder.join("new folder").join(EXE);
     let new = made(own, "new");
     assert_eq!(go(&app, folder, &new, Start::Not).0, Ok(()));
     assert!(fs::read(&app.exe).unwrap() == new);
-    assert_eq!(names(&folder.join("new folder")), ["Made up.exe"]);
+    assert_eq!(names(&folder.join("new folder")), [EXE]);
     // One that doesn't start leaves nothing behind.
     fs::remove_file(&app.exe).unwrap();
     assert_eq!(go(&app, folder, &made(own, "stops"), Start::Quietly).0, Err("It didn’t start".into()), "there's no old one");
@@ -161,15 +198,15 @@ fn refuses(folder: &Path, own: &[u8]) {
     let file = folder.join("waiting.exe");
     let untouched = || {
         assert!(fs::read(&app.exe).unwrap() == old);
-        assert_eq!(names(folder), ["Made up.exe", "data", "waiting.exe"]);
+        assert_eq!(names(folder), sorted(&[EXE, "data", "waiting.exe"]));
     };
     let never = Place { start: Start::Quietly, aside: &|| panic!("nobody has to make room for that"), back: &|| {} };
     // Changed after it was got.
-    fs::write(&file, made(own, "nex")).unwrap();
+    fs::write(&file, sent(&made(own, "nex"))).unwrap();
     assert!(put(&app, &release(&new), &file, &never).is_err());
     untouched();
     // Whoever runs doesn't want to go.
-    fs::write(&file, &new).unwrap();
+    fs::write(&file, sent(&new)).unwrap();
     let busy = Place { start: Start::Quietly, aside: &|| Err("busy".into()), back: &|| panic!("it never left") };
     assert_eq!(put(&app, &release(&new), &file, &busy), Err("busy".into()));
     untouched();

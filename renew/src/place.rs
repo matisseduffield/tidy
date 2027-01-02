@@ -20,6 +20,18 @@ pub(crate) fn patiently<T>(mut action: impl FnMut() -> io::Result<T>) -> io::Res
     action()
 }
 
+/// What an error of the system is called.
+#[cfg(windows)]
+const NO: &str = "Windows didn’t let it";
+#[cfg(not(windows))]
+const NO: &str = "The system didn’t let it";
+
+/// What the one from before is called, after its own name.
+#[cfg(windows)]
+const PREVIOUS: &str = " (previous).exe";
+#[cfg(not(windows))]
+const PREVIOUS: &str = " (previous)";
+
 /// Writes, flushes, and reads it back.
 pub(crate) fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let failed = |e: io::Error| format!("Couldn’t save it: {e}");
@@ -55,16 +67,23 @@ fn beside(exe: &Path, what: &str) -> Result<PathBuf, String> {
 pub fn put(app: &App, release: &Release, file: &Path, place: &Place<'_>) -> Result<(), String> {
     let _only_one = lock(app)?;
     let bytes = check(app, release, file)?;
+    #[cfg(target_os = "linux")]
+    let bytes = crate::linux::program_in(app, &bytes)?;
     let exe = &app.exe;
     if let Some(folder) = exe.parent() {
         fs::create_dir_all(folder).map_err(|e| format!("Couldn’t make its folder: {e}"))?;
     }
-    let (fresh, old) = (beside(exe, ".new")?, beside(exe, " (previous).exe")?);
+    let (fresh, old) = (beside(exe, ".new")?, beside(exe, PREVIOUS)?);
     // The one from before that is only let go once the new one has started.
     let older = beside(exe, ".older")?;
     // All that can go wrong while the old one still runs goes wrong now.
     write(&fresh, &bytes).inspect_err(|_| {
         let _ = fs::remove_file(&fresh);
+    })?;
+    #[cfg(target_os = "linux")]
+    crate::linux::may_run(&fresh, exe).map_err(|e| {
+        let _ = fs::remove_file(&fresh);
+        format!("Couldn’t save it: {e}")
     })?;
     let give_up = |why: String| {
         let _ = patiently(|| fs::remove_file(&fresh));
@@ -80,7 +99,7 @@ pub fn put(app: &App, release: &Release, file: &Path, place: &Place<'_>) -> Resu
     let had_older = there && old.exists();
     if had_older && let Err(e) = patiently(|| fs::rename(&old, &older)) {
         (place.back)();
-        return Err(give_up(format!("Windows didn’t let it: {e}")));
+        return Err(give_up(format!("{NO}: {e}")));
     }
     let older_back = || {
         if had_older {
@@ -90,9 +109,9 @@ pub fn put(app: &App, release: &Release, file: &Path, place: &Place<'_>) -> Resu
     if there && let Err(e) = patiently(|| fs::rename(exe, &old)) {
         older_back();
         (place.back)();
-        return Err(give_up(format!("Windows didn’t let it: {e}")));
+        return Err(give_up(format!("{NO}: {e}")));
     }
-    let went = patiently(|| fs::rename(&fresh, exe)).map_err(|e| format!("Windows didn’t let it: {e}")).and_then(|()| run(app, place.start));
+    let went = patiently(|| fs::rename(&fresh, exe)).map_err(|e| format!("{NO}: {e}")).and_then(|()| run(app, place.start));
     let Err(mut why) = went else {
         let _ = fs::remove_file(file);
         if had_older {
@@ -118,10 +137,10 @@ pub fn put(app: &App, release: &Release, file: &Path, place: &Place<'_>) -> Resu
 
 /// The app's own files as they were, in a folder beside them. Only of the last time: older copies of a locked file would still open with
 /// an older password.
-struct Kept(Vec<(PathBuf, Vec<u8>)>);
+pub(crate) struct Kept(Vec<(PathBuf, Vec<u8>)>);
 
 impl Kept {
-    fn copy(app: &App) -> Result<Self, String> {
+    pub(crate) fn copy(app: &App) -> Result<Self, String> {
         let folder = app.data.join("previous");
         let mut all = Vec::new();
         for name in &app.files {
@@ -146,7 +165,7 @@ impl Kept {
     }
 
     /// Only what the new one changed is written again.
-    fn put_back(&self) {
+    pub(crate) fn put_back(&self) {
         for (path, bytes) in &self.0 {
             if patiently(|| fs::read(path)).is_ok_and(|now| now == *bytes) {
                 continue;
@@ -162,12 +181,5 @@ impl Kept {
 #[cfg(windows)]
 use crate::win::{lock, run};
 
-#[cfg(not(windows))]
-fn lock(_: &App) -> Result<(), String> {
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn run(_: &App, _: Start) -> Result<(), String> {
-    Ok(())
-}
+#[cfg(target_os = "linux")]
+use crate::linux::{lock, run};
