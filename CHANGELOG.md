@@ -1,5 +1,11 @@
 # What's new in Tidy
 
+## 0.14.0 · 2 January 2027
+New buttons in the popup
+- Clean up and Startup in colour, and one long button to find anything
+- The long button shows the keys that open it from anywhere
+- Backup is in the big window, no longer in the popup
+
 ## 0.13.0 · 2 January 2027
 Pull the popup bigger
 - Drag any edge of the popup to make it bigger. Two clicks on the edge bring it back

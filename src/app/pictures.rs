@@ -723,6 +723,44 @@ fn only_deep_folders() {
 }
 
 /// The popup pulled to each of the sizes in TIDY_PULLED, as "304x0 480x500": 0 is as it comes.
+/// The buttons below the rings in every state they have.
+#[test]
+#[ignore = "only when pictures are wanted"]
+fn only_the_buttons() {
+    let folder = std::path::PathBuf::from(std::env::var_os("TIDY_PICTURES").expect("TIDY_PICTURES says where they go"));
+    for scale in [1.0, 2.0] {
+        let mut s = Screen::new(scale);
+        let save = |s: &Screen, name: &str| clear(&s.paper, &s.ctx, s.size(), scale).save(folder.join(format!("{name} {scale}.png"))).unwrap();
+        s.open(false);
+        s.wait(1.0);
+        save(&s, "1 popup");
+        for (name, words) in [("2 clean up", "Clean up"), ("3 startup", "Startup"), ("4 find", "Find anything")] {
+            s.point(s.place(words));
+            save(&s, name);
+        }
+        s.point(Pos2::ZERO);
+        let all = s.app.spaces.clone();
+        for many in [1, 3, 4] {
+            s.app.spaces = all.iter().cycle().take(many).cloned().enumerate().map(|(at, space)| Space { letter: (b'C' + at as u8) as char, ..space }).collect();
+            s.wait(1.0);
+            save(&s, &format!("5 drives {many}"));
+        }
+        s.app.spaces = all;
+        s.app.picked.clear();
+        s.app.weigh_up();
+        let mut first = s.app.starts[0].clone();
+        (first.on, first.weight) = (true, Some(Weight::Heavy));
+        s.app.starts = vec![first; 15];
+        s.app.prefs.keys = tidy::prefs::Keys::CtrlSpace;
+        s.wait(1.0);
+        save(&s, "6 clean");
+        s.app.known = (false, false);
+        s.app.prefs.keys = tidy::prefs::Keys::None;
+        s.wait(0.5);
+        save(&s, "7 looking");
+    }
+}
+
 #[test]
 #[ignore = "only when pictures are wanted"]
 fn pulled_pictures() {

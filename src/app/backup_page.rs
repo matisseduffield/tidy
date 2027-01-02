@@ -135,19 +135,6 @@ impl App {
         }
     }
 
-    /// A few words for the popup.
-    pub(super) fn backup_words(&self) -> String {
-        let items = &self.keeping.kept.items;
-        let bad = items.iter().filter(|item| item.trouble.is_some()).count();
-        if self.keeping.copying.is_some() { "Copying".into() }
-        else if items.is_empty() { "Set up".into() }
-        else if items.iter().all(|item| item.trouble == Some(Trouble::Away)) { if let to @ To::Drive(_) = self.place() { format!("Needs {}", to.name()) } else { "Out of reach".into() } }
-        else if bad > 0 { format!("{bad} not copied") }
-        else if items.iter().any(|item| item.sure == 0) { "Not copied yet".into() }
-        else if self.is_late() { ago(items.iter().map(|item| item.sure).min().unwrap_or(0), self.now()) }
-        else { "All safe".into() }
-    }
-
     fn is_late(&self) -> bool {
         self.prefs.often != Often::ByHand && self.late().next().is_some()
     }

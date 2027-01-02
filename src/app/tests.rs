@@ -235,6 +235,30 @@ fn the_popup_says_what_matters() {
 }
 
 #[test]
+fn the_buttons_are_two_and_a_long_one_and_backup_is_only_in_the_window() {
+    let mut screen = popup();
+    assert!(!screen.has("Backup"), "{:?}", screen.words());
+    let place = |screen: &Screen, words: &str| screen.texts.iter().find(|(text, _)| text == words).unwrap_or_else(|| panic!("{words} isn't in {:?}", screen.words())).1;
+    // Beside each other, and the same way in from the edge of their own half.
+    let (one, two, long) = (place(&screen, "Clean up"), place(&screen, "Startup"), place(&screen, "Find anything"));
+    assert!((one.top() - two.top()).abs() < 1.0 && (two.left() - one.left() - 148.0).abs() < 1.0 && long.top() > one.bottom());
+    // Many apps still fit in front of the drawing.
+    let mut first = screen.app.starts[0].clone();
+    (first.on, first.weight) = (true, Some(Weight::Heavy));
+    screen.app.starts = vec![first; 15];
+    screen.wait(0.3);
+    assert!(place(&screen, "15 heavy apps").right() < screen.size().x - ROOM - 8.0 - 42.0);
+    // The keys are only there if they do something.
+    assert!(place(&screen, "Win").left() > long.right() && screen.has("Alt") && screen.has("Space"));
+    screen.app.prefs.keys = tidy::prefs::Keys::None;
+    screen.wait(0.3);
+    assert!(!screen.has("Win") && !screen.has("Space") && screen.has("Find anything"));
+    screen.press("Find anything");
+    assert!(screen.app.page == Page::Find);
+    assert!(window(Section::Settings).has("Backup"));
+}
+
+#[test]
 fn nothing_moves_once_it_has_settled() {
     for screen in [popup(), window(Section::Drives), window(Section::Clean), window(Section::Apps), window(Section::Startup), window(Section::Settings), window(Section::About)] {
         assert!(screen.delay > Duration::from_secs(60), "{:?} {:?}", screen.delay, screen.words());
@@ -963,7 +987,6 @@ fn another_drive_knows_nothing_yet() {
     screen.app.prefs.often = tidy::prefs::Often::ByHand;
     screen.app.move_copies(To::Drive('E'));
     assert!(screen.app.keeping.kept.items.iter().all(|item| item.sure == 0 && item.copies == 0));
-    assert_eq!(screen.app.backup_words(), "Not copied yet");
 }
 
 #[test]
@@ -1502,7 +1525,7 @@ fn copies_go_on_after_the_clock_was_wrong() {
     screen.app.keeping.kept.items.iter_mut().for_each(|item| item.sure = later);
     // Also without copying by itself it doesn't say that all is safe.
     screen.app.see_drives();
-    assert_eq!(screen.app.backup_words(), "Not copied yet");
+    assert!(screen.app.keeping.kept.items.iter().all(|item| item.sure == 0));
     screen.app.copy_if_due();
     assert!(screen.app.keeping.copying.is_some());
     (screen.app.prefs.clear_at, screen.app.prefs.counted) = (1, later);

@@ -10,7 +10,9 @@ const RINGS: f32 = 156.0;
 const TALLER: f32 = 64.0;
 const RING_WIDE: f32 = 136.0;
 pub(super) const WIDEST: f32 = 600.0;
-const ROW: f32 = 54.0;
+/// Clean up and Startup, and the long one below them.
+const TILE: f32 = 62.0;
+const LONG: f32 = 48.0;
 const GAP: f32 = 8.0;
 const LINE: f32 = 42.0;
 
@@ -30,7 +32,7 @@ fn across(many: usize) -> usize {
 /// How high the popup's first page is by itself, and how many lines of rings are on it.
 fn itself(many: usize) -> (f32, usize) {
     let lines = many.div_ceil(across(many));
-    (lines as f32 * (RINGS + GAP) + 2.0 * ROW + GAP + 2.0 * MARGIN, lines)
+    (lines as f32 * (RINGS + GAP) + TILE + GAP + LONG + 2.0 * MARGIN, lines)
 }
 
 /// The colours of the drives' rings. A drive that's nearly full is red whatever its own colour is.
@@ -110,7 +112,8 @@ impl App {
             }
         }
         let wide = (area.width() - GAP) / 2.0;
-        let row = |at: usize| Rect::from_min_size(pos2(area.left() + (at % 2) as f32 * (wide + GAP), area.bottom() - if at < 2 { 2.0 * ROW + GAP } else { ROW }), vec2(wide, ROW));
+        let row = |at: usize| Rect::from_min_size(pos2(area.left() + at as f32 * (wide + GAP), area.bottom() - LONG - GAP - TILE), vec2(wide, TILE));
+        let below = Rect::from_min_max(pos2(area.left(), area.bottom() - LONG), area.max);
         let size = self.picked_size();
         let words = match self.known.0 {
             _ if self.clearing => "Clearing".into(),
@@ -122,7 +125,7 @@ impl App {
             if self.asked_about().is_empty() { self.open_window(window::Section::Clean, None) } else { self.page = Page::Ask }
         }
         if let Some(gone) = motion::run(&ctx, cleared(), 0.75) {
-            sparks(ui.painter(), row(0).left_center() + vec2(24.0, 0.0), gone / 0.75);
+            sparks(ui.painter(), drawn(row(0)), gone / 0.75);
         }
         let on = self.starts.iter().filter(|start| start.on);
         let heavy = on.clone().filter(|start| start.weight == Some(Weight::Heavy)).count();
@@ -140,12 +143,9 @@ impl App {
         }
         // Another program may have those keys, and then they'd do nothing here.
         let works = self.prefs.keys != tidy::prefs::Keys::None && !platform::keys_taken();
-        let keys = if works { self.prefs.keys.name().replace(" + ", " ") } else { "Apps and files".into() };
-        if tile(ui, row(2), Icon::Search, BLUE, "Find", &keys) {
+        let keys: Vec<&str> = if works { self.prefs.keys.name().split(" + ").collect() } else { vec![] };
+        if find_tile(ui, below, &keys) {
             self.begin_find();
-        }
-        if tile(ui, row(3), Icon::Shield, TEAL, "Backup", &self.backup_words()) {
-            self.open_window(window::Section::Backup, None);
         }
     }
 
@@ -210,20 +210,50 @@ impl App {
     }
 }
 
-/// One of the four at the bottom. True if it was pressed.
-fn tile(ui: &egui::Ui, rect: Rect, icon: Icon, colour: Color32, name: &str, words: &str) -> bool {
+/// Where the drawing of a tile is.
+fn drawn(rect: Rect) -> Pos2 { rect.right_center() - vec2(27.0, 0.0) }
+
+/// A button in a deep colour, lit from the top right like the tiles on the map. Also gives back how much it's pointed at.
+fn lit(ui: &egui::Ui, rect: Rect, colour: Color32, name: &str) -> (bool, f32) {
     let answer = press(ui, rect, Id::unique(("tile", name)), name);
+    let near = near(ui.ctx(), &answer);
+    map_art::ground(ui.painter(), rect, 13.0, colour, 1.0);
+    // More of its own colour: white would make it grey.
+    let grown = Rect::from_center_size(rect.center(), rect.size() * vec2(0.94 + 0.06 * near, 0.84 + 0.16 * near));
+    ui.painter().rect_filled(grown, round(13.0), colour.gamma_multiply(0.20 * near));
+    focused(ui.painter(), rect, 13.0, &answer);
+    (answer.clicked(), near)
+}
+
+/// One of the two below the rings. True if it was pressed.
+fn tile(ui: &egui::Ui, rect: Rect, icon: Icon, colour: Color32, name: &str, words: &str) -> bool {
+    let (pressed, near) = lit(ui, rect, colour, name);
     let painter = ui.painter();
-    painter.rect_filled(rect, round(12.0), CARD);
-    glow(painter, rect, 12.0, 13, near(ui.ctx(), &answer));
-    focused(painter, rect, 12.0, &answer);
-    badge(painter, rect.left_center() + vec2(24.0, 0.0), icon, colour, 28.0);
-    let left = rect.left_center() + vec2(47.0, 0.0);
-    write(painter, left - vec2(0.0, 8.5), name, bold(13.5), rect.width() - 54.0, TEXT);
+    draw(painter, drawn(rect), icon, 29.0 + 2.0 * near, 1.35, bright(colour));
+    let (left, wide) = (rect.left_center() + vec2(13.0, 0.0), rect.width() - 57.0);
+    write(painter, left - vec2(0.0, 9.0), name, bold(14.0), wide, TEXT);
     if words.is_empty() {
-        spinner(ui, left + vec2(6.0, 9.0), 12.0, QUIET);
+        spinner(ui, left + vec2(6.0, 10.0), 12.0, white(176));
     } else {
-        write(painter, left + vec2(0.0, 9.0), words, medium(12.0), rect.width() - 54.0, QUIET);
+        write(painter, left + vec2(0.0, 9.5), words, medium(12.0), wide, white(176));
     }
-    answer.clicked()
+    pressed
+}
+
+/// The long one at the bottom, with the keys that do the same from anywhere.
+fn find_tile(ui: &egui::Ui, rect: Rect, keys: &[&str]) -> bool {
+    let (pressed, near) = lit(ui, rect, BLUE, "Find");
+    let painter = ui.painter();
+    draw(painter, rect.left_center() + vec2(24.0, 0.0), Icon::Search, 21.0 + 1.5 * near, 1.6, bright(BLUE));
+    let mut right = rect.right() - 12.0;
+    for key in keys.iter().rev() {
+        let wide = layout(painter, key, medium(11.5), 80.0, TEXT).size().x + 13.0;
+        let cap = Rect::from_min_max(pos2(right - wide, rect.center().y - 10.5), pos2(right, rect.center().y + 10.5));
+        painter.rect_filled(cap, round(6.0), Color32::from_black_alpha(84));
+        write_mid(painter, cap.center(), key, medium(11.5), 80.0, white(190));
+        right = cap.left() - 4.0;
+    }
+    let left = rect.left() + 45.0;
+    write(painter, pos2(left, rect.center().y), "Find anything", bold(14.0), right - 4.0 - left, TEXT);
+    pressed
 }
