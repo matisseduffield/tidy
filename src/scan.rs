@@ -203,6 +203,7 @@ impl Work {
 pub fn drive(root: &Path, helpers: usize, progress: &Progress) -> Option<Drive> {
     let work = Mutex::new(Work { all: vec![], names: String::new(), files: vec![], todo: vec![Job { at: 0, path: root.to_owned(), place: Place::default(), copies: false }], busy: 0, asleep: 0 });
     work.lock().unwrap().add("", 0);
+    let own = device(root);
     let (more, shut, twice, endings) = (Condvar::new(), AtomicU64::new(0), Twice::default(), Mutex::new(HashMap::<String, Sum>::new()));
     std::thread::scope(|scope| {
         for _ in 0..helpers.max(1) {
@@ -220,7 +221,7 @@ pub fn drive(root: &Path, helpers: usize, progress: &Progress) -> Option<Drive> 
                     };
                     now.busy += 1;
                     drop(now);
-                    let found = look(&job, &twice, &mut seen);
+                    let found = if job.at != 0 && device(&job.path) != own { Ok(Found::default()) } else { look(&job, &twice, &mut seen) };
                     if found.is_err() { shut.fetch_add(1, Relaxed); }
                     let Found { own, files, many, names, works } = found.unwrap_or_default();
                     progress.bytes.fetch_add(own.iter().sum(), Relaxed);
@@ -280,6 +281,12 @@ pub(crate) fn shared(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     fs::symlink_metadata(path).ok().filter(|about| about.nlink() > 1).map(|about| (about.dev(), about.ino()))
 }
+
+/// Which drive a folder is on, where others can be somewhere inside.
+#[cfg(unix)]
+fn device(path: &Path) -> Option<u64> { fs::symlink_metadata(path).ok().map(|about| std::os::unix::fs::MetadataExt::dev(&about)) }
+#[cfg(not(unix))]
+fn device(_: &Path) -> Option<u64> { None }
 
 fn look(job: &Job, twice: &Twice, endings: &mut HashMap<String, Sum>) -> io::Result<Found> {
     let place = job.place.kind();

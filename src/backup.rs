@@ -26,7 +26,7 @@ pub enum To {
 impl To {
     /// `D:` or `Google Drive`.
     pub fn name(&self) -> String {
-        match self { Self::Drive(letter) => format!("{letter}:"), Self::Folder { name, .. } => name.clone() }
+        match self { Self::Drive(letter) => crate::machine::called(*letter), Self::Folder { name, .. } => name.clone() }
     }
 
     /// Where something in it is: `on D:` or `in Google Drive`.
@@ -42,6 +42,8 @@ impl To {
     /// Whether that's in the place itself. A copy beside it would be of no use.
     pub fn has(&self, path: &Path) -> bool {
         match self {
+            #[cfg(target_os = "linux")]
+            Self::Drive(letter) if popup::platform::is_real() => crate::linux::letter_of(path) == Some(*letter),
             Self::Drive(letter) => path.to_string_lossy().to_uppercase().starts_with(&format!("{letter}:")),
             Self::Folder { path: place, .. } => really(path).starts_with(really(place)),
         }
@@ -67,7 +69,7 @@ impl To {
 
     /// The folder that all copies are in. In the cloud there may be another PC's beside this one's.
     pub fn all(&self, pc: &str) -> PathBuf {
-        match self { Self::Drive(letter) => PathBuf::from(format!("{letter}:/")).join(PLACE), Self::Folder { path, .. } => path.join(PLACE).join(folder_name(pc)) }
+        match self { Self::Drive(letter) => crate::machine::root(*letter).join(PLACE), Self::Folder { path, .. } => path.join(PLACE).join(folder_name(pc)) }
     }
 }
 

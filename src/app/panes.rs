@@ -329,7 +329,7 @@ pub fn keys(painter: &Painter, end: Pos2, says: &str, ink: Color32) -> f32 {
     let mut left = end.x;
     for key in says.split(" + ").collect::<Vec<_>>().into_iter().rev() {
         let galley = layout(painter, key, bold(12.0), 120.0, ink);
-        let rect = Rect::from_min_max(pos2(left - (galley.size().x.ceil() + 14.0).max(22.0), end.y - 11.0), pos2(left, end.y + 11.0));
+        let rect = Rect::from_min_max(pos2(left - (galley.size().x.ceil() + beside(says)).max(22.0), end.y - 11.0), pos2(left, end.y + 11.0));
         painter.rect_filled(rect.translate(vec2(0.0, 1.5)), round(6.0), Color32::from_black_alpha(110));
         painter.rect_filled(rect, round(6.0), KEY);
         painter.galley(pos2(motion::near(painter.ctx(), rect.center().x - galley.size().x / 2.0), motion::near(painter.ctx(), rect.center().y - galley.size().y / 2.0)), galley, ink);
@@ -338,11 +338,14 @@ pub fn keys(painter: &Painter, end: Pos2, says: &str, ink: Color32) -> f32 {
     end.x - left - 4.0
 }
 
+/// The room beside a key's name. The key that Linux calls Super needs more letters than Win.
+fn beside(says: &str) -> f32 { if says.starts_with("Super") { 9.0 } else { 14.0 } }
+
 const KEY: Color32 = Color32::from_rgb(0x34, 0x39, 0x3D);
 
 /// How wide `keys` draws them.
 pub fn keys_width(painter: &Painter, says: &str) -> f32 {
-    says.split(" + ").map(|key| (layout(painter, key, bold(12.0), 120.0, TEXT).size().x.ceil() + 14.0).max(22.0) + 4.0).sum::<f32>() - 4.0
+    says.split(" + ").map(|key| (layout(painter, key, bold(12.0), 120.0, TEXT).size().x.ceil() + beside(says)).max(22.0) + 4.0).sum::<f32>() - 4.0
 }
 
 /// One of a few big choices on a group, with room for a drawing above its name. Whether it was pressed, and how far it's the one that counts.

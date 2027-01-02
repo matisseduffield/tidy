@@ -7,7 +7,7 @@ pub const ALL: [Kind; 6] = [Kind::Games, Kind::Videos, Kind::Apps, Kind::Windows
 
 impl Kind {
     pub fn name(self) -> &'static str {
-        ["Games", "Videos", "Apps", "Windows", "Photos", "Other"][self as usize]
+        ["Games", "Videos", "Apps", popup::here("Windows", "System"), "Photos", "Other"][self as usize]
     }
 }
 
@@ -20,10 +20,25 @@ pub fn of_folder(parts: &[String]) -> Option<Kind> {
     match low.first()?.as_str() {
         "windows" | "windows.old" | "$windows.~bt" | "recovery" | "system volume information" => Some(Kind::Windows),
         "program files" | "program files (x86)" | "programdata" => Some(Kind::Apps),
+        first if of_linux(first).is_some() => of_linux(first),
+        "home" if is_kept_by_apps(low.get(2).map_or("", String::as_str)) => Some(Kind::Apps),
         "users" if low.get(2).is_some_and(|p| p == "appdata") => Some(Kind::Apps),
         _ => None,
     }
 }
+
+/// The folders right on the drive that belong to Linux itself, and the one that's for apps.
+fn of_linux(first: &str) -> Option<Kind> {
+    if !cfg!(target_os = "linux") { return None }
+    match first {
+        "usr" | "bin" | "sbin" | "lib" | "lib32" | "lib64" | "etc" | "var" | "boot" | "root" | "srv" | "tmp" | "lost+found" => Some(Kind::Windows),
+        "opt" | "snap" | "nix" => Some(Kind::Apps),
+        _ => None,
+    }
+}
+
+/// In someone's own folder: what apps keep there and nobody sees.
+fn is_kept_by_apps(name: &str) -> bool { cfg!(target_os = "linux") && matches!(name, ".cache" | ".config" | ".local" | ".var" | ".mozilla" | ".cargo" | ".rustup" | ".npm" | "snap") }
 
 /// The same as `of_folder`, worked out while going down: what a folder is only depends on what's above it and its own name. Going through
 /// a drive asks this for every folder there is.
@@ -50,9 +65,9 @@ impl Place {
                 0 => match low {
                     "windows" | "windows.old" | "$windows.~bt" | "recovery" | "system volume information" => Some(Kind::Windows),
                     "program files" | "program files (x86)" | "programdata" => Some(Kind::Apps),
-                    _ => None,
+                    first => of_linux(first),
                 },
-                2 if self.users && low == "appdata" => Some(Kind::Apps),
+                2 if self.users && (low == "appdata" || is_kept_by_apps(low)) => Some(Kind::Apps),
                 _ => self.kind,
             };
             let before = match low {
@@ -62,7 +77,7 @@ impl Place {
                 "xboxgames" | "gog games" => Before::Games,
                 _ => Before::Nothing,
             };
-            Self { kind, deep: self.deep.saturating_add(1), users: if self.deep == 0 { low == "users" } else { self.users }, before }
+            Self { kind, deep: self.deep.saturating_add(1), users: if self.deep == 0 { low == "users" || cfg!(target_os = "linux") && low == "home" } else { self.users }, before }
         })
     }
 }

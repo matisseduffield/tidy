@@ -81,7 +81,7 @@ pub fn leave() {
 }
 
 /// Another start of the app wants this one to stop, or Windows is about to stop them all. Runs on the thread of the icon's window.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn asked(by_windows: bool) {
     if by_windows && FIRST.get().is_none() && LAST.get().is_none() && state().many == 0 {
         // Nothing would be lost, so Windows can end it whenever it likes.

@@ -36,10 +36,7 @@ pub fn asleep(name: &str, version: &str, folder: &std::path::Path) -> Updates {
 
 /// Then there's no switch for new versions either.
 pub fn from_store() -> bool {
-    #[cfg(windows)]
-    return crate::store::from_store();
-    #[cfg(not(windows))]
-    false
+    crate::store::from_store()
 }
 
 fn about(name: &str, data: std::path::PathBuf, files: &[&str]) -> renew::App {

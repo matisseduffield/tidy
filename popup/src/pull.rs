@@ -350,8 +350,9 @@ fn going() -> Id {
 
 /// Gives the window its size, shadow and all that's over the sheet included, in the screen's own dots.
 pub fn place(window: Window, size: (i32, i32)) {
-    STATE.with_borrow_mut(|state| state.size = size);
-    if !busy() {
+    // On Linux the window itself follows the mouse: nothing there tells the app right before a picture.
+    STATE.with_borrow_mut(|state| (state.size, state.ends) = (size, state.ends && cfg!(windows)));
+    if !busy() || cfg!(target_os = "linux") {
         window.place(Some(size));
     }
 }

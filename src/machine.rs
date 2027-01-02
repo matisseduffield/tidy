@@ -15,7 +15,24 @@ pub struct Space {
 }
 
 impl Space {
+    /// `C:` on Windows, and on Linux the name that it has.
+    pub fn called(&self) -> String { called(self.letter) }
+
     pub fn used(&self) -> u64 { self.total.saturating_sub(self.free) }
+}
+
+/// What a drive is called where it's mentioned.
+pub fn called(letter: char) -> String {
+    #[cfg(target_os = "linux")]
+    if let Some(name) = crate::linux::called(letter) { return name }
+    format!("{letter}:")
+}
+
+/// The folder that everything on it is in.
+pub fn root(letter: char) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    if crate::linux::called(letter).is_some() { return crate::linux::root(letter) }
+    format!("{letter}:/").into()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, serde::Serialize, serde::Deserialize)]
@@ -25,7 +42,7 @@ impl Junk {
     pub const ALL: [Self; 6] = [Self::Bin, Self::Temporary, Self::Reports, Self::Leftovers, Self::Downloads, Self::Zips];
 
     pub fn name(self) -> &'static str {
-        ["Recycle Bin", "Temporary files", "Crash reports", "Game leftovers", "Old downloads", "Opened zips"][self as usize]
+        [popup::here("Recycle Bin", "Trash"), "Temporary files", "Crash reports", "Game leftovers", "Old downloads", "Opened zips"][self as usize]
     }
 
     /// Nobody misses these. The others may be someone's own, so they're never picked for them, and go to the Recycle Bin.
@@ -121,7 +138,7 @@ pub trait Machine: Send + Sync {
         let same = sift::unchanged(files);
         let going: Vec<PathBuf> = files.iter().zip(&same).filter(|(_, same)| **same).map(|((path, ..), _)| path.clone()).collect();
         let mut ends = self.recycle_all(&going).into_iter();
-        same.into_iter().map(|same| if same { ends.next().unwrap_or_else(|| Err("Windows wouldn’t move that".into())) } else { Err("That’s not there any more".into()) }).collect()
+        same.into_iter().map(|same| if same { ends.next().unwrap_or_else(|| Err(popup::here("Windows wouldn’t move that", "It wouldn’t go to the trash").into())) } else { Err("That’s not there any more".into()) }).collect()
     }
     /// One file, but only if that other file is there and the same, looked at again right now.
     fn recycle_twin(&self, path: &Path, stays: &Path) -> Result<(), String> {
@@ -515,10 +532,16 @@ pub fn known_as() -> &'static str {
 /// `TIDY_MADE_UP=1` for the made-up PC, `TIDY_ONLY_LOOKING=1` for the real one with its hands tied.
 pub fn find() -> Arc<dyn Machine> {
     #[cfg(windows)]
-    {
-        if std::env::var_os("TIDY_MADE_UP").is_none() {
-            return if std::env::var_os("TIDY_ONLY_LOOKING").is_some() { Arc::new(OnlyLooking(crate::win::Real)) } else { Arc::new(crate::win::Real) };
-        }
+    use crate::win::Real;
+    #[cfg(target_os = "linux")]
+    use crate::linux::Real;
+    // On Linux the tests have a made-up PC too.
+    #[cfg(windows)]
+    let real = true;
+    #[cfg(target_os = "linux")]
+    let real = popup::platform::is_real();
+    if std::env::var_os("TIDY_MADE_UP").is_none() && real {
+        return if std::env::var_os("TIDY_ONLY_LOOKING").is_some() { Arc::new(OnlyLooking(Real)) } else { Arc::new(Real) };
     }
     Arc::new(MadeUp { slow: true, ..Default::default() })
 }

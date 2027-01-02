@@ -1077,7 +1077,7 @@ impl App {
             return self.say_bad("Only looking");
         }
         if let Err(why) = platform::set_starts_with_windows(!self.along) {
-            self.say_bad(if popup::store::from_store() { &why } else { "Windows refused that" });
+            self.say_bad(if popup::store::from_store() { &why } else { popup::here("Windows refused that", "That couldn’t be changed") });
         }
         self.along = platform::starts_with_windows();
     }

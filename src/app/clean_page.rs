@@ -440,7 +440,7 @@ impl App {
                 sign(painter, rect.left_center() + vec2(27.0, 0.0), icon, 21.0, ICON);
                 let left = rect.left_center() + vec2(54.0, 0.0);
                 // Of games the folders are all the same, but for the drive.
-                let whose = if junk == Junk::Leftovers { format!("Steam on {}:", known.to_string_lossy().trim_start_matches(r"\\?\").chars().next().unwrap_or('C')) } else { place(&above(known)) };
+                let whose = if junk == Junk::Leftovers { steam_on(known) } else { place(&above(known)) };
                 let wide = rect.width() - 212.0;
                 write(painter, left - vec2(0.0, 8.5), &name, bold(13.5), wide, TEXT);
                 write(painter, left + vec2(0.0, 9.0), &format!("{}, {} {}", whose, if junk == Junk::Bin { "deleted" } else { "changed" }, ago(item.at, self.now())), medium(12.0), wide, QUIET);
@@ -467,3 +467,10 @@ fn glow_round(painter: &Painter, middle: Pos2, size: f32, at: f32) {
     if at > 0.0 { painter.circle_filled(middle, size * (0.6 + 0.4 * at), white(26).gamma_multiply(at)); }
 }
 
+
+/// Which drive that Steam folder is on.
+fn steam_on(path: &std::path::Path) -> String {
+    #[cfg(target_os = "linux")]
+    if let Some(letter) = tidy::linux::letter_of(path) { return format!("Steam on {}", tidy::machine::called(letter)) }
+    format!("Steam on {}:", path.to_string_lossy().trim_start_matches(r"\\?\").chars().next().unwrap_or('C'))
+}

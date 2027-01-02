@@ -1,0 +1,70 @@
+name: Linux
+
+on:
+  push:
+    branches: [main]
+    # Not the "v*" of Windows: these are releases of their own, and never the latest one, as that's where the apps on Windows look.
+    tags: ["linux-v*"]
+    paths-ignore: ["README.md", "docs/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # A program runs on the system it was built on and on newer ones, so this is an older one.
+    container: ubuntu:22.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - run: apt-get update -q && apt-get install -y -q --no-install-recommends ca-certificates curl gcc git libc6-dev python3
+      - uses: actions/checkout@v4
+      - run: curl --proto '=https' -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal && echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@v2
+      # The part that gets new versions is only for Windows, and so are most examples.
+      - run: XDG_RUNTIME_DIR="$(mktemp -d)" cargo test --locked --workspace --exclude renew --lib --bins --tests --no-fail-fast
+      - run: cargo build --release --locked
+      - run: python3 linux/pack.py target/release/tidy out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tidy-linux
+          path: out
+  try:
+    needs: build
+    runs-on: ubuntu-latest
+    # The oldest ones that the release promises, and a newer one. Mint 21 takes its packages from Ubuntu 22.04.
+    strategy:
+      fail-fast: false
+      matrix:
+        system: ["ubuntu:22.04", "debian:12", "ubuntu:24.04"]
+    container: ${{ matrix.system }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: Tidy-linux
+          path: out
+      - name: Install it and start it
+        run: bash linux/try.sh out/*.deb
+  release:
+    if: startsWith(github.ref, 'refs/tags/linux-v')
+    needs: try
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: Tidy-linux
+          path: out
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # A draft, so that someone looks at it first.
+        run: |
+          test -f "out/Tidy-${GITHUB_REF_NAME#linux-v}.deb"
+          sha256sum out/*
+          gh release create "$GITHUB_REF_NAME" out/* linux/THIRD-PARTY.txt --title "Tidy ${GITHUB_REF_NAME#linux-v} for Linux" --notes-file linux/news.md --draft --latest=false

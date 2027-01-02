@@ -17,7 +17,7 @@ pub enum Shown { #[default] Map, Folders, Kinds }
 pub enum Keys { None, AltSpace, CtrlSpace, #[default] WinAltSpace }
 
 impl Keys {
-    pub fn name(self) -> &'static str { ["Off", "Alt + Space", "Ctrl + Space", "Win + Alt + Space"][self as usize] }
+    pub fn name(self) -> &'static str { ["Off", "Alt + Space", "Ctrl + Space", popup::here("Win + Alt + Space", "Super + Alt + Space")][self as usize] }
 
     /// The way Windows wants them: which are held down, and the one that's pressed.
     pub fn codes(self) -> Option<(u32, u32)> {

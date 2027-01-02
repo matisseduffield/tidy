@@ -77,8 +77,10 @@ impl Sound {
         unsafe { PlaySoundW(wave.as_ptr().cast(), std::ptr::null_mut(), SND_MEMORY | SND_ASYNC | SND_NODEFAULT) };
     }
 
-    #[cfg(not(windows))]
-    pub fn play(self, _: u8) {}
+    #[cfg(target_os = "linux")]
+    pub fn play(self, percent: u8) {
+        crate::desk::play(self.wave(f32::from(percent) / 100.0));
+    }
 }
 
 #[cfg(test)]

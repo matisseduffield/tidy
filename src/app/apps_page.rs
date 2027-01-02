@@ -158,7 +158,7 @@ fn pick(picked: &mut HashSet<Sort>, kind: Sort) { if !picked.remove(&kind) { pic
 /// Where that is, in a few words.
 fn whereabouts(left: &Left) -> String {
     let low: Vec<String> = left.places.iter().map(|path| path.to_string_lossy().replace('\\', "/").to_lowercase()).collect();
-    if left.kind == Sort::Startup { return "Windows’ startup list".into() }
+    if left.kind == Sort::Startup { return popup::here("Windows’ startup list", "The startup list").into() }
     if left.kind == Sort::Shortcuts {
         let menu = low.iter().any(|path| path.contains("/start menu/"));
         let desk = low.iter().any(|path| !path.contains("/start menu/"));
@@ -386,8 +386,8 @@ impl App {
     fn app_table(&mut self, ui: &egui::Ui, room: Rect) {
         let ctx = ui.ctx().clone();
         title(ui, room, "Apps");
-        let wide = button_width(ui, "Store apps", false);
-        if button(ui, Rect::from_center_size(pos2(room.right() - 32.0 - wide / 2.0, 33.0), vec2(wide, 30.0)), Id::unique("store apps"), "Store apps", None, Kind::Quiet, true) { self.machine.uninstall(None) }
+        let wide = button_width(ui, popup::here("Store apps", "App store"), false);
+        if button(ui, Rect::from_center_size(pos2(room.right() - 32.0 - wide / 2.0, 33.0), vec2(wide, 30.0)), Id::unique("store apps"), popup::here("Store apps", "App store"), None, Kind::Quiet, true) { self.machine.uninstall(None) }
         self.app_tabs(ui, room);
         let table = Rect::from_min_max(pos2(room.left(), TOP + 42.0), pos2(room.right(), WINDOW.y - EDGE));
         let area = paper(ui.painter(), table, SUM);
@@ -499,7 +499,7 @@ impl App {
     fn app_heads(&mut self, ui: &egui::Ui, table: Rect) {
         let (ctx, painter) = (ui.ctx().clone(), ui.painter());
         let middle = table.top() + HEAD / 2.0;
-        let columns = [(Order::Name, Icon::Apps, "App", 12.0, WHEN), (Order::Newest, Icon::Calendar, "Installed", WHEN, MAKER), (Order::Maker, Icon::Person, "Maker", MAKER, STATE), (Order::Startup, Icon::Rocket, "Startup", STATE, 536.0), (Order::Size, Icon::Drive, "Size", 536.0, table.width())];
+        let columns = [(Order::Name, Icon::Apps, "App", 12.0, WHEN), (Order::Newest, Icon::Calendar, "Installed", WHEN, MAKER), (Order::Maker, Icon::Person, popup::here("Maker", "From"), MAKER, STATE), (Order::Startup, Icon::Rocket, "Startup", STATE, 536.0), (Order::Size, Icon::Drive, "Size", 536.0, table.width())];
         for (order, icon, name, from, to) in columns {
             let rect = Rect::from_min_max(pos2(table.left() + from, table.top()), pos2(table.left() + to, table.top() + HEAD));
             let answer = press(ui, rect, Id::unique(("app head", name)), &format!("Sort by {}", name.to_lowercase()));
@@ -599,14 +599,14 @@ impl App {
             said(0, "Not known");
         }
         if app.boots.iter().any(|id| self.starts.iter().any(|start| start.id() == *id)) {
-            let answer = press(ui, line(1), Id::unique(("app along", app.id())), "Starts with Windows");
+            let answer = press(ui, line(1), Id::unique(("app along", app.id())), popup::here("Starts with Windows", "Starts by itself"));
             lit(line(1), &answer);
             toggle(ui, line(1).right_center() - vec2(30.0, 0.0), answer.id, self.boots(app));
             if answer.clicked() { self.switch_boots(app) }
         } else {
             said(1, if app.boots_known { "No" } else { "Not known" });
         }
-        named(1, Icon::Rocket, "Starts with Windows", 160.0, TEXT);
+        named(1, Icon::Rocket, popup::here("Starts with Windows", "Starts by itself"), 160.0, TEXT);
 
         let last = line(2);
         if let Some(going) = &self.installed.going {
@@ -720,11 +720,11 @@ impl App {
         let looking = !self.installed.typed.trim().is_empty();
         let (icon, words, what) = match self.installed.tab {
             // Store apps are only in Windows' own list.
-            _ if looking => (Icon::Search, "No app like that here", "Look in Windows"),
+            _ if looking => (Icon::Search, "No app like that here", popup::here("Look in Windows", "Look in the app store")),
             Tab::Big => (Icon::Drive, "Nothing over 1 GB", "All apps"),
             Tab::New => (Icon::Calendar, "Nothing new this month", "All apps"),
             Tab::Startup => (Icon::Rocket, "None of them starts along", "All apps"),
-            Tab::All => (Icon::Apps, "No apps here", "Look in Windows"),
+            Tab::All => (Icon::Apps, "No apps here", popup::here("Look in Windows", "Look in the app store")),
         };
         let middle = area.center();
         sign(ui.painter(), middle - vec2(0.0, 58.0), icon, 26.0, ICON);
@@ -799,7 +799,7 @@ impl App {
         let (first, second) = match () {
             () if gone.moving => ("Moving".to_owned(), "this can take a moment"),
             () if gone.picked.is_empty() => ("Nothing picked".into(), "all of it stays"),
-            () => (if size > 0 { kinds::size(counting(&ctx, "left", size)) } else { "Picked".into() }, if gone.picked.contains(&Sort::Data) { "with your settings, to the Recycle Bin" } else { "goes to the Recycle Bin" }),
+            () => (if size > 0 { kinds::size(counting(&ctx, "left", size)) } else { "Picked".into() }, if gone.picked.contains(&Sort::Data) { popup::here("with your settings, to the Recycle Bin", "with your settings, to the trash") } else { popup::here("goes to the Recycle Bin", "goes to the trash") }),
         };
         let words = write(ui.painter(), pos2(table.left() + 14.0, y), &first, bold(13.5), 200.0, TEXT);
         write(ui.painter(), pos2(words.right() + 8.0, y), second, medium(13.0), 280.0, QUIET);
@@ -840,10 +840,10 @@ impl App {
         let kept = gone.left.iter().map(|left| left.kind.name()).collect::<Vec<_>>();
         let words = match (gone.ended.unwrap_or(0), &kept[..]) {
             (0, []) if gone.left.is_empty() => "Nothing stayed behind".to_owned(),
-            (0, _) => "What you picked is in the Recycle Bin".into(),
-            (size, []) => format!("{} more in the Recycle Bin", kinds::size(size)),
-            (size, [one]) => format!("{} more in the Recycle Bin. {one} stayed", kinds::size(size)),
-            (size, _) => format!("{} more in the Recycle Bin", kinds::size(size)),
+            (0, _) => popup::here("What you picked is in the Recycle Bin", "What you picked is in the trash").into(),
+            (size, []) => format!("{} more in the {}", kinds::size(size), popup::here("Recycle Bin", "trash")),
+            (size, [one]) => format!("{} more in the {}. {one} stayed", kinds::size(size), popup::here("Recycle Bin", "trash")),
+            (size, _) => format!("{} more in the {}", kinds::size(size), popup::here("Recycle Bin", "trash")),
         };
         write_mid(ui.painter(), middle + vec2(0.0, 110.0), &words, medium(14.0), 520.0, QUIET);
         let wide = button_width(ui, "All apps", false).max(96.0);

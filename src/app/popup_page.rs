@@ -87,7 +87,7 @@ impl App {
         for (at, space) in spaces.iter().enumerate() {
             let corner = area.min + vec2((at % columns) as f32 * (wide + GAP), (at / columns) as f32 * (high + GAP));
             let rect = Rect::from_min_size(corner, vec2(wide, high));
-            let name = format!("{}:", space.letter);
+            let name = space.called();
             let answer = press(ui, rect, Id::unique(("ring", space.letter)), &name);
             let painter = ui.painter();
             card(painter, rect);
@@ -101,7 +101,9 @@ impl App {
             }
             let opening = motion::follow(&ctx, answer.id.with("full"), if self.unseen { 0.0 } else { part }, 0.5);
             gauge(painter, middle, 36.5 * big, 9.0 * big.sqrt(), opening, drive_colour(at, space));
-            write_mid(painter, middle, &name, bold(18.0 * big), 60.0 * big, TEXT);
+            // On Linux drives have names, not letters.
+            let high = match name.chars().count() { ..=3 => 18.0, ..=7 => 14.0, _ => 11.5 };
+            write_mid(painter, middle, &name, bold(high * big), 60.0 * big, TEXT);
             write_mid(painter, pos2(middle.x, rect.bottom() - 38.0), &kinds::size(if self.prefs.used { space.used() } else { space.free }), bold(14.5), wide - 12.0, TEXT);
             let words = if self.prefs.used { "used" } else { "free" };
             // Of how much it is, once there's room to say that.
@@ -152,7 +154,7 @@ impl App {
     /// Whether what's picked can be had back.
     pub(super) fn what_goes(&self) -> &'static str {
         let own = Junk::ALL.into_iter().any(|junk| !junk.safe() && self.is_picked(junk));
-        if own { "Your own files go to the Recycle Bin" } else { "This can’t be undone" }
+        if own { popup::here("Your own files go to the Recycle Bin", "Your own files go to the trash") } else { "This can’t be undone" }
     }
 
     pub(super) fn ask(&mut self, ui: &mut egui::Ui, sheet: Rect) {

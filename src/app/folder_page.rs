@@ -163,7 +163,7 @@ enum Act { In(Root, Option<Rect>), Back }
 impl App {
     /// How someone got here, from the drive down.
     pub(super) fn crumbs(&self, letter: char, root: Root) -> Vec<Crumb> {
-        let mut all = vec![Crumb { name: format!("{letter}:"), root: Some(Root::Folder(0)) }];
+        let mut all = vec![Crumb { name: tidy::machine::called(letter), root: Some(Root::Folder(0)) }];
         let Some(look) = self.looks.get(&letter) else { return all };
         match root {
             Root::Kind(kind) => all.push(Crumb { name: kind.name().into(), root: None }),
@@ -256,7 +256,7 @@ impl App {
                 let file = &drive.folders[at].files[nth];
                 Line { share: 0.0, deep, path: drive.path(at).join(&file.name), name: file.name.clone(), size, kind, changed: file.changed, what: What::File }
             }
-            Thing::Rest => Line { share: 0.0, deep, path: PathBuf::new(), name: if root == Root::Folder(0) { "Hidden by Windows" } else { "Here and there" }.into(), size, kind, changed: 0, what: What::Rest },
+            Thing::Rest => Line { share: 0.0, deep, path: PathBuf::new(), name: if root == Root::Folder(0) { popup::here("Hidden by Windows", "Hidden by the system") } else { "Here and there" }.into(), size, kind, changed: 0, what: What::Rest },
         };
         let whole = matches!(root, Root::Folder(0) | Root::Kind(_));
         nest::within(drive, root).into_iter().filter(|(what, size, _)| *what != Thing::Rest || whole && *size >= WORTH).map(line).collect()

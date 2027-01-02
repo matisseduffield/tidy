@@ -149,7 +149,10 @@ pub fn style(ctx: &egui::Context) {
         }
     }
     ctx.set_fonts(fonts);
+    #[cfg(windows)]
     lend(ctx, std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_default().join("Fonts"));
+    #[cfg(target_os = "linux")]
+    crate::letters::lend(ctx);
     ctx.set_theme(egui::Theme::Dark);
     // Ctrl and plus would make everything bigger until the next start.
     ctx.options_mut(|o| o.zoom_with_keyboard = false);

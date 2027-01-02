@@ -25,6 +25,8 @@ pub mod thrown;
 pub mod tiles;
 pub mod twins;
 pub mod vdf;
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(windows)]
 pub mod win;
 

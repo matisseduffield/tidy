@@ -235,7 +235,7 @@ impl App {
     /// The title and the switches at its right.
     pub(super) fn drives_top(&self, ui: &egui::Ui, room: Rect, space: &Space, on: usize, view: View, deeper: Option<&[Crumb]>, known: bool) -> Option<Top> {
         let mut top = None;
-        let names: Vec<String> = self.spaces.iter().map(|space| format!("{}:", space.letter)).collect();
+        let names: Vec<String> = self.spaces.iter().map(|space| space.called()).collect();
         let mut end = pos2(room.right() - 32.0, 33.0);
         if names.len() > 1 {
             let words: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -429,7 +429,7 @@ impl App {
         match bad {
             Some(why) if failed == many => self.say_bad(why),
             Some(_) => self.say_bad(format!("{failed} of {many} stayed where they are")),
-            None => { self.say(format!("{} in the Recycle Bin", kinds::size(size))); self.sound(Sound::Done) }
+            None => { self.say(format!("{} in the {}", kinds::size(size), popup::here("Recycle Bin", "trash"))); self.sound(Sound::Done) }
         }
         self.refresh(true);
     }
@@ -442,7 +442,7 @@ impl App {
         let going = self.closer.going;
         let (first, second) = match () {
             () if going => ("Moving".to_owned(), "This can take a moment".to_owned()),
-            () if many > 0 => (format!("{} picked", kinds::size(counting(ui.ctx(), "to go", size))), format!("{}, to the Recycle Bin", plural(many, "file"))),
+            () if many > 0 => (format!("{} picked", kinds::size(counting(ui.ctx(), "to go", size))), format!("{}, to the {}", plural(many, "file"), popup::here("Recycle Bin", "trash"))),
             () => (words.0.into(), words.1.into()),
         };
         let left = rect.left_center() + vec2(18.0, 0.0);
@@ -574,7 +574,7 @@ impl App {
             }
             if answer.clicked() && !self.closer.going {
                 if !may {
-                    self.say(if loose { "There’s no Recycle Bin on this drive" } else { "Windows or an app needs that one" });
+                    self.say(if loose { "There’s no Recycle Bin on this drive" } else { popup::here("Windows or an app needs that one", "Linux or an app needs that one") });
                 } else {
                     if self.closer.picked.remove(&path).is_none() { self.closer.picked.insert(path, size); }
                     if let Some(panel) = &mut self.panel { panel.sure = false }
@@ -794,7 +794,7 @@ impl App {
         let (used, loose) = (space.used(), space.loose);
         let mut end = room.right() - 32.0;
         if self.spaces.len() > 1 {
-            let names: Vec<String> = self.spaces.iter().map(|space| format!("{}:", space.letter)).collect();
+            let names: Vec<String> = self.spaces.iter().map(|space| space.called()).collect();
             end -= segments_width(ui, &names.iter().map(String::as_str).collect::<Vec<_>>()) + 10.0;
         }
         let Some(look) = self.looks.get(&letter) else { return };

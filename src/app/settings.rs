@@ -218,7 +218,7 @@ impl App {
 
     fn own_groups(&mut self, panes: &mut Panes) {
         panes.left("Tidy", |rows| {
-            if rows.switch(Icon::Windows, "Start with Windows", &mut { self.along }) {
+            if rows.switch(if cfg!(windows) { Icon::Windows } else { Icon::Power }, popup::here("Start with Windows", "Start when I sign in"), &mut { self.along }) {
                 self.flip_along();
             }
             if let Some(loud) = choose(rows, Icon::Speaker, "Sounds", &[(0, "Off"), (35, "Soft"), (80, "Normal")], self.prefs.sounds) {
@@ -313,7 +313,7 @@ impl App {
                 if answer.clicked() { app.flip_safe(junk) }
             };
             ticked(self, rows, Junk::Bin, Some(&if self.prefs.bin_days == 0 { "All of it".into() } else { format!("Deleted over {} ago", days(self.prefs.bin_days)) }));
-            if let Some(days) = below(rows, "Recycle Bin", &[(0, "Any time"), (7, "1 week"), (30, "1 month"), (90, "3 months")], self.prefs.bin_days) { self.prefs.bin_days = days }
+            if let Some(days) = below(rows, popup::here("Recycle Bin", "Trash"), &[(0, "Any time"), (7, "1 week"), (30, "1 month"), (90, "3 months")], self.prefs.bin_days) { self.prefs.bin_days = days }
             ticked(self, rows, Junk::Temporary, Some(&format!("Older than {}", days(self.prefs.rest_days))));
             if let Some(days) = below(rows, "Temporary files", &[(2, "2 days"), (7, "1 week"), (30, "1 month")], self.prefs.rest_days) { self.prefs.rest_days = days }
             ticked(self, rows, Junk::Reports, None);
@@ -372,7 +372,7 @@ impl App {
                 self.prefs.clear_at = size;
                 (self.prefs.told_clear, self.prefs.counted) = (false, 0);
             }
-            if rows.switch(Icon::Rocket, "An app starts with Windows", &mut self.prefs.tell_starts) {
+            if rows.switch(Icon::Rocket, popup::here("An app starts with Windows", "An app starts by itself"), &mut self.prefs.tell_starts) {
                 // What's there now isn't new.
                 self.prefs.seen = self.known.1.then(|| self.starts.iter().map(Start::id).collect());
             }
@@ -385,11 +385,11 @@ impl App {
             if buttons(rows, Icon::Again, "Startup weights", &["Measure again"]).is_some() {
                 self.prefs.weights.clear();
                 self.fresh = None;
-                self.say(if self.along { "Measured at the next start" } else { "Needs Start with Windows" });
+                self.say(if self.along { "Measured at the next start" } else { popup::here("Needs Start with Windows", "Needs Start when I sign in") });
             }
             rows.switch(Icon::Gear, "Show drivers and shared parts", &mut self.prefs.parts);
         });
-        panes.right("", |rows| match buttons(rows, Icon::Windows, "Windows’ own settings", &["Storage", "Startup"]) {
+        panes.right("", |rows| match buttons(rows, if cfg!(windows) { Icon::Windows } else { Icon::Screen }, popup::here("Windows’ own settings", "The desktop’s own settings"), &["Storage", "Startup"]) {
             Some(0) => self.machine.windows_page("ms-settings:storagesense"),
             Some(_) => self.machine.windows_page("ms-settings:startupapps"),
             None => {}
@@ -493,7 +493,7 @@ impl App {
                 let at = f64::from(self.prefs.full_at);
                 if part < at {
                     if self.prefs.told.insert(space.letter) {
-                        news.push((format!("{}: is nearly full", space.letter), format!("{} free", kinds::size(space.free))));
+                        news.push((format!("{} is nearly full", space.called()), format!("{} free", kinds::size(space.free))));
                     }
                 } else if part > at + 2.0 {
                     self.prefs.told.remove(&space.letter);
@@ -508,8 +508,8 @@ impl App {
                 let new: Vec<&Start> = starts.iter().filter(|start| start.on && !seen.contains(&start.id())).collect();
                 match new[..] {
                     [] => {}
-                    [one] => news.push((format!("{} starts with Windows now", one.name), "Tidy can turn that off".into())),
-                    _ => news.push((format!("{} new apps start with Windows", new.len()), "Tidy can turn them off".into())),
+                    [one] => news.push((format!("{} {}", one.name, popup::here("starts with Windows now", "starts by itself now")), "Tidy can turn that off".into())),
+                    _ => news.push((format!("{} {}", new.len(), popup::here("new apps start with Windows", "new apps start by themselves")), "Tidy can turn them off".into())),
                 }
             }
         }

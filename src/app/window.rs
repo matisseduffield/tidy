@@ -94,9 +94,9 @@ pub(super) enum Removal {
 impl Removal {
     pub(super) fn says(&self) -> &'static str {
         match self {
-            Self::Bin(..) => "Goes to the Recycle Bin",
+            Self::Bin(..) => popup::here("Goes to the Recycle Bin", "Goes to the trash"),
             Self::Uninstall(Some(_)) => "Steam asks once more",
-            Self::Uninstall(None) => "Opens the list in Windows",
+            Self::Uninstall(None) => popup::here("Opens the list in Windows", "Opens the app store"),
         }
     }
 }
@@ -526,12 +526,12 @@ impl App {
         let asked = self.panel.as_ref().and_then(|panel| panel.switching.clone()).and_then(|id| starts.iter().find(|start| start.id() == id));
         let (words, below) = match asked {
             Some(start) if start.on => (format!("Stop starting {}?", start.name), "You can still open it yourself".to_owned()),
-            Some(start) => (format!("Start {} again?", start.name), "It opens along with Windows".into()),
+            Some(start) => (format!("Start {} again?", start.name), popup::here("It opens along with Windows", "It opens when you sign in").into()),
             None if !self.known.1 => ("Looking".into(), String::new()),
-            None if on == 0 => ("Nothing starts along".into(), "Windows starts as fast as it can".into()),
+            None if on == 0 => ("Nothing starts along".into(), popup::here("Windows starts as fast as it can", "Signing in is as fast as it can be").into()),
             None => {
                 let some = |many: usize, what: &str| format!("{many} {what}{}", if many == 1 { "" } else { "s" });
-                (if heavy == 0 { "Nothing heavy".into() } else { some(heavy, "heavy app") }, if on == 1 { "1 starts with Windows".into() } else { format!("{on} start with Windows") })
+                (if heavy == 0 { "Nothing heavy".into() } else { some(heavy, "heavy app") }, if on == 1 { popup::here("1 starts with Windows", "1 starts by itself").into() } else { format!("{on} {}", popup::here("start with Windows", "start by themselves")) })
             }
         };
         let hero = hero(ui, room, Icon::Rocket, ORANGE, &words, &below);

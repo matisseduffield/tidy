@@ -416,7 +416,15 @@ fn what_changed_since_it_was_agreed_to_stays() {
     let (old, other) = (made.file("old.iso", 70), made.file("other.iso", 70));
     let look = || { let (old, zips) = clean::downloads(&made.0, later(200), Rules::default()); [[old], [zips]] };
     let agreed = look();
-    let still = || { let now = look(); [0, 1].map(|kind| clean::still(&agreed[kind], &now[kind]).into_iter().map(|item| (item.path, item.size)).collect::<Vec<_>>()) };
+    // In which order they come is up to the disk.
+    let still = || {
+        let now = look();
+        [0, 1].map(|kind| {
+            let mut all: Vec<_> = clean::still(&agreed[kind], &now[kind]).into_iter().map(|item| (item.path, item.size)).collect();
+            all.sort();
+            all
+        })
+    };
     assert_eq!(still(), [vec![(old.clone(), 70), (other.clone(), 70)], vec![(zip, 100)]]);
     // The folder that made the zip one too many is gone, and one of the old ones was written to.
     fs::remove_dir_all(made.0.join("one")).unwrap();

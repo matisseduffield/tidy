@@ -17,6 +17,10 @@ pub struct Screen {
     pub texts: Vec<(String, Rect)>,
     pub paper: Paper,
     pub delay: Duration,
+    /// When the last picture was done, by the real clock.
+    drawn: Instant,
+    /// Whether messages go by the real clock even so.
+    real: bool,
     /// Whether the window was told to go along with the mouse.
     moved: bool,
     pub folder: PathBuf,
@@ -35,7 +39,7 @@ impl Screen {
         let pc = Arc::new(MadeUp::default());
         let mut app = App::with(ctx.clone(), window, folder.clone(), pc.clone(), events);
         app.frozen = Some(pc.now);
-        Self { ctx, app, pc, tell, time: 0.0, texts: Vec::new(), paper: Paper::default(), delay: Duration::MAX, moved: false, folder }
+        Self { ctx, app, pc, tell, time: 0.0, texts: Vec::new(), paper: Paper::default(), delay: Duration::MAX, drawn: Instant::now(), real: false, moved: false, folder }
     }
 
     pub fn open(&mut self, menu: bool) {
@@ -78,6 +82,8 @@ impl Screen {
 
     pub fn frame(&mut self, events: Vec<E>) {
         self.time += 1.0 / 60.0;
+        let begun = Instant::now();
+        self.hold_message((begun - self.drawn).saturating_sub(Duration::from_secs(1) / 60));
         let mut input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size())), time: Some(self.time), events, focused: true, ..Default::default() };
         input.viewports.entry(input.viewport_id).or_default().focused = Some(true);
         self.app.take_events();
@@ -97,6 +103,14 @@ impl Screen {
         }
         self.paper.take(out.textures_delta, out.shapes);
         assert!(!self.texts.iter().any(|(t, _)| t.contains('🔥') || t.contains("use of")), "two things share an id: {:?}", self.words());
+        self.hold_message(begun.elapsed());
+        self.drawn = Instant::now();
+    }
+
+    /// A message goes by the real clock, and a slow machine takes so long for a picture that it would be gone before anyone looked. So drawing
+    /// takes none of its time, and what's between two pictures at most as much as it does here.
+    fn hold_message(&mut self, late: Duration) {
+        if let Some(toast) = self.app.toast.as_mut().filter(|_| !self.real) { toast.since = (toast.since + late).min(Instant::now()) }
     }
 
     pub fn point(&mut self, at: Pos2) {
@@ -2172,6 +2186,7 @@ fn names_gathered_for_another_choice_do_not_count() {
 #[test]
 fn a_message_is_as_bright_as_it_gets() {
     let mut screen = window(Section::About);
+    screen.real = true;
     screen.app.tell.send(News::Opened("studio".into(), Err("That’s not there any more".into()))).unwrap();
     screen.ctx.request_repaint();
     // The way it goes for real: the next frame comes when it was asked for.
