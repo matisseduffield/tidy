@@ -721,3 +721,35 @@ fn only_deep_folders() {
         save(&format!("d3 inside {many}"), &screen);
     }
 }
+
+/// The popup pulled to each of the sizes in TIDY_PULLED, as "304x0 480x500": 0 is as it comes.
+#[test]
+#[ignore = "only when pictures are wanted"]
+fn pulled_pictures() {
+    let folder = std::path::PathBuf::from(std::env::var_os("TIDY_PICTURES").expect("TIDY_PICTURES says where they go"));
+    let scale = std::env::var("TIDY_SCALE").ok().and_then(|scale| scale.parse().ok()).unwrap_or(2.0);
+    let mut s = Screen::new(scale);
+    s.open(false);
+    s.wait(1.0);
+    for (at, size) in std::env::var("TIDY_PULLED").unwrap().split_whitespace().enumerate() {
+        let some = |text: &str| text.parse::<f32>().ok().filter(|size| *size > 0.0);
+        let (wide, high) = size.split_once('x').unwrap();
+        pull::pull_to(some(wide), some(high));
+        for _ in 0..if at == 0 { 1 } else { 3 } {
+            s.wait(if at == 0 { 1.0 } else { 0.0 });
+            s.frame(vec![]);
+        }
+        clear(&s.paper, &s.ctx, s.size(), scale).save(folder.join(format!("p{at:03}.png"))).unwrap();
+    }
+}
+
+/// On black and on white, and what's between them is how solid it is.
+fn clear(paper: &Paper, ctx: &egui::Context, size: Vec2, scale: f32) -> image::RgbaImage {
+    let (dark, light) = (paper.draw(ctx, size, scale, Color32::BLACK), paper.draw(ctx, size, scale, Color32::WHITE));
+    image::RgbaImage::from_fn(dark.width(), dark.height(), |x, y| {
+        let (on, off) = (dark.get_pixel(x, y).0, light.get_pixel(x, y).0);
+        let solid = 255 - (off[1] - on[1].min(off[1]));
+        let part = |at: usize| if solid == 0 { 0 } else { (u32::from(on[at]) * 255 / u32::from(solid)).min(255) as u8 };
+        image::Rgba([part(0), part(1), part(2), solid])
+    })
+}

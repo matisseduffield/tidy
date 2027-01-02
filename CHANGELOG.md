@@ -1,5 +1,11 @@
 # What's new in Tidy
 
+## 0.13.0 · 2 January 2027
+Pull the popup bigger
+- Drag any edge of the popup to make it bigger. Two clicks on the edge bring it back
+- More room shows bigger rings, and how big each drive is
+- It keeps its size, and nothing changes until you pull it
+
 ## 0.12.0 · 1 January 2027
 Folders open as a list with a map beside it
 - Press something in the list or on the map, and it lights up in the other

@@ -1,10 +1,15 @@
 //! The popup: a ring for each drive, what can go, and what starts along. Its menu, and the question before anything is cleared.
 
 use super::*;
+use popup::pull::Limits;
 
 /// The line under the question, on whether it can be had back.
 const SAYS: f32 = 16.0;
 const RINGS: f32 = 156.0;
+/// How much higher a ring's card gets, and how wide it is at least, in a popup that's pulled to another size.
+const TALLER: f32 = 64.0;
+const RING_WIDE: f32 = 136.0;
+pub(super) const WIDEST: f32 = 600.0;
 const ROW: f32 = 54.0;
 const GAP: f32 = 8.0;
 const LINE: f32 = 42.0;
@@ -13,11 +18,19 @@ const MENU: [Choice; 2] = [Choice::Settings, Choice::Quit];
 
 /// How many rings are beside each other.
 fn across(many: usize) -> usize {
-    match many {
+    let itself = match many {
         0 | 1 => 1,
         3 | 5.. => 3,
         _ => 2,
-    }
+    };
+    let fit = ((pull::wide() - 2.0 * MARGIN + GAP) / (RING_WIDE + GAP)) as usize;
+    itself.max(fit.min(many))
+}
+
+/// How high the popup's first page is by itself, and how many lines of rings are on it.
+fn itself(many: usize) -> (f32, usize) {
+    let lines = many.div_ceil(across(many));
+    (lines as f32 * (RINGS + GAP) + 2.0 * ROW + GAP + 2.0 * MARGIN, lines)
 }
 
 /// The colours of the drives' rings. A drive that's nearly full is red whatever its own colour is.
@@ -27,18 +40,31 @@ pub(super) fn drive_colour(at: usize, space: &Space) -> Color32 {
 }
 
 impl App {
+    /// Whether what's there now goes by the size someone pulled the popup to.
+    pub(super) fn is_pulled(&self) -> bool {
+        self.page == Page::Main && self.panel.is_none()
+    }
+
+    pub(super) fn limits(&self) -> Option<Limits> {
+        let many = self.spaces.len().clamp(1, 6);
+        let (itself, lines) = itself(many);
+        // Two rings in more than this would be lost in it.
+        let wide = if many > 2 { WIDEST } else { 480.0 };
+        self.is_pulled().then(|| Limits { least: vec2(WIDTH, itself), most: vec2(wide, itself + lines as f32 * TALLER) })
+    }
+
     pub(super) fn whole(&self) -> Vec2 {
         let inside = match self.page {
             Page::Menu => return menu::size(&MENU, &self.updates) + Vec2::splat(2.0 * ROOM),
             Page::News => notice::PAGE - 2.0 * MARGIN,
             Page::Main => {
-                let many = self.spaces.len().clamp(1, 6);
-                many.div_ceil(across(many)) as f32 * (RINGS + GAP) + 2.0 * ROW + GAP
+                let (itself, lines) = itself(self.spaces.len().clamp(1, 6));
+                pull::high(itself, itself + lines as f32 * TALLER) - 2.0 * MARGIN
             }
             Page::Find => find_page::high(),
             Page::Ask => 104.0 + SAYS + self.asked_about().len().max(1) as f32 * LINE + 8.0 + 14.0 + 38.0 + 4.0,
         };
-        vec2(WIDTH, inside + 2.0 * MARGIN) + Vec2::splat(2.0 * ROOM)
+        vec2(pull::wide(), inside + 2.0 * MARGIN) + Vec2::splat(2.0 * ROOM)
     }
 
     /// What's worth asking about here. The rest is in the window.
@@ -52,26 +78,33 @@ impl App {
         let spaces: Vec<Space> = self.spaces.iter().take(6).cloned().collect();
         let columns = across(spaces.len());
         let wide = (area.width() - GAP * (columns - 1) as f32) / columns as f32;
+        let (itself, lines) = itself(self.spaces.len().clamp(1, 6));
+        let high = RINGS + (sheet.height() - itself).max(0.0) / lines as f32;
+        // The ring takes what's there, as long as it's round.
+        let big = (1.0 + (high - RINGS) / 73.0).min(((wide - 40.0) / 73.0).max(1.0));
         for (at, space) in spaces.iter().enumerate() {
-            let corner = area.min + vec2((at % columns) as f32 * (wide + GAP), (at / columns) as f32 * (RINGS + GAP));
-            let rect = Rect::from_min_size(corner, vec2(wide, RINGS));
+            let corner = area.min + vec2((at % columns) as f32 * (wide + GAP), (at / columns) as f32 * (high + GAP));
+            let rect = Rect::from_min_size(corner, vec2(wide, high));
             let name = format!("{}:", space.letter);
             let answer = press(ui, rect, Id::unique(("ring", space.letter)), &name);
             let painter = ui.painter();
             card(painter, rect);
             glow(painter, rect, 13.0, 13, near(&ctx, &answer));
             focused(painter, rect, 13.0, &answer);
-            let middle = pos2(rect.center().x, rect.top() + 57.0);
+            let middle = pos2(rect.center().x, rect.top() + 57.0 + (high - RINGS) / 2.0);
             let part = space.used() as f32 / space.total.max(1) as f32;
             // Fills up each time the popup opens. There's no time to run back first.
             if self.unseen {
                 motion::jump(&ctx, answer.id.with("full"), 0.0);
             }
             let opening = motion::follow(&ctx, answer.id.with("full"), if self.unseen { 0.0 } else { part }, 0.5);
-            gauge(painter, middle, 36.5, 9.0, opening, drive_colour(at, space));
-            write_mid(painter, middle, &name, bold(18.0), 60.0, TEXT);
+            gauge(painter, middle, 36.5 * big, 9.0 * big.sqrt(), opening, drive_colour(at, space));
+            write_mid(painter, middle, &name, bold(18.0 * big), 60.0 * big, TEXT);
             write_mid(painter, pos2(middle.x, rect.bottom() - 38.0), &kinds::size(if self.prefs.used { space.used() } else { space.free }), bold(14.5), wide - 12.0, TEXT);
-            write_mid(painter, pos2(middle.x, rect.bottom() - 19.5), if self.prefs.used { "used" } else { "free" }, medium(12.5), wide - 12.0, QUIET);
+            let words = if self.prefs.used { "used" } else { "free" };
+            // Of how much it is, once there's room to say that.
+            let words = if wide >= 165.0 { format!("{words} of {}", kinds::size(space.total)) } else { words.to_owned() };
+            write_mid(painter, pos2(middle.x, rect.bottom() - 19.5), &words, medium(12.5), wide - 12.0, QUIET);
             if answer.clicked() {
                 self.open_window(window::Section::Drives, Some(space.letter));
             }

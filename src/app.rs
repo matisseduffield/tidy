@@ -6,6 +6,7 @@ use popup::{
     menu::{self, Choice},
     motion, notice, paint,
     platform::{self, Event, Window},
+    pull,
     sound::Sound,
 };
 use std::{
@@ -252,6 +253,7 @@ impl App {
         if !app.machine.pretends() {
             app.updates = notice::begin(&cc.egui_ctx, NAME, VERSION, &["settings.json", "backup.json"]);
         }
+        pull::remember(&platform::data_folder());
         platform::set_anchor(app.prefs.anchor);
         platform::set_icon(tray_picture(), NAME.into());
         let waker = cc.egui_ctx.clone();
@@ -871,6 +873,10 @@ impl App {
     fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         notice::drawn(&ctx);
+        pull::begin(&ctx, popup_page::WIDEST);
+        if !self.is_pulled() {
+            pull::plain();
+        }
         let fits = self.fit(&ctx);
         if self.panel.is_some() {
             self.draw_window(ui);
@@ -882,11 +888,14 @@ impl App {
         }
         let whole = self.whole();
         let extra = self.extra();
-        let all = Rect::from_min_size(pos2(menu::across(&ctx, whole.x), 0.0), whole + vec2(0.0, extra)).shrink(ROOM);
+        let window = whole + vec2(0.0, extra);
+        let all = Rect::from_min_size(pull::corner(&ctx, window).unwrap_or(pos2(menu::across(&ctx, whole.x), 0.0)), window).shrink(ROOM);
         let sheet = notice::beside(&ctx, all, extra);
         let asks = notice::card_at(&ctx, all);
+        // Before the input is looked at, as this may ask the context something too.
+        let pulls = self.limits().is_some();
         let (focused, escape, beside) = ctx.input(|i| {
-            let beside = i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| !sheet.contains(at) && !(self.page == Page::Main && notice::on_badge(&self.updates, sheet, at)) && !asks.is_some_and(|card| card.contains(at)));
+            let beside = i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| !sheet.contains(at) && !(self.page == Page::Main && (notice::on_badge(&self.updates, sheet, at) || pulls && pull::holds(i, sheet, at))) && !asks.is_some_and(|card| card.contains(at)));
             (i.viewport().focused == Some(true), i.key_pressed(Key::Escape), beside)
         });
         let left = !focused && self.had_focus && self.opened.elapsed() > Duration::from_millis(250);
@@ -940,6 +949,11 @@ impl App {
             *ui = whole;
             self.draw_toast(ui, sheet, false);
             if page == Page::Main && self.page == Page::Main && self.panel.is_none()
+                && let Some(limits) = self.limits()
+            {
+                pull::edges(ui, sheet, limits, |at| notice::on_badge(&self.updates, sheet, at));
+            }
+            if page == Page::Main && self.page == Page::Main && self.panel.is_none()
                 && let Some(answer) = notice::ask(ui, all, NAME, mark)
             {
                 self.updates.answer(answer);
@@ -956,7 +970,7 @@ impl App {
             ctx.request_repaint();
         }
         if !self.hushed && fits {
-            self.window.place(Some((size.x as i32, size.y as i32)));
+            pull::place(self.window, (size.x as i32, size.y as i32));
         }
     }
 
@@ -988,6 +1002,7 @@ impl App {
     }
 
     fn close(&mut self) {
+        pull::let_go();
         self.put_away();
         if self.panel.take().is_some() {
             self.window.gather();

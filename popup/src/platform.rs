@@ -194,6 +194,30 @@ fn here() -> Screen {
     Screen::at(x, y, ROOM)
 }
 
+/// Where the popup goes just now: the screen, and how it's aimed there. `None` without a window, as in tests.
+pub(crate) fn stand() -> Option<(Screen, taskbar::Aim)> {
+    if crate::run::window() == 0 {
+        return None;
+    }
+    let screen = here();
+    let aim = screen.aim(None, anchor());
+    Some((screen, aim))
+}
+
+/// Where the mouse is on the screen, whatever the window does meanwhile.
+pub(crate) fn pointer_at() -> Option<(i32, i32)> {
+    let mut at = POINT { x: 0, y: 0 };
+    (unsafe { GetCursorPos(&mut at) } != 0).then_some((at.x, at.y))
+}
+
+/// Puts the popup's window there, between two of the screen's own pictures: what's drawn for that place has to follow at once.
+pub(crate) fn put_at([x, y, w, h]: [i32; 4]) {
+    unsafe {
+        DwmFlush();
+        SetWindowPos(crate::run::window() as HWND, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+    }
+}
+
 /// The window library leaves the top row of dots to Windows, which draws a white line there. This way all of it is ours. Nor may
 /// Windows draw a title bar over it, as it does for a moment when the popup gets the focus before `stay_out` has had its say.
 unsafe extern "system" fn all_of_it(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {

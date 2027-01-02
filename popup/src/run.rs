@@ -12,7 +12,7 @@ use egui_winit::{
     winit::{
         application::ApplicationHandler,
         dpi::PhysicalPosition,
-        event::{KeyEvent, StartCause, WindowEvent},
+        event::{DeviceId, KeyEvent, StartCause, WindowEvent},
         event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
         keyboard::{Key, KeyCode, PhysicalKey},
         raw_window_handle::{HasWindowHandle, RawWindowHandle},
@@ -269,6 +269,17 @@ impl App {
         })
     }
 
+    /// Someone may be pulling the popup to another size. The window changes together with the picture that's about to be drawn, and the
+    /// pointer is somewhere else in it from then on, without having moved.
+    fn pulled(&mut self) {
+        if self.seen()
+            && crate::pull::before(&self.ctx)
+            && let Some(position) = pointer()
+        {
+            let _ = self.input.on_window_event(&self.window, &WindowEvent::CursorMoved { device_id: DeviceId::dummy(), position });
+        }
+    }
+
     /// Whether anyone can see it. Off to the side, where it waits after a start, nobody does.
     fn seen(&self) -> bool {
         let window = window() as HWND;
@@ -485,7 +496,7 @@ impl Runner {
         }
         if app.window.is_minimized() == Some(true) {
             app.think(it);
-        } else if let Err(why) = app.draw(it, app.seen()) {
+        } else if let Err(why) = { app.pulled(); app.draw(it, app.seen()) } {
             self.wrong = Some(why);
             return it.exit();
         }
