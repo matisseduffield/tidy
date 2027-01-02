@@ -21,6 +21,17 @@ windows-sys = { version = "0.61", features = [
   "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# The same as the way there uses for its own signatures.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+libc = "0.2"
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
+
+# The small program that a package for Linux has beside the app: see src/linux/root.rs.
+[[bin]]
+name = "renew-as-root"
+path = "src/bin.rs"
+
 [[test]]
 name = "whole"
 harness = false

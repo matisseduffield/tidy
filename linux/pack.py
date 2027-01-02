@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
 """pack.py <built program> <out folder>: makes a .deb and a .tar.gz of it. Needs nothing but Python and dpkg-deb.
+Beside the program lies renew-as-root, which puts new versions of the .deb in place: see renew/src/linux/root.rs.
 The program goes to /usr/lib/taskbar-apps, as other programs are called snap and tidy in /usr/bin."""
 import os, re, shutil, struct, subprocess, sys, tempfile
 
 NAME, TITLE = "tidy", "Tidy"
 NEEDS = "libc6 (>= 2.35), libgl1, libegl1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libxrandr2, fontconfig"
-NICE = "xdg-desktop-portal"
+NICE = "xdg-desktop-portal, pkexec | policykit-1"
 KINDS = "System;Utility;"
 
 program, out = sys.argv[1:3]
 here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+renew = os.path.join(os.path.dirname(os.path.abspath(program)), "renew-as-root")
+# Built for a trial they would take a key that somebody hands them.
+for one in (program, renew):
+    if b"RENEW_KEY" in open(one, "rb").read():
+        sys.exit(f"{one} was built for a trial")
 cargo = open(f"{here}/Cargo.toml", encoding="utf-8").read()
 version, about = (re.search(rf'^{what} = "([^"]+)"', cargo, re.M)[1] for what in ("version", "description"))
 icon = f"{here}/assets/icon.png"
@@ -27,6 +33,27 @@ with tempfile.TemporaryDirectory() as work:
     os.chmod(work, 0o755)
     deb = f"{work}/deb"
     put(f"{deb}/usr/lib/taskbar-apps/{NAME}", copy=program, mode=0o755)
+    put(f"{deb}/usr/lib/taskbar-apps/renew-{NAME}", copy=renew, mode=0o755)
+    # Whoever sits at the computer may have a new version put in place without a password, as it's checked once more by the program that
+    # does it. Anyone else is asked for an administrator's.
+    put(f"{deb}/usr/share/polkit-1/actions/cc.taskbar.{NAME}.policy", f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN" "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>{TITLE}</vendor>
+  <vendor_url>https://taskbar.cc</vendor_url>
+  <icon_name>cc.taskbar.{NAME}</icon_name>
+  <action id="cc.taskbar.{NAME}.renew">
+    <description>Put a new version of {TITLE} in place</description>
+    <message>{TITLE} has a new version to put in place</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/taskbar-apps/renew-{NAME}</annotate>
+  </action>
+</policyconfig>
+""")
     put(f"{deb}/usr/share/applications/cc.taskbar.{NAME}.desktop", f"""[Desktop Entry]
 Type=Application
 Name={TITLE}

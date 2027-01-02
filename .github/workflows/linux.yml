@@ -5,7 +5,7 @@ on:
     branches: [main]
     # Not the "v*" of Windows: these are releases of their own, and never the latest one, as that's where the apps on Windows look.
     tags: ["linux-v*"]
-    paths-ignore: ["README.md", "docs/**"]
+    paths-ignore: ["README.md", "docs/**", "linux/new/**"]
   pull_request:
 
 permissions:
@@ -23,9 +23,9 @@ jobs:
       - uses: actions/checkout@v4
       - run: curl --proto '=https' -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal && echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@v2
-      # The part that gets new versions is only for Windows, and so are most examples.
-      - run: XDG_RUNTIME_DIR="$(mktemp -d)" cargo test --locked --workspace --exclude renew --lib --bins --tests --no-fail-fast
-      - run: cargo build --release --locked
+      # Most examples are only for Windows.
+      - run: XDG_RUNTIME_DIR="$(mktemp -d)" cargo test --locked --workspace --lib --bins --tests --no-fail-fast
+      - run: cargo build --release --locked -p tidy -p renew
       - run: python3 linux/pack.py target/release/tidy out
       - uses: actions/upload-artifact@v4
         with:

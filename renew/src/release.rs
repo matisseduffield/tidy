@@ -63,8 +63,8 @@ pub fn open(text: &str, app: &str, keys: &[[u8; 64]]) -> Result<Release, String>
     let rest = text.strip_prefix(HEAD).and_then(|rest| rest.strip_prefix('\n')).ok_or(BAD)?;
     let (signature, body) = rest.split_once('\n').ok_or(BAD)?;
     let signature: [u8; 64] = unhex(signature).and_then(|signature| signature.try_into().ok()).ok_or(BAD)?;
-    let sum = crate::sum(&signed(body))?;
-    if !keys.iter().any(|key| crate::verify(key, &sum, &signature)) {
+    let words = signed(body);
+    if !keys.iter().any(|key| crate::is_signed(key, &words, &signature)) {
         return Err(BAD.into());
     }
     let said: Said = serde_json::from_str(body).map_err(|_| BAD)?;

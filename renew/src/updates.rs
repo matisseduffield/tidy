@@ -141,7 +141,7 @@ impl Inner {
             return Some(release);
         }
         let text = self.kept().text.clone()?;
-        open(&text, &self.app.name, &keys()).ok().filter(|release| newer(release, &self.version))
+        open(&text, &self.app.signed_for(), &keys()).ok().filter(|release| newer(release, &self.version))
     }
 
     fn set(&self, stage: Stage) {
@@ -250,6 +250,16 @@ impl Inner {
             Err(why) if why == STOPPED => self.set(self.rest()),
             Err(why) => self.didnt(why, false),
         }
+    }
+
+    /// Puts it in place. If it didn't work it says why, and whether another try makes no sense.
+    fn place(&self, release: &Release, file: &Path, place: &Place<'_>) -> Result<(), (String, bool)> {
+        #[cfg(target_os = "linux")]
+        if self.app.is_package() {
+            let text = self.kept().text.clone().unwrap_or_default();
+            return crate::linux::put_package(&self.app, release, &text, file, place).map_err(|didnt| (didnt.why, didnt.for_good));
+        }
+        place::put(&self.app, release, file, place).map_err(|why| (why, true))
     }
 
     /// How long to wait in one go, and whether it's time for a look then.
@@ -409,7 +419,7 @@ impl Updates {
     /// Gets a new version, if there's one that should come by itself and it's a good time. `free` is asked only then: whether nobody would
     /// notice.
     pub fn renew(&self, free: impl FnOnce() -> bool) {
-        if self.inner.nudged.swap(false, Relaxed) && self.inner.waits() && free() {
+        if self.inner.nudged.swap(false, Relaxed) && self.inner.waits() && free() && self.inner.app.goes_unasked() {
             self.get();
             self.inner.unasked.store(self.stage() == Stage::Getting(0), Relaxed);
         }
@@ -496,9 +506,9 @@ impl Updates {
         std::thread::spawn(move || {
             let ready = inner.file.lock().unwrap().take();
             let Some((release, file)) = ready else { return inner.set(inner.rest()) };
-            match place::put(&inner.app, &release, &file, &Place { start, aside: &aside, back: &back }) {
+            match inner.place(&release, &file, &Place { start, aside: &aside, back: &back }) {
                 Ok(()) => leave(),
-                Err(why) => inner.didnt(why, true),
+                Err((why, for_good)) => inner.didnt(why, for_good),
             }
         });
     }
@@ -552,6 +562,7 @@ mod tests {
         App { name: "Made up".into(), repo: "nobody/made-up".into(), exe: data.join("Made up.exe"), data, files: Vec::new() }
     }
 
+    #[cfg(windows)]
     #[test]
     fn what_was_switched_on_stays_on_when_the_file_is_held_for_a_moment() {
         use std::os::windows::fs::OpenOptionsExt;

@@ -2,7 +2,7 @@
 
 <div align="center">
 
-[<img src="docs/get-windows.webp" width="276" alt="Download for Windows 10 and 11">](https://github.com/matisseduffield/tidy/releases/latest/download/Tidy.exe)[<img src="docs/get-linux.webp" width="276" alt="Get it for Linux. New">](https://github.com/matisseduffield/tidy/releases/tag/linux-v0.14.0)
+[<img src="docs/get-windows.webp" width="276" alt="Download for Windows 10 and 11">](https://github.com/matisseduffield/tidy/releases/latest/download/Tidy.exe)[<img src="docs/get-linux.webp" width="276" alt="Get it for Linux. New">](https://github.com/matisseduffield/tidy/releases/tag/linux-v0.14.1)
 
 </div>
 
@@ -25,10 +25,10 @@ See what fills your drives, clear what can go, and switch off what slows startup
 | | File | Works on |
 |---|---|---|
 | **Windows** | [Tidy.exe](https://github.com/matisseduffield/tidy/releases/latest/download/Tidy.exe) | Windows 10 and 11. One file, nothing to install |
-| **Linux** | [Tidy-0.14.0.deb](https://github.com/matisseduffield/tidy/releases/download/linux-v0.14.0/Tidy-0.14.0.deb) | Ubuntu 22.04, Mint 21, Debian 12 and newer, on a 64-bit PC |
-| | [Tidy-0.14.0-linux.tar.gz](https://github.com/matisseduffield/tidy/releases/download/linux-v0.14.0/Tidy-0.14.0-linux.tar.gz) | Other Linux, 64-bit. Unpack it and start `tidy` |
+| **Linux** | [Tidy-0.14.1.deb](https://github.com/matisseduffield/tidy/releases/download/linux-v0.14.1/Tidy-0.14.1.deb) | Ubuntu 22.04, Mint 21, Debian 12 and newer, on a 64-bit PC |
+| | [Tidy-0.14.1-linux.tar.gz](https://github.com/matisseduffield/tidy/releases/download/linux-v0.14.1/Tidy-0.14.1-linux.tar.gz) | Other Linux, 64-bit. Unpack it and start `tidy` |
 
-**Linux is new.** It was tried on virtual desktops, but not on a real Linux PC yet. Apps are removed by whatever brought them: apt, Flatpak or Snap. [More about it](https://github.com/matisseduffield/tidy/releases/tag/linux-v0.14.0)
+**Linux is new.** It was tried on virtual desktops, but not on a real Linux PC yet. Apps are removed by whatever brought them: apt, Flatpak or Snap. [More about it](https://github.com/matisseduffield/tidy/releases/tag/linux-v0.14.1)
 
 On Windows, [Kit](https://github.com/matisseduffield/kit) gets all the apps in one go and keeps them new.
 
